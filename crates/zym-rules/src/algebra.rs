@@ -17,7 +17,7 @@ use zym_poly::{add_polys, mul_johnson, Ordering};
 
 mod hidden_zero;
 
-pub use hidden_zero::is_zero_symbolic;
+pub use hidden_zero::{is_zero_algebraic_probe, is_zero_symbolic};
 
 /// Maximum exponent expanded by [`expand`] (guards against blowup).
 pub const MAX_EXPAND_EXPONENT: u64 = 32;

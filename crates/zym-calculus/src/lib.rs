@@ -20,6 +20,7 @@ pub mod sum;
 
 mod dpoly;
 mod inert;
+mod laurent;
 mod ratq;
 mod util;
 

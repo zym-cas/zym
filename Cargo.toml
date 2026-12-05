@@ -86,6 +86,11 @@ path = "benches/calculus.rs"
 harness = false
 
 [[bench]]
+name = "series_perf"
+path = "benches/series_perf.rs"
+harness = false
+
+[[bench]]
 name = "advanced_integrate"
 path = "benches/advanced_integrate.rs"
 harness = false

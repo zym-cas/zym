@@ -13,10 +13,10 @@
 //! All heavy work runs in the thread-local private arena; only canonical
 //! coefficients are copied back into the caller's base region.
 
-use hashbrown::HashMap;
 use zym_core::{
     Arena, BigArena, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId,
 };
+use zym_rules::fxhash::FxHashMap;
 
 use crate::error::CalculusError;
 use crate::inert::order_term;
@@ -68,6 +68,8 @@ struct Ctx<'a> {
     /// Symbol standing for `log(t)` inside coefficient expressions.
     log: SymbolId,
     depth: usize,
+    /// Per-call DAG memo: a shared subexpression is expanded once.
+    memo: FxHashMap<ExprId, Terms>,
 }
 
 fn kind_of_terms(terms: &Terms, big: &BigArena) -> SeriesKind {
@@ -101,6 +103,7 @@ impl<'a> Ctx<'a> {
             order,
             log,
             depth: 0,
+            memo: FxHashMap::default(),
         }
     }
 
@@ -222,8 +225,21 @@ impl<'a> Ctx<'a> {
             out.push((e, c));
         }
         out.retain_mut(|(_, c)| {
-            *c = self.e_fold(*c);
-            !self.c_zero(*c)
+            match zym_rules::is_zero_algebraic_probe(self.arena, *c) {
+                Some(true) => false,
+                Some(false) => true,
+                // Transcendental coefficients keep the historical
+                // simplification fallback so log/power handling sees a
+                // normalised leading term.
+                None => {
+                    let folded = self.e_fold(*c);
+                    *c = folded;
+                    match crate::laurent::series_coefficient_zero_probe(self.arena, folded) {
+                        Some(true) => false,
+                        Some(false) | None => !self.c_zero(folded),
+                    }
+                }
+            }
         });
         out
     }
@@ -318,7 +334,7 @@ impl<'a> Ctx<'a> {
         if terms.is_empty() {
             ExprId::ZERO
         } else {
-            self.e_fold(self.arena.add(self.region, terms))
+            self.arena.add(self.region, terms)
         }
     }
 
@@ -336,8 +352,23 @@ impl<'a> Ctx<'a> {
     fn terms_from_vec(&self, h: &[ExprId]) -> Terms {
         let mut out = Vec::with_capacity(h.len());
         for (k, &c) in h.iter().enumerate() {
-            if c != ExprId::ZERO {
-                out.push((self.c_int(k as i128), c));
+            if c == ExprId::ZERO {
+                continue;
+            }
+            match zym_rules::is_zero_algebraic_probe(self.arena, c) {
+                Some(true) => {}
+                Some(false) => out.push((self.c_int(k as i128), c)),
+                None => {
+                    let folded = self.e_fold(c);
+                    match crate::laurent::series_coefficient_zero_probe(self.arena, folded) {
+                        Some(true) => {}
+                        Some(false) | None => {
+                            if !self.c_zero(folded) {
+                                out.push((self.c_int(k as i128), folded));
+                            }
+                        }
+                    }
+                }
             }
         }
         out
@@ -633,7 +664,6 @@ impl<'a> Ctx<'a> {
             let scaled = self.e_div(self.e_sum(&acc), self.e_rat(k as i128, 1));
             let uk = self.coef_at(u, k as i64);
             h[k] = self.e_add(uk, self.e_neg(scaled));
-            h[k] = self.e_fold(h[k]);
         }
         self.terms_from_vec(&h)
     }
@@ -908,12 +938,18 @@ impl<'a> Ctx<'a> {
     // -- expansion ----------------------------------------------------
 
     fn expand(&mut self, expr: ExprId) -> Result<Terms, CalculusError> {
+        if let Some(terms) = self.memo.get(&expr) {
+            return Ok(terms.clone());
+        }
         if self.depth >= MAX_DEPTH {
             return Err(CalculusError::DepthExceeded);
         }
         self.depth += 1;
         let out = self.expand_inner(expr);
         self.depth -= 1;
+        if let Ok(terms) = &out {
+            self.memo.insert(expr, terms.clone());
+        }
         out
     }
 
@@ -936,12 +972,13 @@ impl<'a> Ctx<'a> {
             }
             Op::Add => {
                 let children = self.arena.children_of(expr).to_vec();
-                let mut acc = self.zero_series();
+                let mut all = Vec::new();
                 for c in children {
-                    let t = self.expand(c)?;
-                    acc = self.add(&acc, &t);
+                    all.extend(self.expand(c)?);
                 }
-                Ok(acc)
+                // One canonical merge for the whole sum instead of rebuilding
+                // the accumulator once per term.
+                Ok(self.norm(all))
             }
             Op::Mul => {
                 let children = self.arena.children_of(expr).to_vec();
@@ -1082,6 +1119,39 @@ fn ratq_fast(
 /// `point` is a finite expression free of `var`, or the `+oo` / `-oo`
 /// constant. An infinite point expands in `t = 1/x` (`+oo`) or `t = -1/x`
 /// (`-oo`), and the returned exponents refer to those `t` powers.
+
+/// Exact rational/Laurent fast path at zero or infinity.
+///
+/// The structural engine handles only integer exponents; anything else (a
+/// function of the variable, a fractional power, a negative power of a
+/// non-monomial) returns `None` and the general series engine takes over.
+fn laurent_fast(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    order: u32,
+) -> Option<Series> {
+    if !util::free_of(arena, point, var) {
+        return None;
+    }
+    let at_zero = arena.op(point) == Op::Zero;
+    if !at_zero && util::infinity_sign(arena, point).is_none() {
+        return None;
+    }
+    let _scope = zym_core::ScratchScope::enter(arena);
+    let terms = crate::laurent::rational_series(arena, expr, var, point, order)?;
+    let order_c = Coeff8::from_i128(i128::from(order), &arena.base_big);
+    let kind = kind_of_terms(&terms, &arena.base_big);
+    Some(Series {
+        var,
+        point,
+        order: order_c,
+        terms,
+        kind,
+    })
+}
+
 pub fn series_struct(
     arena: &Arena,
     expr: ExprId,
@@ -1090,6 +1160,9 @@ pub fn series_struct(
     order: u32,
 ) -> Result<Series, CalculusError> {
     let _stage = zym_core::stage::timer("calc_series");
+    if let Some(fast) = laurent_fast(arena, expr, var, point, order) {
+        return Ok(fast);
+    }
     // Origin fast path: no private arena, no input/output copying — the
     // arena-free kernel emits the canonical coefficients straight into the
     // caller's base region.
@@ -1425,7 +1498,7 @@ pub fn remove_o(arena: &Arena, expr: ExprId) -> ExprId {
     if is_order_node(arena, expr) {
         return ExprId::ZERO;
     }
-    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
     let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
     while let Some(&(id, next)) = stack.last() {
         let children = arena.children_of(id);
@@ -1519,6 +1592,19 @@ pub fn leading_term(
     dir: Direction,
 ) -> Option<(ExprId, Coeff8)> {
     let direction = if dir == Direction::Left { -1i8 } else { 1i8 };
+    let fast = {
+        let _scope = zym_core::ScratchScope::enter(arena);
+        crate::laurent::rational_leading(arena, expr, var, point, direction).map(
+            |(exponent, coefficient)| {
+                let coefficient = arena.promote_to_base(coefficient);
+                let exponent = Coeff8::from_i128(exponent as i128, &arena.base_big);
+                (coefficient, exponent)
+            },
+        )
+    };
+    if let Some(leading) = fast {
+        return Some(leading);
+    }
     let local = zym_core::private_arena();
     let local_expr = local.copy_expr_from(arena, expr, RegionKind::Base)?;
     let local_point = local.copy_expr_from(arena, point, RegionKind::Base)?;

@@ -8,6 +8,7 @@
 
 use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId};
 use zym_poly::mpoly::MPoly;
+use zym_rules::fxhash::FxHashMap;
 
 use crate::series;
 use crate::util;
@@ -101,6 +102,19 @@ fn inf(arena: &Arena, sign: i8) -> ExprId {
 pub fn limit(arena: &Arena, expr: ExprId, var: SymbolId, point: ExprId, dir: Direction) -> ExprId {
     let _stage = zym_core::stage::timer("calc_limit");
     let _budget = WorkBudget::enter();
+    // Large rational functions: resolve the leading term in the caller's
+    // arena before paying for the private-arena copy. Small expressions keep
+    // the direct path, where the copy is cheaper than an extra DAG scan.
+    if arena.count_ops(expr) > 1024 {
+        let point_is_zero = arena.op(point) == Op::Zero;
+        let at_infinity = util::infinity_sign(arena, point).is_some();
+        if (point_is_zero || at_infinity) && !(point_is_zero && dir == Direction::Both) {
+            let side = if dir == Direction::Left { -1i8 } else { 1i8 };
+            if let Some(value) = rational_leading_limit(arena, expr, var, point, side) {
+                return value;
+            }
+        }
+    }
     let local = zym_core::private_arena();
     let (Some(local_expr), Some(local_point)) = (
         local.copy_expr_from(arena, expr, RegionKind::Base),
@@ -277,7 +291,7 @@ fn simplify_directional_abs(
     if arena.meta(expr).feat_mask & zym_core::FeatFlags::HAS_ABS == 0 {
         return expr;
     }
-    let mut memo: hashbrown::HashMap<ExprId, ExprId> = hashbrown::HashMap::new();
+    let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
     let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
     while let Some(&(id, next)) = stack.last() {
         let children = arena.children_of(id);
@@ -414,6 +428,13 @@ fn limit_finite(
     // Resolve `abs` against the approach direction before any engine that
     // cannot represent it (`abs(x)` as `x -> 0+` is `x`, as `x -> 0-` `-x`).
     let expr = simplify_directional_abs(arena, expr, var, point, side);
+    // Structural rational fast path at the origin: the certified leading term
+    // avoids both denominator flattening and the general series expansion.
+    if arena.op(point) == Op::Zero {
+        if let Some(value) = rational_leading_limit(arena, expr, var, point, side) {
+            return Some(value);
+        }
+    }
     // Nested rational expressions (`A / (1 + B/x)`, `(a/eps)/(b/eps + c)`)
     // flatten to one quotient before substitution. Without this the direct
     // evaluator sees a removable singularity and the limit stays inert even
@@ -466,6 +487,39 @@ fn limit_finite(
 // Infinity
 // ----------------------------------------------------------------------
 
+/// Limit from the certified leading term of a rational/Laurent function.
+///
+/// The structural engine returns the exact `(t-exponent, coefficient)` pair at
+/// zero or at infinity without expanding the numerator or denominator. A
+/// positive exponent gives zero, a zero exponent gives the coefficient, and a
+/// negative exponent diverges with the sign of the coefficient (times the
+/// approach side for an odd pole at zero). An unknown sign stays inert.
+fn rational_leading_limit(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    side: i8,
+) -> Option<ExprId> {
+    let _scope = zym_core::ScratchScope::enter(arena);
+    let (exponent, coefficient) = crate::laurent::rational_leading(arena, expr, var, point, side)?;
+    let coefficient = arena.promote_to_base(coefficient);
+    match exponent.cmp(&0) {
+        std::cmp::Ordering::Greater => Some(ExprId::ZERO),
+        std::cmp::Ordering::Equal => {
+            let simplified = zym_rules::simplify_fast(arena, coefficient);
+            Some(arena.promote_to_base(simplified))
+        }
+        std::cmp::Ordering::Less => {
+            // `rational_leading` already folds the approach-side parity into
+            // the coefficient for a finite point; flipping again here would
+            // cancel it.
+            let sign = sign_of(arena, coefficient)?;
+            Some(inf(arena, sign))
+        }
+    }
+}
+
 fn limit_at_infinity(
     arena: &Arena,
     expr: ExprId,
@@ -473,6 +527,18 @@ fn limit_at_infinity(
     pval: Val,
     depth: usize,
 ) -> Option<ExprId> {
+    // Structural rational fast path: one DAG scan for the certified leading
+    // term, no MPoly expansion and no `s -> 1/x` rewrite.
+    let point = match pval {
+        Val::PosInf => Some(inf(arena, 1)),
+        Val::NegInf => Some(inf(arena, -1)),
+        _ => None,
+    };
+    if let Some(point) = point {
+        if let Some(value) = rational_leading_limit(arena, expr, var, point, 1) {
+            return Some(value);
+        }
+    }
     // Rational functions at infinity: compare the degrees in the variable and
     // return the leading-coefficient ratio directly. This covers the common
     // transfer-function limits (for example an op-amp gain `A -> oo`) without
@@ -730,8 +796,7 @@ fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option
     }
     // Growth comparisons are memoised for the duration of this mrv pass, so
     // subexpressions repeated in an exp-log tower are compared only once.
-    let mut growth: hashbrown::HashMap<(ExprId, ExprId), (RatOrder, ExprId)> =
-        hashbrown::HashMap::with_hasher(foldhash::fast::RandomState::default());
+    let mut growth: FxHashMap<(ExprId, ExprId), (RatOrder, ExprId)> = FxHashMap::default();
     // Pick the fastest-growing exponent.
     let mut best = 0usize;
     for i in 1..candidates.len() {
@@ -957,7 +1022,7 @@ fn growth_compare(
     denominator: ExprId,
     var: SymbolId,
     depth: usize,
-    memo: &mut hashbrown::HashMap<(ExprId, ExprId), (RatOrder, ExprId)>,
+    memo: &mut FxHashMap<(ExprId, ExprId), (RatOrder, ExprId)>,
 ) -> Option<(RatOrder, ExprId)> {
     if let Some(&hit) = memo.get(&(numerator, denominator)) {
         return Some(hit);
@@ -1161,7 +1226,7 @@ fn fold_val(arena: &Arena, expr: ExprId, var: SymbolId, point: Val, side: i8) ->
     if util::is_nan(arena, expr) {
         return Val::Indet;
     }
-    let mut memo: hashbrown::HashMap<ExprId, Val> = hashbrown::HashMap::new();
+    let mut memo: FxHashMap<ExprId, Val> = FxHashMap::default();
     let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
     let mut children_vals: Vec<Val> = Vec::new();
     while let Some(&(id, next)) = stack.last() {

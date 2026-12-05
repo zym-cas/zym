@@ -1275,6 +1275,26 @@ impl Arena {
         ))
     }
 
+    /// Interns a `Mul` whose child list is already canonical and sorted.
+    ///
+    /// This is the fast path after removing one non-numeric factor from an
+    /// existing canonical `Mul` (the `var` factor peeled from a monomial
+    /// term): the remaining children are still flat, sorted, deduplicated and
+    /// number-folded, so only the node metadata and hash need recomputing.
+    /// The caller must only pass such a subset; a general mixture still needs
+    /// [`Arena::mul`].
+    pub fn mul_precano_in(&self, kind: RegionKind, sorted_factors: &[ExprId]) -> ExprId {
+        debug_assert!(
+            sorted_factors.len() >= 2,
+            "a pre-canonical Mul needs at least two factors"
+        );
+        let mut flags = NodeFlags::COMMUTATIVE | NodeFlags::EXACT;
+        if matches!(self.op(sorted_factors[0]), Op::Int | Op::Rat) {
+            flags |= NodeFlags::HAS_COEFF;
+        }
+        self.intern_node(kind, Op::Mul, flags, sorted_factors)
+    }
+
     /// Canonical `Mul`. Folds coefficients, merges equal bases by adding
     /// exponents, sorts factors deterministically.
     pub fn mul(&self, kind: RegionKind, args: &[ExprId]) -> ExprId {

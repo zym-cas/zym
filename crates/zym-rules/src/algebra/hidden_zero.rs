@@ -1839,15 +1839,48 @@ fn structural_reduce(
     }
 }
 
-/// Fast exact zero test shared by `Expr::is_zero_symbolic`.
+/// Probe-first exact zero test for algebraic expressions.
 ///
-/// Returns `None` when the probe cannot decide and the caller should use the
-/// rewriting/simplification fallback (notably transcendental identities).
-pub fn is_zero_symbolic(arena: &Arena, root: ExprId) -> Option<bool> {
+/// Returns:
+/// * `Some(true)` when the expression is proven exactly zero (a canonical zero,
+///   the linear shell-peeling certificate, or an exact `MPoly` collapse);
+/// * `Some(false)` when the 61-bit Mersenne `F_p` probe proves it non-zero (the
+///   answer is immediately valid for pure algebraic expressions without
+///   transcendental functions);
+/// * `None` when a transcendental identity or the `MPoly` budget prevents a
+///   decision, and the caller must fall back to `simplify_fast` / `trigsimp`.
+///
+/// The `F_p` probe is read-only over the base region; scratch nodes created by
+/// the flat split are reclaimed by the enclosing [`ScratchScope`].
+pub fn is_zero_algebraic_probe(arena: &Arena, root: ExprId) -> Option<bool> {
     match arena.op(root) {
         Op::Zero => return Some(true),
         Op::Int | Op::Rat => return Some(false),
         _ => {}
+    }
+
+    // Fast non-zero certificate: a subtree without a denominator in the
+    // variable needs no flat split at all. Probing the DAG directly is one
+    // linear evaluation, while `as_numer_denom_flat` would distribute every
+    // product of sums first (combinatorial on expanded transfer functions).
+    let mask = arena.meta(root).feat_mask;
+    if mask & FeatFlags::HAS_NON_POS_INT_POW == 0 {
+        let has_fun = mask & FeatFlags::HAS_FUN != 0;
+        let lane0 = {
+            let _scope = ScratchScope::enter(arena);
+            probe_lane0(arena, root)
+        };
+        if let Some(lane0) = lane0 {
+            if lane0 != 0 {
+                // A non-zero image proves a non-zero polynomial. With
+                // transcendental functions present the probe cannot decide an
+                // identity, so answer `None` here instead of paying for a
+                // second identical probe on the slow path.
+                return if has_fun { None } else { Some(false) };
+            }
+            // A zero image is only a sample hit; fall through to the exact
+            // stages.
+        }
     }
 
     // The flat split and the exact stages may intern scratch nodes; reclaim
@@ -1903,4 +1936,12 @@ pub fn is_zero_symbolic(arena: &Arena, root: ExprId) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+/// Backwards-compatible name for [`is_zero_algebraic_probe`].
+///
+/// The public [`zym_core::Expr`] facade adds the transcendental fallback when
+/// this returns `None`.
+pub fn is_zero_symbolic(arena: &Arena, root: ExprId) -> Option<bool> {
+    is_zero_algebraic_probe(arena, root)
 }
