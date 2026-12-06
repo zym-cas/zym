@@ -1735,6 +1735,37 @@ impl<'a> Lowering<'a> {
                 self.ssa.insert(id, ssa);
                 return Ok(());
             }
+            // Half-integer exponents lower to one hardware `vsqrtpd` (plus a
+            // reciprocal / product) instead of the general `powf` path.
+            let value = coeff_to_f64(self.arena, c);
+            if value == 0.5 || value == -0.5 || value == 1.5 || value == -1.5 {
+                if self.opts.fp30_prime.is_some() {
+                    return Err(JitError::UnsupportedOp {
+                        op: "fractional exponent under Fp30",
+                    });
+                }
+                let b = self.ssa_of(base)?;
+                let root = self.emit_unary(Opcode::Sqrt, b)?;
+                // `pow(-0.0, 0.5)` is `+0.0` while `sqrt(-0.0)` is `-0.0`;
+                // adding `+0.0` fixes the signed zero without changing any
+                // other value (and preserves infinities/NaN).
+                let zero = self.load_const(0.0)?;
+                let ssa = if value == 0.5 {
+                    self.emit_binary(Opcode::Add, root, zero)?
+                } else if value == -0.5 {
+                    let r = self.emit_binary(Opcode::Add, root, zero)?;
+                    self.emit_unary(Opcode::Recip, r)?
+                } else {
+                    let body = self.emit_binary(Opcode::Mul, b, root)?;
+                    if value == 1.5 {
+                        body
+                    } else {
+                        self.emit_unary(Opcode::Recip, body)?
+                    }
+                };
+                self.ssa.insert(id, ssa);
+                return Ok(());
+            }
         }
         if self.opts.fp30_prime.is_some() {
             return Err(JitError::UnsupportedOp {

@@ -519,6 +519,18 @@ thread_local! {
     static TILE_BUFS: RefCell<TileBufs> = RefCell::new(TileBufs::default());
 }
 
+/// One out-of-netlist reactive stamp (nonlinear charge linearization).
+///
+/// `a1[row][col] += value[index]` with the value supplied per corner after the
+/// element values, so a symbolic `dQ/dv_j` at the converged operating point
+/// lands in the imaginary (`j omega C`) part of the AC matrix.
+#[derive(Clone, Copy, Debug)]
+struct ExtraReact {
+    row: usize,
+    col: usize,
+    index: usize,
+}
+
 /// A compiled sparse complex AC plan.
 #[derive(Clone, Debug)]
 pub struct SparseAcPlan {
@@ -549,11 +561,31 @@ pub struct SparseAcPlan {
     derivs: Vec<ElemDerivStamp>,
     /// First element with a non-numeric value that a derivative needs.
     deriv_missing: Option<usize>,
+    /// Reactive stamps contributed by nonlinear charge linearization.
+    extra_react: Vec<ExtraReact>,
+    /// Default values for the extra stamps (baked-numeric path).
+    extra_values: Vec<f64>,
 }
 
 impl SparseAcPlan {
     /// Compiles the topology plan (ordering + static slot schedule).
     pub fn compile(netlist: &Netlist, options: AcPlanConfig) -> Result<Self, CircuitError> {
+        Self::compile_with_extra(netlist, options, &[], &[])
+    }
+
+    /// Compiles the topology plan plus `extra` out-of-netlist reactive entries.
+    ///
+    /// Each entry is a `(row, col)` position that receives
+    /// `a1[row][col] += values[element_count + k]` (the imaginary `j omega C`
+    /// part). `extra_values` supplies the baked-numeric defaults used when a
+    /// caller solves without an explicit value vector. The pattern (and
+    /// therefore the ordering and factorisation schedule) still compiles once.
+    pub(crate) fn compile_with_extra(
+        netlist: &Netlist,
+        options: AcPlanConfig,
+        extra: &[(usize, usize)],
+        extra_values: &[f64],
+    ) -> Result<Self, CircuitError> {
         let n = netlist.unknowns();
         if n == 0 {
             return Err(CircuitError::Empty);
@@ -571,6 +603,11 @@ impl SparseAcPlan {
             },
             &mut |_, _| {},
         )?;
+        for &(r, c) in extra {
+            if r < n && c < n {
+                pattern[r].insert(c);
+            }
+        }
         if pattern.iter().any(|row| row.is_empty()) {
             return Err(CircuitError::Singular);
         }
@@ -659,6 +696,12 @@ impl SparseAcPlan {
             l_piv,
             derivs,
             deriv_missing,
+            extra_react: extra
+                .iter()
+                .enumerate()
+                .map(|(index, &(row, col))| ExtraReact { row, col, index })
+                .collect(),
+            extra_values: extra_values.to_vec(),
         })
     }
 
@@ -679,7 +722,13 @@ impl SparseAcPlan {
 
     /// Number of element values expected per corner.
     pub fn value_count(&self) -> usize {
-        self.netlist.elements().len()
+        self.netlist.elements().len() + self.extra_react.len()
+    }
+
+    /// Number of nonlinear-charge reactive stamps appended after the element
+    /// values.
+    pub fn extra_reactive_count(&self) -> usize {
+        self.extra_react.len()
     }
 
     /// The compiled static plan (diagnostics / reuse proof).
@@ -724,6 +773,24 @@ impl SparseAcPlan {
         )?;
         if let Some(e) = failure {
             return Err(e);
+        }
+        if !self.extra_react.is_empty() {
+            let n_elements = self.netlist.elements().len();
+            for entry in &self.extra_react {
+                let Some(&slot) = slot_of.get(&(entry.row, entry.col)) else {
+                    return Err(CircuitError::Shape(format!(
+                        "AC charge stamp ({}, {}) is outside the compiled pattern",
+                        entry.row, entry.col
+                    )));
+                };
+                let value = match values {
+                    Some(vals) if vals.len() > n_elements + entry.index => {
+                        vals[n_elements + entry.index]
+                    }
+                    _ => self.extra_values.get(entry.index).copied().unwrap_or(0.0),
+                };
+                scratch.a1[slot] += value;
+            }
         }
         Ok(())
     }

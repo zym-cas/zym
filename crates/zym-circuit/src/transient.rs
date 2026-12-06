@@ -504,11 +504,28 @@ pub struct AdaptiveBatchResult {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AdjointStageTrace {
     pub fwd_traj_ns: u64,
+    /// Forward time inside the fused programme evaluations (all Newton
+    /// iterations).
+    pub fwd_prog_ns: u64,
+    /// Forward time inside the charge companion kernels.
+    pub fwd_charge_ns: u64,
+    /// Forward time in `fill_reactive` (reactive companion assembly).
+    pub fwd_react_ns: u64,
+    /// Forward Jacobian stamping + residual + RHS permutation + sparse LU
+    /// solve + state update (everything in a Newton step except the fused
+    /// programme and the charge companion kernels).
+    pub fwd_stamp_lu_ns: u64,
+    /// Forward probe recording, state extrapolation, history advance and
+    /// rescue bookkeeping.
+    pub fwd_other_ns: u64,
     pub rev_prog_ns: u64,
     pub rev_stamp_factor_ns: u64,
     pub rev_rhs_ns: u64,
     pub rev_transpose_ns: u64,
     pub rev_accum_ns: u64,
+    /// Reverse nonlinear-charge kernels (`Q_x^T w`, `charge_bias`, `eta`,
+    /// `Q_p` accumulation, `eta_0`).
+    pub rev_charge_ns: u64,
     pub static_contract_ns: u64,
     pub dcop_ns: u64,
     pub blocks: u64,
@@ -524,6 +541,12 @@ static TRACE_ACCUM_NS: AtomicU64 = AtomicU64::new(0);
 static TRACE_STATIC_NS: AtomicU64 = AtomicU64::new(0);
 static TRACE_DCOP_NS: AtomicU64 = AtomicU64::new(0);
 static TRACE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static TRACE_FWD_PROG_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_FWD_CHARGE_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_FWD_REACT_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_FWD_STAMP_LU_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_REV_CHARGE_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_FWD_OTHER_NS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn adjoint_trace_on() -> bool {
@@ -548,6 +571,12 @@ pub fn adjoint_trace_reset() {
         &TRACE_STATIC_NS,
         &TRACE_DCOP_NS,
         &TRACE_BLOCKS,
+        &TRACE_FWD_PROG_NS,
+        &TRACE_FWD_CHARGE_NS,
+        &TRACE_FWD_REACT_NS,
+        &TRACE_FWD_STAMP_LU_NS,
+        &TRACE_REV_CHARGE_NS,
+        &TRACE_FWD_OTHER_NS,
     ] {
         slot.store(0, Ordering::Relaxed);
     }
@@ -558,6 +587,12 @@ pub fn adjoint_trace_reset() {
 pub fn adjoint_trace_snapshot() -> AdjointStageTrace {
     AdjointStageTrace {
         fwd_traj_ns: TRACE_FWD_NS.load(Ordering::Relaxed),
+        fwd_prog_ns: TRACE_FWD_PROG_NS.load(Ordering::Relaxed),
+        fwd_charge_ns: TRACE_FWD_CHARGE_NS.load(Ordering::Relaxed),
+        fwd_react_ns: TRACE_FWD_REACT_NS.load(Ordering::Relaxed),
+        fwd_stamp_lu_ns: TRACE_FWD_STAMP_LU_NS.load(Ordering::Relaxed),
+        rev_charge_ns: TRACE_REV_CHARGE_NS.load(Ordering::Relaxed),
+        fwd_other_ns: TRACE_FWD_OTHER_NS.load(Ordering::Relaxed),
         rev_prog_ns: TRACE_PROG_NS.load(Ordering::Relaxed),
         rev_stamp_factor_ns: TRACE_STAMP_NS.load(Ordering::Relaxed),
         rev_rhs_ns: TRACE_RHS_NS.load(Ordering::Relaxed),
@@ -712,6 +747,20 @@ struct StepBufs {
     ind_val: AlignedBuf,
     ind_hist: AlignedBuf,
     ind_v: AlignedBuf,
+    /// `Q(x_n)` of every nonlinear charge, lane-strided.
+    q_val: AlignedBuf,
+    /// `Q(x_{n-1})`.
+    q_prev: AlignedBuf,
+    /// `Q(x_{n-2})`.
+    q_prev2: AlignedBuf,
+    /// Trapezoidal previous charge current `i_{Q,n-1}`.
+    iq_prev: AlignedBuf,
+    /// `a1 Q_{n-1} + a2 Q_{n-2} - [trap] i_{Q,n-1}`.
+    q_hist: AlignedBuf,
+    /// `i_{Q,n} = a0 Q(x_n) + q_hist`.
+    q_i: AlignedBuf,
+    /// Coeff of the present charge in the companion model (`a0`).
+    charge_a0: f64,
     t: [f64; 8],
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
@@ -731,6 +780,7 @@ impl StepBufs {
         n_params: usize,
         n_caps: usize,
         n_inds: usize,
+        n_charges: usize,
         w: usize,
     ) {
         self.vals.ensure(slots * w);
@@ -758,6 +808,14 @@ impl StepBufs {
         self.ind_val.ensure(n_inds.max(1) * w);
         self.ind_hist.ensure(n_inds.max(1) * w);
         self.ind_v.ensure(n_inds.max(1) * w);
+        if n_charges > 0 {
+            self.q_val.ensure(n_charges * w);
+            self.q_prev.ensure(n_charges * w);
+            self.q_prev2.ensure(n_charges * w);
+            self.iq_prev.ensure(n_charges * w);
+            self.q_hist.ensure(n_charges * w);
+            self.q_i.ensure(n_charges * w);
+        }
         let bits = self.vars.as_mut_slice().as_ptr();
         self.var_ptrs.clear();
         self.var_ptrs.reserve(n_inputs);
@@ -814,6 +872,26 @@ struct AdjointScratch {
     a_rhs: AlignedBuf,
     grad_vec: AlignedBuf,
     dloss: AlignedBuf,
+    /// Charge co-state buffers, grouped so the reverse pass can borrow them
+    /// independently of the per-step loss cotangent.
+    q: ChargeState,
+}
+
+/// Charge adjoint co-state buffers (all lane-strided per charge).
+#[derive(Default)]
+struct ChargeState {
+    /// `s_{Q,n+1}` / `s_{Q,n+2}` branch co-states.
+    s_next: AlignedBuf,
+    s_next2: AlignedBuf,
+    s_cur: AlignedBuf,
+    /// Trapezoidal charge co-state `mu_{Q,n}` / `mu_{Q,n+1}`.
+    mu_next: AlignedBuf,
+    mu_cur: AlignedBuf,
+    /// Per-step `Q_x^T` scatter coefficient (charge-major).
+    coef: AlignedBuf,
+    /// Effective parameter weight `eta_n` / `eta_0`.
+    eta: AlignedBuf,
+    eta0: AlignedBuf,
 }
 
 struct TransientWorkerScratch {
@@ -896,6 +974,20 @@ pub struct NonlinearTransientPlan {
     adj_nl_kernels: Vec<crate::adjoint_kernels::NlKernel>,
     adj_mt_kernels: Vec<crate::adjoint_kernels::MtKernel>,
     adj_mu_kernels: Vec<crate::adjoint_kernels::MuKernel>,
+    /// Fused-programme output index of `Q(x_n)` per charge.
+    charge_outs: Vec<u32>,
+    /// KCL rows the charge current is injected into.
+    charge_rows: Vec<crate::charge_kernels::ChargeRow>,
+    /// Forward `alpha_0 * dQ/dv` Jacobian stamps.
+    charge_jac: Vec<crate::charge_kernels::ChargeJacStamp>,
+    /// Reverse `dQ/dv` Jacobian stamps (indices into the reverse programme).
+    rev_charge_jac: Vec<crate::charge_kernels::ChargeJacStamp>,
+    /// `s_q = lambda[out_p] - lambda[out_n]` row pairs.
+    charge_biases: Vec<crate::charge_kernels::ChargeBias>,
+    /// `Q_x^T` scatter entries for the reverse RHS.
+    rev_qx_rhs: Vec<crate::charge_kernels::QxKernel>,
+    /// `Q_p` parameter-partial contraction entries.
+    rev_qp: Vec<crate::charge_kernels::QpKernel>,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1038,6 +1130,85 @@ impl NonlinearTransientPlan {
         }
         for &(_, row, col, _) in &jac_positions {
             pattern[row as usize].insert(col as usize);
+        }
+
+        // ------------------------------------------------------------------
+        // Charge-conserving nonlinear capacitors
+        // ------------------------------------------------------------------
+        // `Q(x_n)` and every `dQ/dv_j` are fused into the *same* forward
+        // programme as the device currents, so a diode's `exp(Vd/nVt)` is
+        // shared between its current, its junction charge and its diffusion
+        // charge. With no charges registered this whole block is empty and
+        // the forward/adjoint loops below take their original path.
+        let mut charge_outs: Vec<u32> = Vec::new();
+        let mut charge_rows: Vec<crate::charge_kernels::ChargeRow> = Vec::new();
+        let mut charge_jac_pos: Vec<(u32, u32, u32, f64)> = Vec::new();
+        let mut charge_deriv_outs: Vec<u32> = Vec::new();
+        let mut charge_biases: Vec<crate::charge_kernels::ChargeBias> = Vec::new();
+        let charge_zero_slot = n as u32;
+        for (qi, charge) in netlist.charges().iter().enumerate() {
+            let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(charge.ports.len());
+            for &(cp, cn) in &charge.ports {
+                let expr = if cp == cn {
+                    ExprId::ZERO
+                } else {
+                    let vp = netlist.node_expr(cp);
+                    let vn = netlist.node_expr(cn);
+                    netlist.sub(vp, vn)
+                };
+                if cp != GND {
+                    used_nodes.insert(cp.0);
+                }
+                if cn != GND {
+                    used_nodes.insert(cn.0);
+                }
+                pairs.push((netlist.port_symbol(pairs.len()), expr));
+            }
+            let q = zym_rules::simplify_fast(arena, zym_rules::subs(arena, charge.charge, &pairs));
+            let q_out = outputs.len() as u32;
+            outputs.push(q);
+            charge_outs.push(q_out);
+            let out_p = netlist.net().node_unknown(charge.out_p).map(|u| u as u32);
+            let out_n = netlist.net().node_unknown(charge.out_n).map(|u| u as u32);
+            if let Some(row) = out_p {
+                charge_rows.push(crate::charge_kernels::ChargeRow {
+                    charge: qi as u32,
+                    row,
+                    sign: 1.0,
+                });
+            }
+            if let Some(row) = out_n {
+                charge_rows.push(crate::charge_kernels::ChargeRow {
+                    charge: qi as u32,
+                    row,
+                    sign: -1.0,
+                });
+            }
+            charge_biases.push(crate::charge_kernels::ChargeBias {
+                la: out_p.unwrap_or(charge_zero_slot),
+                lb: out_n.unwrap_or(charge_zero_slot),
+            });
+            for (j, &(cp, cn)) in charge.ports.iter().enumerate() {
+                let raw = zym_rules::diff(arena, charge.charge, netlist.port_symbol(j));
+                let raw = zym_rules::simplify_fast(arena, raw);
+                let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                let out_idx = outputs.len() as u32;
+                outputs.push(deriv);
+                charge_deriv_outs.push(out_idx);
+                for &(row_node, rs) in &[(charge.out_p, 1.0f64), (charge.out_n, -1.0f64)] {
+                    let Some(row) = netlist.net().node_unknown(row_node).map(|u| u as u32) else {
+                        continue;
+                    };
+                    for &(col_node, cs) in &[(cp, 1.0f64), (cn, -1.0f64)] {
+                        let Some(col) = netlist.net().node_unknown(col_node).map(|u| u as u32)
+                        else {
+                            continue;
+                        };
+                        pattern[row as usize].insert(col as usize);
+                        charge_jac_pos.push((out_idx, row, col, rs * cs));
+                    }
+                }
+            }
         }
 
         // Waveform sources: host-evaluated or fused symbolic outputs.
@@ -1202,6 +1373,32 @@ impl NonlinearTransientPlan {
                 reverse_base.push(outputs[out_idx as usize]);
             }
         }
+        // Nonlinear charges: every `dQ/dv_j` is a reverse-programme base
+        // output (the summation-by-parts pass evaluates it exactly once per
+        // step, at `x_n` only).
+        let mut charge_rev_index: Vec<u32> = Vec::with_capacity(charge_deriv_outs.len());
+        let mut charge_out_to_rev: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        let mut charge_of_out: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        for (q, &out_idx) in charge_deriv_outs.iter().enumerate() {
+            let rev = reverse_base.len() as u32;
+            charge_rev_index.push(rev);
+            charge_out_to_rev.insert(out_idx, rev);
+            reverse_base.push(outputs[out_idx as usize]);
+            let _ = q;
+        }
+        {
+            // `charge_deriv_outs` is port-major per charge: recover the charge
+            // index for each compiled derivative output.
+            let mut cursor = 0usize;
+            for (qi, charge) in netlist.charges().iter().enumerate() {
+                for _ in 0..charge.ports.len() {
+                    charge_of_out.insert(charge_deriv_outs[cursor], qi as u32);
+                    cursor += 1;
+                }
+            }
+        }
         let (mut adjoint_outputs, mut adjoint_stamps) =
             crate::adjoint::device_partials(netlist, &param_symbols);
         for wave in &waves {
@@ -1218,15 +1415,41 @@ impl NonlinearTransientPlan {
                 adjoint_stamps.extend(stamps);
             }
         }
+        // Charge parameter partials `Q_p = dQ/dp`: their contraction weight is
+        // the effective charge co-state `eta`, not a node adjoint, so they are
+        // accumulated by `charge_kernels::accum_qp` instead of `accum_nl`.
+        let mut charge_qp_stamps: Vec<crate::adjoint::QpStamp> = Vec::new();
+        if !netlist.charges().is_empty() {
+            let base = adjoint_outputs.len() as u32;
+            let (outputs, stamps) = crate::adjoint::charge_partials(netlist, &param_symbols);
+            adjoint_outputs.extend(outputs);
+            charge_qp_stamps = stamps
+                .into_iter()
+                .map(|mut st| {
+                    st.out_idx += base;
+                    st
+                })
+                .collect();
+        }
         let adjoint_base = reverse_base.len() as u32;
         for stamp in &mut adjoint_stamps {
             stamp.out_idx += adjoint_base;
+        }
+        let mut charge_qp_kernels: Vec<crate::charge_kernels::QpKernel> =
+            Vec::with_capacity(charge_qp_stamps.len());
+        for st in &charge_qp_stamps {
+            charge_qp_kernels.push(crate::charge_kernels::QpKernel {
+                charge: st.charge,
+                param: st.param,
+                out_idx: st.out_idx + adjoint_base,
+            });
         }
         let adjoint_program = crate::adjoint::AdjointProgram::compile(
             arena,
             &reverse_base,
             &crate::adjoint::untag(&adjoint_outputs),
             &input_symbols,
+            !charge_outs.is_empty(),
         )?;
         let n_devices = netlist.devices().len();
         let adjoint_rhs = crate::adjoint::rhs_param_derivs(&rhs_stamps);
@@ -1289,6 +1512,35 @@ impl NonlinearTransientPlan {
             .collect();
         if diag_slots.len() != n_nodes {
             return Err(CircuitError::Singular);
+        }
+        // Forward / reverse `alpha_0 dQ/dv` stamps, plus the reverse-pass
+        // `Q_x^T s` scatter descriptors.
+        let mut charge_jac: Vec<crate::charge_kernels::ChargeJacStamp> =
+            Vec::with_capacity(charge_jac_pos.len());
+        for &(out_idx, row, col, sign) in &charge_jac_pos {
+            charge_jac.push(crate::charge_kernels::ChargeJacStamp {
+                out_idx,
+                slot: slot(row, col)?,
+                sign,
+            });
+        }
+        let mut rev_charge_jac: Vec<crate::charge_kernels::ChargeJacStamp> =
+            Vec::with_capacity(charge_jac_pos.len());
+        let mut rev_qx_rhs: Vec<crate::charge_kernels::QxKernel> =
+            Vec::with_capacity(charge_jac_pos.len());
+        for &(out_idx, row, col, sign) in &charge_jac_pos {
+            let rev = charge_out_to_rev[&out_idx];
+            rev_charge_jac.push(crate::charge_kernels::ChargeJacStamp {
+                out_idx: rev,
+                slot: slot(row, col)?,
+                sign,
+            });
+            rev_qx_rhs.push(crate::charge_kernels::QxKernel {
+                charge: charge_of_out[&out_idx],
+                row,
+                out_idx: rev,
+                sign,
+            });
         }
 
         // ------------------------------------------------------------------
@@ -1563,6 +1815,13 @@ impl NonlinearTransientPlan {
             adj_nl_kernels,
             adj_mt_kernels,
             adj_mu_kernels,
+            charge_outs,
+            charge_rows,
+            charge_jac,
+            rev_charge_jac,
+            charge_biases,
+            rev_qx_rhs,
+            rev_qp: charge_qp_kernels,
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1659,6 +1918,31 @@ impl NonlinearTransientPlan {
 
     pub fn program(&self) -> &FlatProgram {
         &self.program
+    }
+
+    /// The fused reverse (adjoint) programme, for IR diagnostics / A-B.
+    #[doc(hidden)]
+    pub fn adjoint_flat_program(&self) -> &FlatProgram {
+        self.adjoint_program.program()
+    }
+
+    /// Whether the forward fused programme has an AVX2 / AVX-512 native kernel.
+    #[doc(hidden)]
+    pub fn forward_native_kernels(&self) -> (bool, bool) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        {
+            (self.native_avx2.is_some(), self.native_avx512.is_some())
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        )))]
+        {
+            (false, false)
+        }
     }
 
     pub fn sparse_plan(&self) -> &SparseLuPlan {
@@ -1875,11 +2159,32 @@ impl NonlinearTransientPlan {
 
     /// Rebuilds the per-step matrix (`lin_static` + reactive terms) and the
     /// reactive coefficient columns.
-    fn fill_reactive(&self, a: &Coeffs, w: usize, scales: &[CornerScale; 8], b: &mut StepBufs) {
+    fn fill_reactive(
+        &self,
+        a: &Coeffs,
+        kernel: RealKernel,
+        w: usize,
+        scales: &[CornerScale; 8],
+        b: &mut StepBufs,
+    ) {
         {
             let lin_base = b.lin_base.as_mut_slice();
             let lin_static = b.lin_static.as_mut_slice();
             lin_base[..self.slots * w].copy_from_slice(&lin_static[..self.slots * w]);
+        }
+        // Charge companion-model terms: `i_Q = a0 Q(x_n) + a1 Q_{n-1}
+        // + a2 Q_{n-2} - [trap] i_{Q,n-1}`. The history part is independent of
+        // the Newton iterate and is refreshed once per step.
+        b.charge_a0 = a.a0;
+        let n_charges = self.charge_outs.len();
+        if n_charges > 0 {
+            let q_prev = b.q_prev.as_mut_slice();
+            let q_prev2 = b.q_prev2.as_mut_slice();
+            let iq_prev = b.iq_prev.as_mut_slice();
+            let hist = b.q_hist.as_mut_slice();
+            crate::charge_kernels::charge_history(
+                kernel, w, n_charges, a.a1, a.a2, a.trap, q_prev, q_prev2, iq_prev, hist,
+            );
         }
         if a.is_zero() {
             // DC operating point: capacitors are open, inductors are shorts.
@@ -2105,6 +2410,7 @@ impl NonlinearTransientPlan {
         cfg: &TransientConfig,
         gmin: f64,
         reuse_first: bool,
+        trace_fwd: bool,
         b: &mut StepBufs,
     ) -> Result<NewtonStats, CircuitError> {
         let mut outcome = NewtonStats {
@@ -2122,10 +2428,15 @@ impl NonlinearTransientPlan {
         let rel_v = cfg.rel_tol_v;
         let tol_i = cfg.abs_tol_i;
         let step_cap = cfg.max_step_v;
+        let trace = trace_fwd;
         while iter < cfg.max_newton_iters && active != 0 {
             iter += 1;
             if !(iter == 1 && reuse_first) {
+                let start = trace.then(std::time::Instant::now);
                 self.eval_program_x(kernel, w, b)?;
+                if let Some(start) = start {
+                    trace_add(&TRACE_FWD_PROG_NS, start);
+                }
             }
             {
                 let vals = b.vals.as_mut_slice();
@@ -2137,6 +2448,31 @@ impl NonlinearTransientPlan {
                 let vals = b.vals.as_mut_slice();
                 dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
             }
+            if !self.charge_outs.is_empty() {
+                let start = trace.then(std::time::Instant::now);
+                // i_Q and its `alpha_0 dQ/dv` Jacobian at the current iterate.
+                let a0 = b.charge_a0;
+                let outs = b.outs.as_mut_slice();
+                let hist = b.q_hist.as_mut_slice();
+                let q_val = b.q_val.as_mut_slice();
+                let q_i = b.q_i.as_mut_slice();
+                crate::charge_kernels::charge_current(
+                    kernel,
+                    w,
+                    &self.charge_outs,
+                    a0,
+                    outs,
+                    hist,
+                    q_val,
+                    q_i,
+                );
+                let vals = b.vals.as_mut_slice();
+                crate::charge_kernels::stamp_qx(kernel, w, &self.charge_jac, a0, outs, vals);
+                if let Some(start) = start {
+                    trace_add(&TRACE_FWD_CHARGE_NS, start);
+                }
+            }
+            let t_stamp = trace.then(std::time::Instant::now);
             let mut lane_res = [0.0f64; 8];
             {
                 let r = b.r.as_mut_slice();
@@ -2156,6 +2492,10 @@ impl NonlinearTransientPlan {
                     self.n_nodes,
                     w,
                 );
+                if !self.charge_outs.is_empty() {
+                    let q_i = b.q_i.as_mut_slice();
+                    crate::charge_kernels::charge_residual(kernel, w, &self.charge_rows, q_i, r);
+                }
                 let src = b.src.as_mut_slice();
                 for row in 0..self.n {
                     for lane in 0..w {
@@ -2229,6 +2569,9 @@ impl NonlinearTransientPlan {
                     }
                 }
             }
+            if let Some(start) = t_stamp {
+                trace_add(&TRACE_FWD_STAMP_LU_NS, start);
+            }
         }
         for lane in 0..real_lanes {
             let bit = 1u32 << lane;
@@ -2247,7 +2590,7 @@ impl NonlinearTransientPlan {
 
     /// Updates the trapezoidal previous capacitor-current / inductor-voltage
     /// state after a converged step.
-    fn update_aux(&self, a: &Coeffs, w: usize, lanes: u32, b: &mut StepBufs) {
+    fn update_aux(&self, a: &Coeffs, kernel: RealKernel, w: usize, lanes: u32, b: &mut StepBufs) {
         if a.is_zero() {
             return;
         }
@@ -2277,6 +2620,17 @@ impl NonlinearTransientPlan {
                 ind_v[ii * w + lane] = a.a0 * ind_val[ii * w + lane] * i + ind_hist[ii * w + lane];
             }
         }
+        let n_charges = self.charge_outs.len();
+        if n_charges > 0 {
+            let q_val = b.q_val.as_mut_slice();
+            let q_prev = b.q_prev.as_mut_slice();
+            let q_prev2 = b.q_prev2.as_mut_slice();
+            let iq_prev = b.iq_prev.as_mut_slice();
+            let q_i = b.q_i.as_mut_slice();
+            crate::charge_kernels::charge_advance(
+                kernel, w, n_charges, lanes, q_val, q_prev, q_prev2, iq_prev, q_i,
+            );
+        }
     }
 }
 
@@ -2296,6 +2650,7 @@ impl NonlinearTransientPlan {
             self.n_params,
             self.caps.len(),
             self.inductors.len(),
+            self.charge_outs.len(),
             w,
         );
         let z = self.n * w;
@@ -2331,10 +2686,10 @@ impl NonlinearTransientPlan {
         self.zero_state(w, b);
         b.t = [0.0; 8];
         let a = Coeffs::default();
-        self.fill_reactive(&a, w, scales, b);
+        self.fill_reactive(&a, kernel, w, scales, b);
         self.eval_program_x(kernel, w, b)?;
         self.fill_src(0.0, w, b);
-        self.newton(kernel, w, real_lanes, cfg, cfg.gmin, true, b)
+        self.newton(kernel, w, real_lanes, cfg, cfg.gmin, true, false, b)
     }
 
     /// Scalar `gmin` continuation rescue for one failed DC initial lane.
@@ -2355,11 +2710,11 @@ impl NonlinearTransientPlan {
         for &g in &[1e-3, 1e-6, 1e-9, cfg.gmin.max(1e-15)] {
             self.fill_static(params, 1, 1, &scales, g, sc);
             let a = Coeffs::default();
-            self.fill_reactive(&a, 1, &scales, sc);
+            self.fill_reactive(&a, RealKernel::Scalar, 1, &scales, sc);
             sc.t = [0.0; 8];
             self.eval_program_x(RealKernel::Scalar, 1, sc)?;
             self.fill_src(0.0, 1, sc);
-            let stats = self.newton(RealKernel::Scalar, 1, 1, cfg, g, true, sc)?;
+            let stats = self.newton(RealKernel::Scalar, 1, 1, cfg, g, true, false, sc)?;
             iters += stats.iters[0];
             residual = stats.residuals[0];
             ok = stats.converged & 1 != 0;
@@ -2397,6 +2752,11 @@ impl NonlinearTransientPlan {
         for ii in 0..self.inductors.len() {
             sc.ind_v.as_mut_slice()[ii] = b.ind_v.as_mut_slice()[ii * w + lane];
         }
+        for q in 0..self.charge_outs.len() {
+            sc.q_prev.as_mut_slice()[q] = b.q_prev.as_mut_slice()[q * w + lane];
+            sc.q_prev2.as_mut_slice()[q] = b.q_prev2.as_mut_slice()[q * w + lane];
+            sc.iq_prev.as_mut_slice()[q] = b.iq_prev.as_mut_slice()[q * w + lane];
+        }
         let scales = [scale; 8];
         self.fill_static(params, 1, 1, &scales, cfg.gmin, sc);
 
@@ -2425,15 +2785,15 @@ impl NonlinearTransientPlan {
             }
             let t_sub = t - h + (sub + 1) as f64 * h_sub;
             sc.t = [t_sub; 8];
-            self.fill_reactive(&a, 1, &scales, sc);
+            self.fill_reactive(&a, RealKernel::Scalar, 1, &scales, sc);
             self.eval_program_x(RealKernel::Scalar, 1, sc)?;
             self.fill_src(t_sub, 1, sc);
-            let stats = self.newton(RealKernel::Scalar, 1, 1, cfg, cfg.gmin, true, sc)?;
+            let stats = self.newton(RealKernel::Scalar, 1, 1, cfg, cfg.gmin, true, false, sc)?;
             total_iters += stats.iters[0];
             if stats.converged & 1 == 0 {
                 return Ok(None);
             }
-            self.update_aux(&a, 1, 1, sc);
+            self.update_aux(&a, RealKernel::Scalar, 1, 1, sc);
             {
                 let x_prev = sc.x_prev.as_mut_slice();
                 let x_prev2 = sc.x_prev2.as_mut_slice();
@@ -2460,7 +2820,69 @@ impl NonlinearTransientPlan {
         for ii in 0..self.inductors.len() {
             b.ind_v.as_mut_slice()[ii * w + lane] = ind_v[ii];
         }
+        for q in 0..self.charge_outs.len() {
+            b.q_prev.as_mut_slice()[q * w + lane] = sc.q_prev.as_mut_slice()[q];
+            b.q_prev2.as_mut_slice()[q * w + lane] = sc.q_prev2.as_mut_slice()[q];
+            b.iq_prev.as_mut_slice()[q * w + lane] = sc.iq_prev.as_mut_slice()[q];
+        }
         Ok(Some(total_iters))
+    }
+
+    /// Evaluates `Q(x_0, p)` once and seeds the charge history.
+    ///
+    /// Every integrator bootstraps with `q_prev = q_prev2 = Q(x_0)` and
+    /// `iq_prev = 0`, so the discrete charge current of step 1 is exactly
+    /// `(Q(x_1) - Q(x_0))/h` and a closed voltage trajectory integrates to
+    /// `Q(v_N) - Q(v_0)`.
+    fn init_charge_state(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        b: &mut StepBufs,
+    ) -> Result<(), CircuitError> {
+        let n_charges = self.charge_outs.len();
+        if n_charges == 0 {
+            return Ok(());
+        }
+        let len = n_charges * w;
+        {
+            let n = self.n;
+            let x = b.x.as_mut_slice();
+            let x_prev = b.x_prev.as_mut_slice();
+            x[..n * w].copy_from_slice(&x_prev[..n * w]);
+        }
+        b.t = [0.0; 8];
+        b.charge_a0 = 0.0;
+        {
+            let hist = b.q_hist.as_mut_slice();
+            hist[..len].fill(0.0);
+        }
+        self.eval_program_x(kernel, w, b)?;
+        {
+            let outs = b.outs.as_mut_slice();
+            let hist = b.q_hist.as_mut_slice();
+            let q_val = b.q_val.as_mut_slice();
+            let q_i = b.q_i.as_mut_slice();
+            crate::charge_kernels::charge_current(
+                kernel,
+                w,
+                &self.charge_outs,
+                0.0,
+                outs,
+                hist,
+                q_val,
+                q_i,
+            );
+        }
+        {
+            let q_val = b.q_val.as_mut_slice();
+            let q_prev = b.q_prev.as_mut_slice();
+            let q_prev2 = b.q_prev2.as_mut_slice();
+            q_prev[..len].copy_from_slice(&q_val[..len]);
+            q_prev2[..len].copy_from_slice(&q_val[..len]);
+        }
+        b.iq_prev.as_mut_slice()[..len].fill(0.0);
+        Ok(())
     }
 
     /// Runs one `w`-corner block of the fixed-step batch integrator.
@@ -2549,6 +2971,7 @@ impl NonlinearTransientPlan {
             let mut max_res = 0.0f64;
             let target = cfg.method.target_order();
 
+            self.init_charge_state(kernel, w, block)?;
             record_probes(out, 0, probes, stride, 0, block, w, real);
             for step in 1..=n_steps {
                 let order = if step == 1 { 1 } else { target };
@@ -2567,10 +2990,10 @@ impl NonlinearTransientPlan {
                     }
                 }
                 block.t = [t; 8];
-                self.fill_reactive(&a, w, scales, block);
+                self.fill_reactive(&a, kernel, w, scales, block);
                 self.eval_program_x(kernel, w, block)?;
                 self.fill_src(t, w, block);
-                let result = self.newton(kernel, w, real, cfg, cfg.gmin, true, block)?;
+                let result = self.newton(kernel, w, real, cfg, cfg.gmin, true, false, block)?;
                 total_iters += result.iters[..real].iter().sum::<usize>() as u64;
                 for lane in 0..real {
                     let residual = result.residuals[lane];
@@ -2618,7 +3041,7 @@ impl NonlinearTransientPlan {
                         }
                     }
                 }
-                self.update_aux(&a, w, all_lanes & !rescued, block);
+                self.update_aux(&a, kernel, w, all_lanes & !rescued, block);
                 {
                     let x = block.x.as_mut_slice();
                     let x_prev = block.x_prev.as_mut_slice();
@@ -2697,6 +3120,18 @@ impl NonlinearTransientPlan {
                 .ensure((self.caps.len() + self.inductors.len()).max(1) * w);
             adj.mu_next
                 .ensure((self.caps.len() + self.inductors.len()).max(1) * w);
+            let n_charges = self.charge_outs.len();
+            if n_charges > 0 {
+                let len = n_charges * w;
+                adj.q.s_next.ensure(len);
+                adj.q.s_next2.ensure(len);
+                adj.q.s_cur.ensure(len);
+                adj.q.mu_next.ensure(len);
+                adj.q.mu_cur.ensure(len);
+                adj.q.coef.ensure(len);
+                adj.q.eta.ensure(len);
+                adj.q.eta0.ensure(len);
+            }
             adj.base_common.ensure(self.slots * w);
             adj.base_step1.ensure(self.slots * w);
             adj.coefs.ensure(self.adj_mt_kernels.len().max(1) * w);
@@ -2798,6 +3233,11 @@ impl NonlinearTransientPlan {
             }
 
             // x_0 is the state used by the first step's history term.
+            let t_init = trace.then(std::time::Instant::now);
+            self.init_charge_state(kernel, w, block)?;
+            if let Some(start) = t_init {
+                trace_add(&TRACE_FWD_PROG_NS, start);
+            }
             {
                 let hist = adj.hist.as_mut_slice();
                 let x_prev = block.x_prev.as_mut_slice();
@@ -2822,6 +3262,7 @@ impl NonlinearTransientPlan {
                 let order = if step == 1 { 1 } else { target };
                 let a = Coeffs::for_step(config.method, order, h, h);
                 let t = step as f64 * h;
+                let t_other = trace.then(std::time::Instant::now);
                 {
                     let x = block.x.as_mut_slice();
                     let x_prev = block.x_prev.as_mut_slice();
@@ -2834,11 +3275,27 @@ impl NonlinearTransientPlan {
                         }
                     }
                 }
+                if let Some(start) = t_other {
+                    trace_add(&TRACE_FWD_OTHER_NS, start);
+                }
                 block.t = [t; 8];
-                self.fill_reactive(&a, w, scales, block);
+                let t_react = trace.then(std::time::Instant::now);
+                self.fill_reactive(&a, kernel, w, scales, block);
+                if let Some(start) = t_react {
+                    trace_add(&TRACE_FWD_REACT_NS, start);
+                }
+                let t_prog = trace.then(std::time::Instant::now);
                 self.eval_program_x(kernel, w, block)?;
+                if let Some(start) = t_prog {
+                    trace_add(&TRACE_FWD_PROG_NS, start);
+                }
+                let t_src = trace.then(std::time::Instant::now);
                 self.fill_src(t, w, block);
-                let result = self.newton(kernel, w, real, config, config.gmin, true, block)?;
+                if let Some(start) = t_src {
+                    trace_add(&TRACE_FWD_STAMP_LU_NS, start);
+                }
+                let result =
+                    self.newton(kernel, w, real, config, config.gmin, true, trace, block)?;
                 total_iters += result.iters[..real].iter().sum::<usize>() as u64;
                 for lane in 0..real {
                     let residual = result.residuals[lane];
@@ -2884,7 +3341,8 @@ impl NonlinearTransientPlan {
                         }
                     }
                 }
-                self.update_aux(&a, w, all_lanes & !rescued, block);
+                let t_other = trace.then(std::time::Instant::now);
+                self.update_aux(&a, kernel, w, all_lanes & !rescued, block);
                 {
                     let x = block.x.as_mut_slice();
                     let x_prev = block.x_prev.as_mut_slice();
@@ -2898,6 +3356,9 @@ impl NonlinearTransientPlan {
                             x_prev[i * w + lane] = x[i * w + lane];
                         }
                     }
+                }
+                if let Some(start) = t_other {
+                    trace_add(&TRACE_FWD_OTHER_NS, start);
                 }
                 {
                     let hist = adj.hist.as_mut_slice();
@@ -2953,6 +3414,14 @@ impl NonlinearTransientPlan {
             adj.lam_next2.as_mut_slice()[..(n + 1) * w].fill(0.0);
             let n_react = self.caps.len() + self.inductors.len();
             adj.mu_next.as_mut_slice()[..(n_react.max(1)) * w].fill(0.0);
+            if n_charges > 0 {
+                let len = n_charges * w;
+                adj.q.s_next.as_mut_slice()[..len].fill(0.0);
+                adj.q.s_next2.as_mut_slice()[..len].fill(0.0);
+                adj.q.mu_next.as_mut_slice()[..len].fill(0.0);
+                adj.q.s_cur.as_mut_slice()[..len].fill(0.0);
+                adj.q.mu_cur.as_mut_slice()[..len].fill(0.0);
+            }
             let mut bad_lanes: u32 = (substepped | (!lane_ok & all_lanes)) & all_lanes;
             adj.a_lin.as_mut_slice()[..self.adj_lin_kernels.len() * w].fill(0.0);
             adj.a_reac.as_mut_slice()[..self.adj_reac_kernels.len() * w].fill(0.0);
@@ -3024,6 +3493,16 @@ impl NonlinearTransientPlan {
                             dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
                         }
                     }
+                    if !self.charge_outs.is_empty() {
+                        let base = self.adjoint_program.base_output_count() * w;
+                        let adj_outs = block.adj_outs.as_mut_slice();
+                        let vals = block.vals.as_mut_slice();
+                        let t_chg = trace.then(std::time::Instant::now);
+                        self.charge_rev_jac(kernel, w, a.a0, &mut adj_outs[..base], vals);
+                        if let Some(start) = t_chg {
+                            trace_add(&TRACE_REV_CHARGE_NS, start);
+                        }
+                    }
                     let bad = dc_simd::factor_block(
                         kernel,
                         &self.sched(),
@@ -3087,6 +3566,25 @@ impl NonlinearTransientPlan {
                                 );
                             }
                         }
+                        if !self.charge_outs.is_empty() {
+                            let base = self.adjoint_program.base_output_count() * w;
+                            let adj_outs = block.adj_outs.as_mut_slice();
+                            let t_chg = trace.then(std::time::Instant::now);
+                            self.charge_rev_rhs(
+                                kernel,
+                                w,
+                                h,
+                                step,
+                                config,
+                                a,
+                                &mut adj.q,
+                                &mut adj_outs[..base],
+                                rhs,
+                            );
+                            if let Some(start) = t_chg {
+                                trace_add(&TRACE_REV_CHARGE_NS, start);
+                            }
+                        }
                         if let Some(t) = t_rhs {
                             trace_add(&TRACE_RHS_NS, t);
                         }
@@ -3118,6 +3616,14 @@ impl NonlinearTransientPlan {
                             block.x_perm.as_mut_slice(),
                             adj.mu_cur.as_mut_slice(),
                             adj.mu_next.as_mut_slice(),
+                        );
+                    }
+                    if !self.charge_outs.is_empty() {
+                        let lam = block.x_perm.as_mut_slice();
+                        let adj_outs = block.adj_outs.as_mut_slice();
+                        let grad = adj.grad_vec.as_mut_slice();
+                        self.charge_rev_eta(
+                            kernel, w, h, step, config, a, lam, adj_outs, &mut adj.q, grad,
                         );
                     }
                     {
@@ -3164,6 +3670,14 @@ impl NonlinearTransientPlan {
                     }
                     if let Some(t) = t_acc {
                         trace_add(&TRACE_ACCUM_NS, t);
+                    }
+                }
+
+                if !self.charge_outs.is_empty() {
+                    let t_chg = trace.then(std::time::Instant::now);
+                    self.charge_eta0(w, h, config, &mut adj.q);
+                    if let Some(start) = t_chg {
+                        trace_add(&TRACE_REV_CHARGE_NS, start);
                     }
                 }
 
@@ -3267,6 +3781,15 @@ impl NonlinearTransientPlan {
                                 );
                             }
                         }
+                        if !self.charge_outs.is_empty() {
+                            let base = self.adjoint_program.base_output_count() * w;
+                            let adj_outs = block.adj_outs.as_mut_slice();
+                            let t_chg = trace.then(std::time::Instant::now);
+                            self.charge_eta0_rhs(kernel, w, &mut adj.q, &adj_outs[..base], rhs);
+                            if let Some(start) = t_chg {
+                                trace_add(&TRACE_REV_CHARGE_NS, start);
+                            }
+                        }
                         let sched = self.sched();
                         let lam_cur = block.x_perm.as_mut_slice();
                         let tmp = block.src.as_mut_slice();
@@ -3308,9 +3831,26 @@ impl NonlinearTransientPlan {
                             adj_outs,
                             adj.grad_vec.as_mut_slice(),
                         );
+                        if !self.charge_outs.is_empty() {
+                            let adj_outs = block.adj_outs.as_mut_slice();
+                            let grad = adj.grad_vec.as_mut_slice();
+                            let t_chg = trace.then(std::time::Instant::now);
+                            self.charge_eta0_qp(kernel, w, adj_outs, &adj.q, grad);
+                            if let Some(start) = t_chg {
+                                trace_add(&TRACE_REV_CHARGE_NS, start);
+                            }
+                        }
                     }
                     if let Some(t) = t_dcop {
                         trace_add(&TRACE_DCOP_NS, t);
+                    }
+                } else if !self.charge_outs.is_empty() {
+                    let hist = adj.hist.as_mut_slice();
+                    let grad = adj.grad_vec.as_mut_slice();
+                    let t_chg = trace.then(std::time::Instant::now);
+                    self.charge_x0_qp(kernel, w, real, block, hist, &adj.q, grad)?;
+                    if let Some(start) = t_chg {
+                        trace_add(&TRACE_REV_CHARGE_NS, start);
                     }
                 }
 
@@ -3938,6 +4478,220 @@ impl NonlinearTransientPlan {
         )?;
         Ok((out_probes, grads, stats))
     }
+    // ------------------------------------------------------------------
+    // Charge-adjoint helpers
+    // ------------------------------------------------------------------
+    //
+    // Kept out of line so the charge-free reverse pass keeps its original
+    // register allocation and instruction schedule (the `is_empty()` guard is
+    // the only cost a non-charge circuit pays).
+
+    #[inline(never)]
+    fn charge_rev_jac(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        a0: f64,
+        adj_outs: &mut [f64],
+        vals: &mut [f64],
+    ) {
+        crate::charge_kernels::stamp_qx(kernel, w, &self.rev_charge_jac, a0, adj_outs, vals);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn charge_rev_rhs(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        h: f64,
+        step: usize,
+        config: &TransientConfig,
+        a: Coeffs,
+        q: &mut ChargeState,
+        adj_outs: &mut [f64],
+        rhs: &mut [f64],
+    ) {
+        let len = self.charge_outs.len() * w;
+        let coef = q.coef.as_mut_slice();
+        if config.method == TransientMethod::Trapezoidal {
+            let mu_next = q.mu_next.as_mut_slice();
+            let c = if step == 1 { 3.0 / h } else { 4.0 / h };
+            for k in 0..len {
+                coef[k] = -c * mu_next[k];
+            }
+        } else {
+            let s_next = q.s_next.as_mut_slice();
+            let s_next2 = q.s_next2.as_mut_slice();
+            let mut coupling = a;
+            if config.method == TransientMethod::Bdf2 && step == 1 {
+                coupling = Coeffs::bdf2(h, h);
+            }
+            for k in 0..len {
+                coef[k] = -(coupling.a1 * s_next[k] + coupling.a2 * s_next2[k]);
+            }
+        }
+        crate::charge_kernels::accum_qx(kernel, w, &self.rev_qx_rhs, coef, adj_outs, rhs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn charge_rev_eta(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        h: f64,
+        step: usize,
+        config: &TransientConfig,
+        a: Coeffs,
+        lam: &mut [f64],
+        adj_outs: &mut [f64],
+        q: &mut ChargeState,
+        grad: &mut [f64],
+    ) {
+        let len = self.charge_outs.len() * w;
+        crate::charge_kernels::charge_bias(
+            kernel,
+            w,
+            &self.charge_biases,
+            lam,
+            q.s_cur.as_mut_slice(),
+        );
+        {
+            let s_cur = q.s_cur.as_mut_slice();
+            let s_next = q.s_next.as_mut_slice();
+            let s_next2 = q.s_next2.as_mut_slice();
+            let eta = q.eta.as_mut_slice();
+            if config.method == TransientMethod::Trapezoidal {
+                let mu_cur = q.mu_cur.as_mut_slice();
+                let mu_next = q.mu_next.as_mut_slice();
+                for k in 0..len {
+                    mu_cur[k] = -s_cur[k] - mu_next[k];
+                }
+                if step == 1 {
+                    let c0 = 1.0 / h;
+                    let c1 = 2.0 / h;
+                    for k in 0..len {
+                        eta[k] = -c0 * mu_cur[k] + c1 * mu_next[k];
+                    }
+                } else {
+                    let c = 2.0 / h;
+                    for k in 0..len {
+                        eta[k] = -c * (mu_cur[k] - mu_next[k]);
+                    }
+                }
+            } else {
+                let mut coupling = a;
+                if config.method == TransientMethod::Bdf2 && step == 1 {
+                    coupling = Coeffs::bdf2(h, h);
+                }
+                let c = if step >= 2 { a.a0 } else { 1.0 / h };
+                for k in 0..len {
+                    eta[k] = c * s_cur[k] + coupling.a1 * s_next[k] + coupling.a2 * s_next2[k];
+                }
+            }
+        }
+        crate::charge_kernels::accum_qp(
+            kernel,
+            w,
+            &self.rev_qp,
+            q.eta.as_mut_slice(),
+            adj_outs,
+            grad,
+        );
+        if config.method == TransientMethod::Trapezoidal {
+            q.mu_next.as_mut_slice()[..len].copy_from_slice(&q.mu_cur.as_mut_slice()[..len]);
+        } else {
+            q.s_next2.as_mut_slice()[..len].copy_from_slice(&q.s_next.as_mut_slice()[..len]);
+            q.s_next.as_mut_slice()[..len].copy_from_slice(&q.s_cur.as_mut_slice()[..len]);
+        }
+    }
+
+    #[inline(never)]
+    fn charge_eta0(&self, w: usize, h: f64, config: &TransientConfig, q: &mut ChargeState) {
+        let len = self.charge_outs.len() * w;
+        let eta0 = q.eta0.as_mut_slice();
+        if config.method == TransientMethod::Trapezoidal {
+            let mu_next = q.mu_next.as_mut_slice();
+            for k in 0..len {
+                eta0[k] = mu_next[k] / h;
+            }
+        } else {
+            let s_next = q.s_next.as_mut_slice();
+            let s_next2 = q.s_next2.as_mut_slice();
+            let alpha2 = if config.method == TransientMethod::Bdf2 {
+                Coeffs::bdf2(h, h).a2
+            } else {
+                0.0
+            };
+            for k in 0..len {
+                eta0[k] = -s_next[k] / h + alpha2 * s_next2[k];
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn charge_eta0_rhs(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        q: &mut ChargeState,
+        adj_outs: &[f64],
+        rhs: &mut [f64],
+    ) {
+        let len = self.charge_outs.len() * w;
+        let eta0 = q.eta0.as_mut_slice();
+        let coef = q.coef.as_mut_slice();
+        for k in 0..len {
+            coef[k] = -eta0[k];
+        }
+        crate::charge_kernels::accum_qx(kernel, w, &self.rev_qx_rhs, coef, adj_outs, rhs);
+    }
+
+    #[inline(never)]
+    fn charge_eta0_qp(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        adj_outs: &mut [f64],
+        q: &ChargeState,
+        grad: &mut [f64],
+    ) {
+        crate::charge_kernels::accum_qp(kernel, w, &self.rev_qp, q.eta0.as_slice(), adj_outs, grad);
+    }
+
+    #[inline(never)]
+    fn charge_x0_qp(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        block: &mut StepBufs,
+        hist: &mut [f64],
+        q: &ChargeState,
+        grad: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let n = self.n;
+        {
+            let x = block.x.as_mut_slice();
+            let x_prev = block.x_prev.as_mut_slice();
+            let x_prev2 = block.x_prev2.as_mut_slice();
+            for lane in 0..w {
+                let source = lane.min(real - 1);
+                for i in 0..n {
+                    let value = hist[i * w + source];
+                    x[i * w + lane] = value;
+                    x_prev[i * w + lane] = value;
+                    x_prev2[i * w + lane] = value;
+                }
+            }
+        }
+        block.t = [0.0; 8];
+        self.eval_adjoint_x(kernel, w, block)?;
+        let adj_outs = block.adj_outs.as_mut_slice();
+        crate::charge_kernels::accum_qp(kernel, w, &self.rev_qp, q.eta0.as_slice(), adj_outs, grad);
+        Ok(())
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -4114,6 +4868,7 @@ impl NonlinearTransientPlan {
                     x_prev3[..n].copy_from_slice(&x[..n]);
                 }
             }
+            self.init_charge_state(RealKernel::Scalar, 1, b)?;
 
             let mut times: Vec<f64> = Vec::new();
             let mut probe_values: Vec<Vec<f64>> = vec![Vec::new(); probes.len()];
@@ -4169,10 +4924,11 @@ impl NonlinearTransientPlan {
                 let a = Coeffs::for_step(cfg.method, order, h_try, h_prev);
                 self.predict(h_try, t, t_prev, t_prev2, accepted, b);
                 b.t = [t + h_try; 8];
-                self.fill_reactive(&a, 1, &scales, b);
+                self.fill_reactive(&a, RealKernel::Scalar, 1, &scales, b);
                 self.eval_program_x(RealKernel::Scalar, 1, b)?;
                 self.fill_src(t + h_try, 1, b);
-                let stats = self.newton(RealKernel::Scalar, 1, 1, &cfg, cfg.gmin, true, b)?;
+                let stats =
+                    self.newton(RealKernel::Scalar, 1, 1, &cfg, cfg.gmin, true, false, b)?;
                 total_iters += stats.iters[0] as u64;
                 if stats.converged & 1 == 0 {
                     rejected += 1;
@@ -4198,7 +4954,7 @@ impl NonlinearTransientPlan {
                     continue;
                 }
                 // Accept.
-                self.update_aux(&a, 1, 1, b);
+                self.update_aux(&a, RealKernel::Scalar, 1, 1, b);
                 {
                     let x = b.x.as_mut_slice();
                     let x_prev = b.x_prev.as_mut_slice();

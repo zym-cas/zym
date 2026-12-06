@@ -39,6 +39,17 @@ const NODE_SYM_PREFIX: &str = "__zym_dc_v";
 /// Name prefix of the interned symbol for device port `j`.
 const PORT_SYM_PREFIX: &str = "__zym_dc_port_";
 
+/// Relative width of the `C-infinity` knee in the SPICE junction-capacitance
+/// clamp (`delta = JUNCTION_SMOOTH_REL * Vj`).
+///
+/// The `sqrt(u^2 + delta^2)` smoothing perturbs the exact depletion charge by
+/// `O(delta^2 / 4u^2)` relative, so `1e-6` keeps the small-signal capacitance
+/// within `~2e-13` of the analytic SPICE integral everywhere below the knee
+/// (measured worst: `1.9e-13` at `+0.3 V`) while still removing the
+/// `(1 - V/Vj)^(1-M)` singularity to all orders. The earlier `1e-5` value
+/// measured `1.9e-11` at the same bias, above the `< 1e-11` AC gate.
+const JUNCTION_SMOOTH_REL: f64 = 1e-6;
+
 /// Cached `ZYM_DC_SIMD` override (read once per process).
 fn dc_env_mode() -> SimdMode {
     static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
@@ -187,16 +198,43 @@ pub struct NonlinearCurrent {
     pub current: ExprId,
 }
 
+/// One charge-conserving nonlinear capacitance.
+///
+/// The device pushes `i = dQ/dt` from [`out_p`] to [`out_n`] where
+/// `Q = charge(v_0, ..., v_{m-1}; p)` and `v_j = V(ports[j].0) - V(ports[j].1)`.
+/// A two-terminal junction / varactor charge and a multi-terminal MOS gate or
+/// transcapacitance charge are the same object: only the `ports` list differs.
+///
+/// The element contributes **nothing** to the DC operating point, a reactive
+/// `j*omega*dQ/dv_j` stamp to small-signal AC, a charge-conserving companion
+/// model to every transient integrator, and the exact discrete adjoint of that
+/// companion model to the reverse pass.
+#[derive(Clone, Debug)]
+pub struct NonlinearCharge {
+    pub out_p: NodeId,
+    pub out_n: NodeId,
+    pub ports: Vec<(NodeId, NodeId)>,
+    pub charge: ExprId,
+}
+
 /// A netlist that keeps the linear [`Netlist`] intact and adds symbolic
 /// nonlinear current devices.
 pub struct NonlinearNetlist {
     net: Netlist,
     devices: Vec<NonlinearCurrent>,
+    charges: Vec<NonlinearCharge>,
     arena: Arena,
     params: Vec<SymbolId>,
     param_index: HashMap<u32, usize>,
     param_names: Vec<String>,
     waveforms: Vec<(usize, Waveform)>,
+    /// Device-expression memoisation. Repeated subcircuit instances resolve
+    /// to the same constant parameter expressions, and the arena interns
+    /// identical device expressions to the same id, so rebuilding and
+    /// re-simplifying them once per instance is pure waste.
+    diode_expr_cache: HashMap<[u32; 7], (ExprId, ExprId)>,
+    junction_expr_cache: HashMap<[u32; 4], ExprId>,
+    mos_expr_cache: HashMap<(u32, u32, u32, u64, u8), ExprId>,
 }
 
 impl Default for NonlinearNetlist {
@@ -210,11 +248,15 @@ impl NonlinearNetlist {
         Self {
             net: Netlist::new(),
             devices: Vec::new(),
+            charges: Vec::new(),
             arena: Arena::new(4),
             params: Vec::new(),
             param_index: HashMap::new(),
             param_names: Vec::new(),
             waveforms: Vec::new(),
+            diode_expr_cache: HashMap::new(),
+            junction_expr_cache: HashMap::new(),
+            mos_expr_cache: HashMap::new(),
         }
     }
 
@@ -232,6 +274,22 @@ impl NonlinearNetlist {
 
     pub fn devices(&self) -> &[NonlinearCurrent] {
         &self.devices
+    }
+
+    /// Charge-conserving nonlinear elements in registration order.
+    pub fn charges(&self) -> &[NonlinearCharge] {
+        &self.charges
+    }
+
+    pub fn charge_count(&self) -> usize {
+        self.charges.len()
+    }
+
+    /// Whether the netlist has any nonlinear charge elements. Every hot loop
+    /// branches on this once, so a purely current-based circuit pays zero
+    /// overhead for the charge engine.
+    pub fn has_nonlinear_charges(&self) -> bool {
+        !self.charges.is_empty()
     }
 
     pub fn param_count(&self) -> usize {
@@ -407,6 +465,11 @@ impl NonlinearNetlist {
     }
 
     #[inline]
+    fn pow(&self, base: ExprId, exp: ExprId) -> ExprId {
+        self.arena.pow(RegionKind::Base, base, exp)
+    }
+
+    #[inline]
     fn div(&self, a: ExprId, b: ExprId) -> ExprId {
         let inv = self
             .arena
@@ -528,6 +591,34 @@ impl NonlinearNetlist {
         self.net.add_opamp(in_p, in_n, out)
     }
 
+    /// Adds a CCCS sensing the auxiliary branch of the element at
+    /// `sense_element` (used by the SPICE `F` element).
+    pub fn add_cccs(
+        &mut self,
+        out_p: NodeId,
+        out_n: NodeId,
+        sense_element: usize,
+        val: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let value = val.into();
+        self.note_value(value);
+        self.net.add_cccs(out_p, out_n, sense_element, value)
+    }
+
+    /// Adds a CCVS sensing the auxiliary branch of the element at
+    /// `sense_element` (used by the SPICE `H` element).
+    pub fn add_ccvs(
+        &mut self,
+        out_p: NodeId,
+        out_n: NodeId,
+        sense_element: usize,
+        val: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let value = val.into();
+        self.note_value(value);
+        self.net.add_ccvs(out_p, out_n, sense_element, value)
+    }
+
     // ------------------------------------------------------------------
     // Nonlinear device builders
     // ------------------------------------------------------------------
@@ -561,8 +652,12 @@ impl NonlinearNetlist {
         is_expr: impl Into<ElemValue>,
         nvt_expr: impl Into<ElemValue>,
     ) -> Result<usize, CircuitError> {
-        let is = self.value_expr(is_expr)?;
-        let nvt = self.value_expr(nvt_expr)?;
+        let is_value = is_expr.into();
+        let nvt_value = nvt_expr.into();
+        self.note_value(is_value);
+        self.note_value(nvt_value);
+        let is = self.value_expr(is_value)?;
+        let nvt = self.value_expr(nvt_value)?;
         let vd = self.port_expr(0);
         let x = self.div(vd, nvt);
         let e = self.capped_exp(x);
@@ -588,28 +683,41 @@ impl NonlinearNetlist {
         lambda_expr: impl Into<ElemValue>,
         v_smooth: f64,
     ) -> Result<usize, CircuitError> {
-        let beta = self.value_expr(beta_expr)?;
-        let vth = self.value_expr(vth_expr)?;
-        let lambda = self.value_expr(lambda_expr)?;
+        let beta_value = beta_expr.into();
+        let vth_value = vth_expr.into();
+        let lambda_value = lambda_expr.into();
+        self.note_value(beta_value);
+        self.note_value(vth_value);
+        self.note_value(lambda_value);
+        let beta = self.value_expr(beta_value)?;
+        let vth = self.value_expr(vth_value)?;
+        let lambda = self.value_expr(lambda_value)?;
         let delta = if v_smooth.is_finite() && v_smooth > 0.0 {
             v_smooth
         } else {
             1e-3
         };
-        let vgs = self.port_expr(0);
-        let vds = self.port_expr(1);
-        let arg = self.sub(vgs, vth);
-        let arg2 = self.mul(arg, arg);
-        let d2 = self.f64_expr(delta * delta)?;
-        let root = self.sqrt(self.add(arg2, d2));
-        let vov = self.mul(self.f64_expr(0.5)?, self.add(arg, root));
-        let vdse = self.smooth_min(vds, vov, delta);
-        let tri = self.mul(vov, vdse);
-        let sq = self.mul(vdse, vdse);
-        let body = self.sub(tri, self.mul(self.f64_expr(0.5)?, sq));
-        let clm = self.add(ExprId::ONE, self.mul(lambda, vds));
-        let cur = self.mul(self.mul(beta, body), clm);
-        let cur = self.simplified(cur);
+        let key = (beta.0, vth.0, lambda.0, delta.to_bits(), 0);
+        let cur = match self.mos_expr_cache.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let vgs = self.port_expr(0);
+                let vds = self.port_expr(1);
+                let arg = self.sub(vgs, vth);
+                let arg2 = self.mul(arg, arg);
+                let d2 = self.f64_expr(delta * delta)?;
+                let root = self.sqrt(self.add(arg2, d2));
+                let vov = self.mul(self.f64_expr(0.5)?, self.add(arg, root));
+                let vdse = self.smooth_min(vds, vov, delta);
+                let tri = self.mul(vov, vdse);
+                let sq = self.mul(vdse, vdse);
+                let body = self.sub(tri, self.mul(self.f64_expr(0.5)?, sq));
+                let clm = self.add(ExprId::ONE, self.mul(lambda, vds));
+                let cur = self.simplified(self.mul(self.mul(beta, body), clm));
+                self.mos_expr_cache.insert(key, cur);
+                cur
+            }
+        };
         Ok(self.add_nonlinear_current(d, s, &[(g, s), (d, s)], cur))
     }
 
@@ -626,29 +734,121 @@ impl NonlinearNetlist {
         lambda_expr: impl Into<ElemValue>,
         v_smooth: f64,
     ) -> Result<usize, CircuitError> {
-        let beta = self.value_expr(beta_expr)?;
-        let vth = self.value_expr(vth_expr)?;
-        let lambda = self.value_expr(lambda_expr)?;
+        let beta_value = beta_expr.into();
+        let vth_value = vth_expr.into();
+        let lambda_value = lambda_expr.into();
+        self.note_value(beta_value);
+        self.note_value(vth_value);
+        self.note_value(lambda_value);
+        let beta = self.value_expr(beta_value)?;
+        let vth = self.value_expr(vth_value)?;
+        let lambda = self.value_expr(lambda_value)?;
         let delta = if v_smooth.is_finite() && v_smooth > 0.0 {
             v_smooth
         } else {
             1e-3
         };
-        let vsg = self.port_expr(0);
-        let vsd = self.port_expr(1);
-        let arg = self.sub(vsg, vth);
-        let arg2 = self.mul(arg, arg);
-        let d2 = self.f64_expr(delta * delta)?;
-        let root = self.sqrt(self.add(arg2, d2));
-        let vov = self.mul(self.f64_expr(0.5)?, self.add(arg, root));
-        let vsde = self.smooth_min(vsd, vov, delta);
-        let tri = self.mul(vov, vsde);
-        let sq = self.mul(vsde, vsde);
-        let body = self.sub(tri, self.mul(self.f64_expr(0.5)?, sq));
-        let clm = self.add(ExprId::ONE, self.mul(lambda, vsd));
-        let cur = self.mul(self.mul(beta, body), clm);
-        let cur = self.simplified(cur);
+        let key = (beta.0, vth.0, lambda.0, delta.to_bits(), 1);
+        let cur = match self.mos_expr_cache.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let vsg = self.port_expr(0);
+                let vsd = self.port_expr(1);
+                let arg = self.sub(vsg, vth);
+                let arg2 = self.mul(arg, arg);
+                let d2 = self.f64_expr(delta * delta)?;
+                let root = self.sqrt(self.add(arg2, d2));
+                let vov = self.mul(self.f64_expr(0.5)?, self.add(arg, root));
+                let vsde = self.smooth_min(vsd, vov, delta);
+                let tri = self.mul(vov, vsde);
+                let sq = self.mul(vsde, vsde);
+                let body = self.sub(tri, self.mul(self.f64_expr(0.5)?, sq));
+                let clm = self.add(ExprId::ONE, self.mul(lambda, vsd));
+                let cur = self.simplified(self.mul(self.mul(beta, body), clm));
+                self.mos_expr_cache.insert(key, cur);
+                cur
+            }
+        };
         Ok(self.add_nonlinear_current(s, d, &[(s, g), (s, d)], cur))
+    }
+
+    /// Ebers-Moll BJT **plus** its charge-conserving capacitance model:
+    /// base-emitter / base-collector depletion charges (`CJE/VJE/MJE`,
+    /// `CJC/VJC/MJC`) and forward/reverse diffusion charges
+    /// (`TF * I_fwd`, `TR * I_rev`).
+    ///
+    /// Returns the collector-current device index (the base current follows
+    /// immediately after it). The forward and reverse exponentials are shared
+    /// with the currents through arena CSE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bjt_with_cap(
+        &mut self,
+        c: NodeId,
+        b: NodeId,
+        e: NodeId,
+        is_expr: impl Into<ElemValue>,
+        bf_expr: impl Into<ElemValue>,
+        br_expr: impl Into<ElemValue>,
+        vt_expr: impl Into<ElemValue>,
+        cje_expr: impl Into<ElemValue>,
+        vje_expr: impl Into<ElemValue>,
+        mje_expr: impl Into<ElemValue>,
+        cjc_expr: impl Into<ElemValue>,
+        vjc_expr: impl Into<ElemValue>,
+        mjc_expr: impl Into<ElemValue>,
+        tf_expr: impl Into<ElemValue>,
+        tr_expr: impl Into<ElemValue>,
+        fc_expr: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
+            self.note_value(value);
+            self.value_expr(value)
+        };
+        let is = build(is_expr.into())?;
+        let bf = build(bf_expr.into())?;
+        let br = build(br_expr.into())?;
+        let vt = build(vt_expr.into())?;
+        let cje = build(cje_expr.into())?;
+        let vje = build(vje_expr.into())?;
+        let mje = build(mje_expr.into())?;
+        let cjc = build(cjc_expr.into())?;
+        let vjc = build(vjc_expr.into())?;
+        let mjc = build(mjc_expr.into())?;
+        let tf = build(tf_expr.into())?;
+        let tr = build(tr_expr.into())?;
+        let fc = build(fc_expr.into())?;
+        let vbe = self.port_expr(0);
+        let vbc = self.port_expr(1);
+        let ef = self.capped_exp(self.div(vbe, vt));
+        let er = self.capped_exp(self.div(vbc, vt));
+        let ifwd = self.mul(is, self.sub(ef, ExprId::ONE));
+        let irev = self.mul(is, self.sub(er, ExprId::ONE));
+        let inv_alpha_r = self.div(self.add(br, ExprId::ONE), br);
+        let ic = self.sub(ifwd, self.mul(irev, inv_alpha_r));
+        let ib = self.add(self.div(ifwd, bf), self.div(irev, br));
+        let ports = [(b, e), (b, c)];
+        let first = self.add_nonlinear_current(c, e, &ports, self.simplified(ic));
+        self.add_nonlinear_current(b, e, &ports, self.simplified(ib));
+        let zero = |expr: ExprId| self.const_expr(expr).map(|v| v == 0.0).unwrap_or(false);
+        let has_be_charge = !(zero(cje) && zero(tf));
+        let has_bc_charge = !(zero(cjc) && zero(tr));
+        if has_be_charge {
+            let be_charge = self.add(
+                self.junction_depletion_charge(cje, vje, mje, fc, vbe),
+                self.mul(tf, ifwd),
+            );
+            let be_charge = self.simplified(be_charge);
+            self.add_nonlinear_charge(b, e, &ports, be_charge);
+        }
+        if has_bc_charge {
+            let bc_charge = self.add(
+                self.junction_depletion_charge(cjc, vjc, mjc, fc, vbc),
+                self.mul(tr, irev),
+            );
+            let bc_charge = self.simplified(bc_charge);
+            self.add_nonlinear_charge(b, c, &ports, bc_charge);
+        }
+        Ok(first)
     }
 
     /// Standard Ebers-Moll BJT with overflow-safe junctions.
@@ -663,10 +863,18 @@ impl NonlinearNetlist {
         br_expr: impl Into<ElemValue>,
         vt_expr: impl Into<ElemValue>,
     ) -> Result<usize, CircuitError> {
-        let is = self.value_expr(is_expr)?;
-        let bf = self.value_expr(bf_expr)?;
-        let br = self.value_expr(br_expr)?;
-        let vt = self.value_expr(vt_expr)?;
+        let is_value = is_expr.into();
+        let bf_value = bf_expr.into();
+        let br_value = br_expr.into();
+        let vt_value = vt_expr.into();
+        self.note_value(is_value);
+        self.note_value(bf_value);
+        self.note_value(br_value);
+        self.note_value(vt_value);
+        let is = self.value_expr(is_value)?;
+        let bf = self.value_expr(bf_value)?;
+        let br = self.value_expr(br_value)?;
+        let vt = self.value_expr(vt_value)?;
         let vbe = self.port_expr(0);
         let vbc = self.port_expr(1);
         let ef = self.capped_exp(self.div(vbe, vt));
@@ -684,11 +892,280 @@ impl NonlinearNetlist {
         self.add_nonlinear_current(b, e, &ports, ib);
         Ok(first)
     }
+
+    // ------------------------------------------------------------------
+    // Nonlinear charge builders
+    // ------------------------------------------------------------------
+
+    /// Arbitrary charge-conserving nonlinear capacitance:
+    /// `i = dQ/dt` pushed from `out_p` to `out_n`, where
+    /// `Q = charge_expr(v_0, ..., v_{m-1}; p)` and
+    /// `v_j = V(ctrl_ports[j].0) - V(ctrl_ports[j].1)`.
+    ///
+    /// This single primitive covers two-terminal varactors / junction
+    /// capacitors and multi-terminal transcapacitances such as the Meyer
+    /// `Q_g(V_gs, V_gd, V_gb)` MOS gate charge. The element contributes
+    /// nothing to the DC residual, a `j*omega*dQ/dv_j` stamp to AC, a
+    /// charge-conserving companion model to every transient integrator, and
+    /// the exact discrete adjoint of that companion model.
+    pub fn add_nonlinear_charge(
+        &mut self,
+        out_p: NodeId,
+        out_n: NodeId,
+        ctrl_ports: &[(NodeId, NodeId)],
+        charge_expr: ExprId,
+    ) -> usize {
+        let index = self.charges.len();
+        self.charges.push(NonlinearCharge {
+            out_p,
+            out_n,
+            ports: ctrl_ports.to_vec(),
+            charge: charge_expr,
+        });
+        index
+    }
+
+    /// Constant value of `expr`, when it has no free symbols.
+    fn const_expr(&self, expr: ExprId) -> Option<f64> {
+        zym_jit::eval_f64(&self.arena, expr)
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+
+    /// Clamps a *constant* expression into `[lo, hi]`; symbolic expressions
+    /// pass through untouched.
+    fn clamp_const(&self, expr: ExprId, lo: f64, hi: f64) -> ExprId {
+        match self.const_expr(expr) {
+            Some(v) => self.f64_expr(v.clamp(lo, hi)).unwrap_or(expr),
+            None => expr,
+        }
+    }
+
+    /// Depletion charge of a SPICE junction capacitor, `C(V) = Cj0 (1 -
+    /// V/Vj)^-M`, with a branchless `C-infinity` continuation above the
+    /// `Fc*Vj` knee.
+    ///
+    /// Below the knee the smooth clamp
+    /// `V_clamp = Fc Vj - (u + sqrt(u^2 + delta^2))/2` with `u = Fc Vj - Vd`
+    /// differs from `Vd` only by `O(delta^2 / u)`, so the charge tracks the
+    /// exact SPICE integral to far below `1e-9` relative while staying
+    /// `C-infinity` at the knee. Above it, the polynomial continuation
+    /// `C_fc + C'_fc V_ex` keeps `C(V)` continuous and strictly positive, and
+    /// `1 - V_clamp/Vj` is strictly positive everywhere, so the expression can
+    /// never produce `NaN` or a negative capacitance.
+    fn junction_depletion_charge(
+        &self,
+        cjo: ExprId,
+        vj: ExprId,
+        m: ExprId,
+        fc: ExprId,
+        vd: ExprId,
+    ) -> ExprId {
+        let one = ExprId::ONE;
+        let half = self.f64_expr(0.5).expect("finite literal");
+        let fc = self.clamp_const(fc, 0.0, 0.95);
+        let vj = self.clamp_const(vj, 1e-12, f64::MAX);
+        let rel = self
+            .f64_expr(JUNCTION_SMOOTH_REL)
+            .expect("finite smoothing width");
+        let delta = self.mul(rel, vj);
+        let d2 = self.mul(delta, delta);
+        let fcvj = self.mul(fc, vj);
+        let u = self.sub(fcvj, vd);
+        // One shared root for both the smooth positive part and the excess:
+        // `z = V - Fc Vj = -u`, so `sqrt(z^2 + delta^2) == sqrt(u^2 +
+        // delta^2)`. This removes one `vsqrtpd` and one square per device.
+        let root = self.sqrt(self.add(self.mul(u, u), d2));
+        // u_+ = (u + sqrt(u^2 + delta^2)) / 2.
+        let u_plus = self.mul(half, self.add(u, root));
+        // V_ex = (z + sqrt(z^2 + delta^2)) / 2 = (root - u) / 2.
+        let v_ex = self.mul(half, self.sub(root, u));
+        // w = 1 - V_clamp/Vj = 1 - (Fc Vj - u_plus)/Vj
+        //   = (1 - Fc) + u_plus/Vj.
+        // The sum form is strictly positive (both terms are non-negative)
+        // with no subtraction cancellation, so `w^(1-M)` has the exact
+        // algebraic form
+        //   w^(1-M) = w * exp(-M ln w).
+        // That shares one `ln(w)` and one `exp(-M ln w)` node with every
+        // derivative (dQ/dV, dQ/dVj, dQ/dM, dQ/dCjo), where the old
+        // `w^(1-M)` emitted a general pow per device per output.
+        let w = self.add(self.sub(one, fc), self.div(u_plus, vj));
+        let one_minus_m = self.sub(one, m);
+        let minus_m = self.mul(self.f64_expr(-1.0).expect("literal"), m);
+        let dep = match self.const_expr(m) {
+            // M = 1 has the closed form -Cj0 Vj ln(1 - V/Vj).
+            Some(v) if (v - 1.0).abs() <= 1e-12 => {
+                let coeff = self.mul(self.mul(cjo, vj), self.f64_expr(-1.0).expect("literal"));
+                self.mul(coeff, self.fun(FunKind::Log, w))
+            }
+            // M = 1/2 is exactly `sqrt(w)`: no exp, no log.
+            Some(v) if (v - 0.5).abs() <= 1e-12 => {
+                let coeff = self.mul(cjo, self.mul(vj, self.f64_expr(2.0).expect("literal")));
+                self.mul(coeff, self.sub(one, self.sqrt(w)))
+            }
+            _ => {
+                let ln_w = self.fun(FunKind::Log, w);
+                let p = self.fun(FunKind::Exp, self.mul(minus_m, ln_w));
+                let coeff = self.mul(cjo, vj);
+                let diff = self.sub(one, self.mul(w, p));
+                self.div(self.mul(coeff, diff), one_minus_m)
+            }
+        };
+        // `C_fc = Cj0 (1 - Fc)^(-M) = Cj0 exp(-M ln(1 - Fc))`. With the shared
+        // parameters of a device line this is a single arena node, and the
+        // continuation slope reuses it:
+        //   C'_fc = M C_fc / (Vj (1 - Fc)).
+        let one_minus_fc = self.sub(one, fc);
+        let cfc = match (self.const_expr(m), self.const_expr(fc)) {
+            (Some(mv), Some(fcv)) => {
+                let scale = (1.0 - fcv).powf(-mv);
+                self.mul(cjo, self.f64_expr(scale).expect("finite literal"))
+            }
+            // Keep the parameter-only factor as a single shared `pow` node:
+            // every device of a line reuses it, so one power replaces the
+            // former per-device `(1-Fc)^(-M)` and `(1-Fc)^(-M-1)` pair.
+            _ => {
+                let p = self.pow(one_minus_fc, minus_m);
+                self.mul(cjo, p)
+            }
+        };
+        let cfc_deriv = self.div(self.mul(m, cfc), self.mul(vj, one_minus_fc));
+        let linear = self.mul(cfc, v_ex);
+        let quad = self.mul(self.mul(half, cfc_deriv), self.mul(v_ex, v_ex));
+        self.add(self.add(dep, linear), quad)
+    }
+
+    /// SPICE junction (depletion) capacitor `Cxxx p n Cjo=... Vj=... M=...
+    /// Fc=...`, as a charge-conserving element.
+    ///
+    /// `fc` defaults to the SPICE standard `0.5` when the caller passes a
+    /// non-positive value; it is clamped to `[0, 0.95]` for constants.
+    pub fn add_junction_cap(
+        &mut self,
+        p: NodeId,
+        n: NodeId,
+        cjo_expr: impl Into<ElemValue>,
+        vj_expr: impl Into<ElemValue>,
+        m_expr: impl Into<ElemValue>,
+        fc_expr: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
+            self.note_value(value);
+            self.value_expr(value)
+        };
+        let cjo = build(cjo_expr.into())?;
+        let vj = build(vj_expr.into())?;
+        let m = build(m_expr.into())?;
+        let fc = build(fc_expr.into())?;
+        let key = [cjo.0, vj.0, m.0, fc.0];
+        let charge = match self.junction_expr_cache.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let vd = self.port_expr(0);
+                let charge = self.junction_depletion_charge(cjo, vj, m, fc, vd);
+                let charge = self.simplified(charge);
+                self.junction_expr_cache.insert(key, charge);
+                charge
+            }
+        };
+        Ok(self.add_nonlinear_charge(p, n, &[(p, n)], charge))
+    }
+
+    /// Diode current **plus** its full charge-conserving capacitance model:
+    /// depletion charge `Q_depl(Vd)` and diffusion charge
+    /// `tau_T * I_diode(Vd)`, sharing the overflow-safe `exp(Vd / n Vt)`
+    /// subexpression with the forward current (one CSE node for both).
+    ///
+    /// Returns `(diode_current_index, charge_index)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_diode_with_cap(
+        &mut self,
+        p: NodeId,
+        n: NodeId,
+        is_expr: impl Into<ElemValue>,
+        nvt_expr: impl Into<ElemValue>,
+        cjo_expr: impl Into<ElemValue>,
+        vj_expr: impl Into<ElemValue>,
+        m_expr: impl Into<ElemValue>,
+        fc_expr: impl Into<ElemValue>,
+        tt_expr: impl Into<ElemValue>,
+    ) -> Result<(usize, usize), CircuitError> {
+        let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
+            self.note_value(value);
+            self.value_expr(value)
+        };
+        let is = build(is_expr.into())?;
+        let nvt = build(nvt_expr.into())?;
+        let cjo = build(cjo_expr.into())?;
+        let vj = build(vj_expr.into())?;
+        let m = build(m_expr.into())?;
+        let fc = build(fc_expr.into())?;
+        let tt = build(tt_expr.into())?;
+        let key = [is.0, nvt.0, cjo.0, vj.0, m.0, fc.0, tt.0];
+        let (current, charge) = match self.diode_expr_cache.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let vd = self.port_expr(0);
+                let x = self.div(vd, nvt);
+                let e = self.capped_exp(x);
+                let idiode = self.mul(is, self.sub(e, ExprId::ONE));
+                let current = self.simplified(idiode);
+                let depl = self.junction_depletion_charge(cjo, vj, m, fc, vd);
+                let diffusion = self.mul(tt, idiode);
+                let charge = self.simplified(self.add(depl, diffusion));
+                self.diode_expr_cache.insert(key, (current, charge));
+                (current, charge)
+            }
+        };
+        let diode = self.add_nonlinear_current(p, n, &[(p, n)], current);
+        let cap = self.add_nonlinear_charge(p, n, &[(p, n)], charge);
+        Ok((diode, cap))
+    }
+
+    /// Smooth `C-infinity` Meyer-style MOS gate charge for a three-terminal
+    /// device, `Q_g = C_ox * (V_gs - V_fb + 1/2 (V_gd - V_fb))` style linear
+    /// gate charge split across the gate/source and gate/drain ports.
+    ///
+    /// This is the usual `Q_g(V_gs, V_gd)` transcapacitance: a charge
+    /// referenced from the gate to a weighted sum of the channel terminals.
+    /// Returns the charge index.
+    pub fn add_gate_charge(
+        &mut self,
+        g: NodeId,
+        s: NodeId,
+        d: NodeId,
+        cox_expr: impl Into<ElemValue>,
+        vfb_expr: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
+            self.note_value(value);
+            self.value_expr(value)
+        };
+        let cox = build(cox_expr.into())?;
+        let vfb = build(vfb_expr.into())?;
+        let vgs = self.port_expr(0);
+        let vgd = self.port_expr(1);
+        let half = self.f64_expr(0.5).expect("finite literal");
+        let ov_s = self.sub(vgs, vfb);
+        let ov_d = self.sub(vgd, vfb);
+        let charge = self.mul(cox, self.add(ov_s, self.mul(half, ov_d)));
+        let charge = self.simplified(charge);
+        Ok(self.add_nonlinear_charge(g, s, &[(g, s), (g, d)], charge))
+    }
 }
 
 // ----------------------------------------------------------------------
 // Plan internals
 // ----------------------------------------------------------------------
+
+/// One nonlinear-charge small-signal derivative output.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChargeAcDeriv {
+    /// Index into [`NonlinearNetlist::charges`].
+    pub charge: u32,
+    /// Index into that charge's control-port list.
+    pub port: u32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LinValue {
@@ -780,7 +1257,13 @@ enum InputRef {
 enum AcBaseValue {
     Static(f64),
     Param(u32),
-    Pair { a: u32, b: u32, inverse: bool },
+    Pair {
+        a: u32,
+        b: u32,
+        inverse: bool,
+    },
+    /// Index into the plan's symbolic-element-value programme.
+    Expr(u32),
 }
 
 use crate::ac_simd::AlignedBuf;
@@ -919,6 +1402,15 @@ pub struct NonlinearDcPlan {
     adjoint_stamps: Vec<crate::adjoint::PartialStamp>,
     net: Netlist,
     devices: Vec<NonlinearCurrent>,
+    charges: Vec<NonlinearCharge>,
+    /// `(charge, port)` for every compiled `dQ/dv` output, in output order.
+    charge_derivs: Vec<ChargeAcDeriv>,
+    /// Small-signal charge-derivative programme (`None` without charges).
+    charge_program: Option<FlatProgram>,
+    charge_n_outs: usize,
+    /// General symbolic element values (evaluated per corner).
+    ac_expr_program: Option<FlatProgram>,
+    ac_expr_count: usize,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1047,6 +1539,45 @@ impl NonlinearDcPlan {
         for &(_, row, col, _) in &jac_positions {
             pattern[row as usize].insert(col as usize);
         }
+
+        // ------------------------------------------------------------------
+        // Nonlinear charge small-signal derivatives
+        // ------------------------------------------------------------------
+        // `dQ/dt = 0` at DC, so the charges contribute nothing to the residual
+        // or Jacobian above. Their exact `dQ/dv_j` partials are compiled into a
+        // separate programme that is only evaluated by the AC linearization
+        // path, keeping every DC Newton step free of charge work.
+        let mut charge_outputs: Vec<ExprId> = Vec::new();
+        let mut charge_derivs: Vec<ChargeAcDeriv> = Vec::new();
+        for (qi, charge) in netlist.charges.iter().enumerate() {
+            let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(charge.ports.len());
+            for &(cp, cn) in &charge.ports {
+                let expr = if cp == cn {
+                    ExprId::ZERO
+                } else {
+                    let vp = netlist.node_expr(cp);
+                    let vn = netlist.node_expr(cn);
+                    netlist.sub(vp, vn)
+                };
+                if cp != GND {
+                    used_nodes.insert(cp.0);
+                }
+                if cn != GND {
+                    used_nodes.insert(cn.0);
+                }
+                pairs.push((netlist.port_symbol(pairs.len()), expr));
+            }
+            for (j, _) in charge.ports.iter().enumerate() {
+                let raw = zym_rules::diff(arena, charge.charge, netlist.port_symbol(j));
+                let raw = zym_rules::simplify_fast(arena, raw);
+                let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                charge_outputs.push(deriv);
+                charge_derivs.push(ChargeAcDeriv {
+                    charge: qi as u32,
+                    port: j as u32,
+                });
+            }
+        }
         // Only the port-derivative outputs are needed to rebuild the Jacobian
         // in the reverse pass; the current outputs are residual-only.
         let mut reverse_index: HashMap<u32, u32> = HashMap::new();
@@ -1079,7 +1610,7 @@ impl NonlinearDcPlan {
                 inputs.push(InputRef::Node(unknown as u32));
             }
         }
-        for out in &outputs {
+        for out in outputs.iter().chain(charge_outputs.iter()) {
             for sym in zym_rules::free_symbols(arena, *out) {
                 if seen_syms.contains(&sym.0) {
                     continue;
@@ -1126,6 +1657,7 @@ impl NonlinearDcPlan {
             &reverse_base,
             &crate::adjoint::untag(&adjoint_partial_outputs),
             &input_symbols,
+            false,
         )?;
         let adjoint_linear = crate::adjoint::linear_param_derivs(&linear);
         let adjoint_rhs = crate::adjoint::rhs_param_derivs(&rhs_stamps);
@@ -1142,6 +1674,21 @@ impl NonlinearDcPlan {
                 ));
             }
             program
+        };
+
+        let charge_program = if charge_outputs.is_empty() {
+            None
+        } else {
+            let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
+            let program = compiler
+                .compile_multi(arena, &charge_outputs, &input_symbols, &[])
+                .map_err(CircuitError::Jit)?;
+            if program.n_inputs != inputs.len() || program.n_outputs() != charge_outputs.len() {
+                return Err(CircuitError::Shape(
+                    "charge small-signal programme input/output mismatch".into(),
+                ));
+            }
+            Some(program)
         };
 
         #[cfg(all(
@@ -1241,40 +1788,71 @@ impl NonlinearDcPlan {
         }
         u_off.push(u_col.len() as u32);
         let (l_off, l_op) = dc_simd::build_l_groups(&plan);
-        let ac_base_values = netlist
-            .net
-            .elements()
-            .iter()
-            .map(|element| match element.value() {
+        let mut ac_expr_outputs: Vec<ExprId> = Vec::new();
+        let mut ac_base_values: Vec<AcBaseValue> = Vec::with_capacity(netlist.net.elements().len());
+        for element in netlist.net.elements() {
+            let value = match element.value() {
                 ElemValue::Numeric(v) => {
                     if v.is_finite() {
-                        Ok(AcBaseValue::Static(v))
+                        AcBaseValue::Static(v)
                     } else {
-                        Err(CircuitError::NonRationalValue)
+                        return Err(CircuitError::NonRationalValue);
                     }
                 }
-                ElemValue::Rational(n, d) => Ok(AcBaseValue::Static(n as f64 / d as f64)),
+                ElemValue::Rational(n, d) => AcBaseValue::Static(n as f64 / d as f64),
                 ElemValue::Sym(sym) => {
                     let index = *netlist
                         .param_index
                         .get(&sym.0)
                         .ok_or(CircuitError::NonNumericValue)?;
-                    Ok(AcBaseValue::Param(index as u32))
+                    AcBaseValue::Param(index as u32)
                 }
                 ElemValue::Expr(expr) => match zym_jit::eval_f64(arena, expr) {
-                    Ok(value) if value.is_finite() => Ok(AcBaseValue::Static(value)),
-                    Ok(_) => Err(CircuitError::NonRationalValue),
-                    Err(err) => match parse_param_pair(netlist, expr) {
-                        Some((a, b)) => Ok(AcBaseValue::Pair {
+                    Ok(value) if value.is_finite() => AcBaseValue::Static(value),
+                    Ok(_) => return Err(CircuitError::NonRationalValue),
+                    Err(_) => match parse_param_pair(netlist, expr) {
+                        Some((a, b)) => AcBaseValue::Pair {
                             a,
                             b,
                             inverse: false,
-                        }),
-                        None => Err(CircuitError::Jit(err)),
+                        },
+                        None => {
+                            // General symbolic element value (e.g. `{c*2}`):
+                            // evaluated per corner by a small fused programme.
+                            let index = ac_expr_outputs.len() as u32;
+                            ac_expr_outputs.push(expr);
+                            AcBaseValue::Expr(index)
+                        }
                     },
                 },
-            })
-            .collect::<Result<Vec<_>, CircuitError>>()?;
+            };
+            ac_base_values.push(value);
+        }
+        let mut ac_expr_program = None;
+        if !ac_expr_outputs.is_empty() {
+            // Register any parameter used only by an element value.
+            let mut known: HashSet<u32> = param_symbols.iter().map(|s| s.0).collect();
+            for expr in &ac_expr_outputs {
+                for sym in zym_rules::free_symbols(arena, *expr) {
+                    if known.insert(sym.0) {
+                        param_names.push(arena.symbols.name(sym).to_string());
+                        param_symbols.push(sym);
+                    }
+                }
+            }
+            let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
+            let program = compiler
+                .compile_multi(arena, &ac_expr_outputs, &param_symbols, &[])
+                .map_err(CircuitError::Jit)?;
+            if program.n_inputs != param_symbols.len()
+                || program.n_outputs() != ac_expr_outputs.len()
+            {
+                return Err(CircuitError::Shape(
+                    "AC element expression programme input/output mismatch".into(),
+                ));
+            }
+            ac_expr_program = Some(program);
+        }
 
         Ok(Self {
             n,
@@ -1308,6 +1886,12 @@ impl NonlinearDcPlan {
             adjoint_stamps,
             net: netlist.net.clone(),
             devices: netlist.devices.clone(),
+            charges: netlist.charges.clone(),
+            charge_derivs,
+            charge_program,
+            charge_n_outs: charge_outputs.len(),
+            ac_expr_program,
+            ac_expr_count: ac_expr_outputs.len(),
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1367,6 +1951,167 @@ impl NonlinearDcPlan {
 
     pub fn devices(&self) -> &[NonlinearCurrent] {
         &self.devices
+    }
+
+    /// Charge-conserving elements of the compiled netlist.
+    pub fn charges(&self) -> &[NonlinearCharge] {
+        &self.charges
+    }
+
+    pub fn charge_count(&self) -> usize {
+        self.charges.len()
+    }
+
+    /// Number of compiled small-signal charge derivatives (`dQ/dv` outputs).
+    pub fn charge_output_count(&self) -> usize {
+        self.charge_n_outs
+    }
+
+    /// Evaluates the small-signal charge derivatives (`dQ/dv_j` at every
+    /// converged operating point) into `out`, case-major
+    /// (`n_cases * charge_output_count()`). Allocation-free after warm-up.
+    pub fn eval_charge_derivs_into(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        mode: SimdMode,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let Some(program) = self.charge_program.as_ref() else {
+            return Ok(());
+        };
+        if self.charge_n_outs == 0 {
+            return Ok(());
+        }
+        if dc.len() < n_cases * self.n
+            || params.len() < n_cases * self.n_params
+            || out.len() < n_cases * self.charge_n_outs
+        {
+            return Err(CircuitError::Shape(
+                "charge derivative evaluation buffer too short".into(),
+            ));
+        }
+        if n_cases == 0 {
+            return Ok(());
+        }
+        let kernel = dc_kernel(mode);
+        let w = kernel.width();
+        with_worker(|wk| {
+            wk.ensure(
+                self.slots,
+                self.n,
+                self.linear.len(),
+                self.inputs.len(),
+                self.charge_n_outs,
+                0,
+                self.n_params,
+                w,
+            );
+            let mut case0 = 0usize;
+            while case0 < n_cases {
+                let real = (n_cases - case0).min(w);
+                {
+                    let x = wk.x.as_mut_slice();
+                    let pad = wk.params_pad.as_mut_slice();
+                    for lane in 0..w {
+                        let case = case0 + lane.min(real - 1);
+                        for u in 0..self.n {
+                            x[u * w + lane] = dc[case * self.n + u];
+                        }
+                        for p in 0..self.n_params {
+                            pad[lane * self.n_params + p] = params[case * self.n_params + p];
+                        }
+                    }
+                }
+                self.fill_program_vars(w, wk);
+                zym_jit::eval_multi_real_ptrs_into(program, &wk.var_ptrs, &[], &wk.out_ptrs, w)
+                    .map_err(CircuitError::Jit)?;
+                let outs = wk.outs.as_mut_slice();
+                for lane in 0..real {
+                    for k in 0..self.charge_n_outs {
+                        out[(case0 + lane) * self.charge_n_outs + k] = outs[k * w + lane];
+                    }
+                }
+                case0 += w;
+            }
+            Ok(())
+        })
+    }
+
+    /// Number of general symbolic element values compiled into the AC
+    /// expression programme.
+    pub fn ac_expr_output_count(&self) -> usize {
+        self.ac_expr_count
+    }
+
+    /// Evaluates the general symbolic element values at `n_cases` corner
+    /// parameter rows (`out` is case-major).
+    pub fn eval_ac_base_exprs_into(
+        &self,
+        params: &[f64],
+        n_cases: usize,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let Some(program) = self.ac_expr_program.as_ref() else {
+            return Ok(());
+        };
+        if self.ac_expr_count == 0 || n_cases == 0 {
+            return Ok(());
+        }
+        if params.len() < n_cases * self.n_params || out.len() < n_cases * self.ac_expr_count {
+            return Err(CircuitError::Shape(
+                "AC element value buffer too short".into(),
+            ));
+        }
+        let n_in = self.param_symbols.len();
+        let mut vars = vec![0.0f64; n_in * n_cases];
+        for (i, slot) in vars.iter_mut().enumerate() {
+            let p = i / n_cases;
+            let c = i % n_cases;
+            *slot = params[c * self.n_params + p];
+        }
+        let mut outs = vec![0.0f64; self.ac_expr_count * n_cases];
+        {
+            let var_ptrs: Vec<*const f64> =
+                (0..n_in).map(|i| vars[i * n_cases..].as_ptr()).collect();
+            let out_ptrs: Vec<*mut f64> = (0..self.ac_expr_count)
+                .map(|k| outs[k * n_cases..].as_mut_ptr())
+                .collect();
+            zym_jit::eval_multi_real_ptrs_into(program, &var_ptrs, &[], &out_ptrs, n_cases)
+                .map_err(CircuitError::Jit)?;
+        }
+        for case in 0..n_cases {
+            for k in 0..self.ac_expr_count {
+                out[case * self.ac_expr_count + k] = outs[k * n_cases + case];
+            }
+        }
+        Ok(())
+    }
+
+    /// The MNA positions of every small-signal charge stamp, as
+    /// `(row, col, derivative output, sign)`. Feeding these to
+    /// [`SparseAcPlan`]'s extra-reactive slot list yields the exact
+    /// `j*omega*dQ/dv_j` transcapacitance matrix.
+    pub(crate) fn charge_ac_entries(&self) -> Vec<(u32, u32, u32, f64)> {
+        let mut out = Vec::new();
+        for (k, deriv) in self.charge_derivs.iter().enumerate() {
+            let charge = &self.charges[deriv.charge as usize];
+            let (cp, cn) = charge.ports[deriv.port as usize];
+            for &(row_node, row_flip) in &[(charge.out_p, false), (charge.out_n, true)] {
+                let Some(row) = self.net.node_unknown(row_node) else {
+                    continue;
+                };
+                for &(col_node, col_sign) in &[(cp, 1.0f64), (cn, -1.0f64)] {
+                    let Some(col) = self.net.node_unknown(col_node) else {
+                        continue;
+                    };
+                    let sign = if row_flip { -col_sign } else { col_sign };
+                    out.push((row as u32, col as u32, k as u32, sign));
+                }
+            }
+        }
+        out
     }
 
     fn sched(&self) -> RealSched<'_> {
@@ -3003,13 +3748,26 @@ impl NonlinearDcPlan {
                 "AC derivative/port count mismatch".into(),
             ));
         }
-        let plan = SparseAcPlan::compile(&ac_net, options)?;
+        // Nonlinear charge transcapacitances: one reactive value slot per
+        // (row, col) stamp, filled per corner from `dQ/dv_j(x*)`.
+        let charge_entries = self.charge_ac_entries();
+        let extra: Vec<(usize, usize)> = charge_entries
+            .iter()
+            .map(|&(row, col, _, _)| (row as usize, col as usize))
+            .collect();
+        let charge_specs: Vec<(u32, f64)> = charge_entries
+            .iter()
+            .map(|&(_, _, out_idx, sign)| (out_idx, sign))
+            .collect();
+        let plan =
+            SparseAcPlan::compile_with_extra(&ac_net, options, &extra, &vec![0.0f64; extra.len()])?;
         Ok(NonlinearAcTemplate {
             dc: self.clone(),
             plan,
             ac_net,
             base_values: self.ac_base_values.clone(),
             deriv_elems,
+            charge_specs,
         })
     }
 
@@ -3023,6 +3781,10 @@ impl NonlinearDcPlan {
         let mut outs = vec![0.0f64; self.n_outs];
         self.eval_outputs_into(dc_solution, params, 1, SimdMode::Auto, &mut outs)?;
         let mut ac_net = self.net.clone();
+        let mut ac_exprs = vec![0.0f64; self.ac_expr_count];
+        if self.ac_expr_count > 0 {
+            self.eval_ac_base_exprs_into(params, 1, &mut ac_exprs)?;
+        }
         // Bake the numeric linear element values at this corner so the
         // returned plan is directly solvable with `solve_omega` (the template
         // path instead supplies per-corner values through the corner sweep).
@@ -3042,6 +3804,7 @@ impl NonlinearDcPlan {
                         v
                     }
                 }
+                AcBaseValue::Expr(k) => ac_exprs[k as usize],
             };
             element.set_value(ElemValue::Numeric(resolved));
         }
@@ -3059,7 +3822,22 @@ impl NonlinearDcPlan {
                 k += 1;
             }
         }
-        SparseAcPlan::compile(&ac_net, options).map_err(CircuitError::from)
+        let charge_entries = self.charge_ac_entries();
+        let extra: Vec<(usize, usize)> = charge_entries
+            .iter()
+            .map(|&(row, col, _, _)| (row as usize, col as usize))
+            .collect();
+        let mut extra_values = vec![0.0f64; extra.len()];
+        if !charge_entries.is_empty() {
+            let mut couts = vec![0.0f64; self.charge_n_outs];
+            self.eval_charge_derivs_into(dc_solution, params, 1, SimdMode::Auto, &mut couts)?;
+            for (slot, &(_, _, out_idx, sign)) in charge_entries.iter().enumerate() {
+                let value = couts[out_idx as usize];
+                extra_values[slot] = if value.is_finite() { sign * value } else { 0.0 };
+            }
+        }
+        SparseAcPlan::compile_with_extra(&ac_net, options, &extra, &extra_values)
+            .map_err(CircuitError::from)
     }
 
     /// End-to-end PVT pipeline: batch nonlinear DC solve, one exact
@@ -3155,11 +3933,13 @@ pub struct NonlinearAcTemplate {
     ac_net: Netlist,
     base_values: Vec<AcBaseValue>,
     deriv_elems: Vec<usize>,
+    /// `(charge derivative output, stamp sign)` for each extra reactive slot.
+    charge_specs: Vec<(u32, f64)>,
 }
 
 impl NonlinearAcTemplate {
     pub fn value_count(&self) -> usize {
-        self.ac_net.elements().len()
+        self.ac_net.elements().len() + self.charge_specs.len()
     }
 
     pub fn unknowns(&self) -> usize {
@@ -3196,6 +3976,10 @@ impl NonlinearAcTemplate {
         let mut outs = vec![0.0f64; self.dc.n_outs];
         self.dc
             .eval_outputs_into(dc_solution, params, 1, mode, &mut outs)?;
+        let mut ac_exprs = vec![0.0f64; self.dc.ac_expr_count];
+        if self.dc.ac_expr_count > 0 {
+            self.dc.eval_ac_base_exprs_into(params, 1, &mut ac_exprs)?;
+        }
         for (index, value) in self.base_values.iter().enumerate() {
             out[index] = match *value {
                 AcBaseValue::Static(v) => v,
@@ -3208,11 +3992,22 @@ impl NonlinearAcTemplate {
                         v
                     }
                 }
+                AcBaseValue::Expr(k) => ac_exprs[k as usize],
             };
         }
         for (k, &element) in self.deriv_elems.iter().enumerate() {
             let value = outs[self.dc.ac_deriv_outs[k] as usize];
             out[element] = if value.is_finite() { value } else { 0.0 };
+        }
+        if !self.charge_specs.is_empty() {
+            let base = self.ac_net.elements().len();
+            let mut couts = vec![0.0f64; self.dc.charge_n_outs];
+            self.dc
+                .eval_charge_derivs_into(dc_solution, params, 1, mode, &mut couts)?;
+            for (k, &(out_idx, sign)) in self.charge_specs.iter().enumerate() {
+                let value = couts[out_idx as usize];
+                out[base + k] = if value.is_finite() { sign * value } else { 0.0 };
+            }
         }
         Ok(())
     }
@@ -3236,6 +4031,11 @@ impl NonlinearAcTemplate {
         let mut outs = vec![0.0f64; n_corners * self.dc.n_outs];
         self.dc
             .eval_outputs_into(dc_solutions, corner_params, n_corners, mode, &mut outs)?;
+        let mut ac_exprs = vec![0.0f64; n_corners * self.dc.ac_expr_count];
+        if self.dc.ac_expr_count > 0 {
+            self.dc
+                .eval_ac_base_exprs_into(corner_params, n_corners, &mut ac_exprs)?;
+        }
         for case in 0..n_corners {
             let row = &mut out[case * n_values..(case + 1) * n_values];
             let params = &corner_params[case * self.dc.n_params..(case + 1) * self.dc.n_params];
@@ -3251,12 +4051,33 @@ impl NonlinearAcTemplate {
                             v
                         }
                     }
+                    AcBaseValue::Expr(k) => ac_exprs[case * self.dc.ac_expr_count + k as usize],
                 };
             }
             let outputs = &outs[case * self.dc.n_outs..(case + 1) * self.dc.n_outs];
             for (k, &element) in self.deriv_elems.iter().enumerate() {
                 let value = outputs[self.dc.ac_deriv_outs[k] as usize];
                 row[element] = if value.is_finite() { value } else { 0.0 };
+            }
+        }
+        if !self.charge_specs.is_empty() {
+            let base = self.ac_net.elements().len();
+            let mut couts = vec![0.0f64; n_corners * self.dc.charge_n_outs];
+            self.dc.eval_charge_derivs_into(
+                dc_solutions,
+                corner_params,
+                n_corners,
+                mode,
+                &mut couts,
+            )?;
+            for case in 0..n_corners {
+                let row = &mut out[case * n_values..(case + 1) * n_values];
+                let charges =
+                    &couts[case * self.dc.charge_n_outs..(case + 1) * self.dc.charge_n_outs];
+                for (k, &(out_idx, sign)) in self.charge_specs.iter().enumerate() {
+                    let value = charges[out_idx as usize];
+                    row[base + k] = if value.is_finite() { sign * value } else { 0.0 };
+                }
             }
         }
         Ok(())

@@ -1036,6 +1036,11 @@ impl PyNonlinearNetlist {
     }
 
     #[getter]
+    fn num_charges(&self) -> usize {
+        self.net.charge_count()
+    }
+
+    #[getter]
     fn param_names(&self) -> Vec<String> {
         self.net.param_names().to_vec()
     }
@@ -1192,6 +1197,98 @@ impl PyNonlinearNetlist {
         Ok(self
             .net
             .add_nonlinear_current(NodeId(out_p), NodeId(out_n), &ports, id))
+    }
+
+    /// Charge-conserving nonlinear capacitance: `i = dQ/dt` from `out_p` to
+    /// `out_n`, with `Q` written in terms of the control ports.
+    fn add_nonlinear_charge(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_ports: Vec<(u32, u32)>,
+        expr: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let id = self.expr(expr)?;
+        let ports: Vec<(NodeId, NodeId)> = ctrl_ports
+            .into_iter()
+            .map(|(p, n)| (NodeId(p), NodeId(n)))
+            .collect();
+        Ok(self
+            .net
+            .add_nonlinear_charge(NodeId(out_p), NodeId(out_n), &ports, id))
+    }
+
+    /// SPICE junction capacitor with the smooth singularity-free depletion
+    /// charge.
+    #[pyo3(signature = (p, n, cjo, vj, m, fc=None))]
+    fn add_junction_cap(
+        &mut self,
+        p: u32,
+        n: u32,
+        cjo: &Bound<'_, PyAny>,
+        vj: &Bound<'_, PyAny>,
+        m: &Bound<'_, PyAny>,
+        fc: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let cjo = self.value(cjo)?;
+        let vj = self.value(vj)?;
+        let m = self.value(m)?;
+        let fc = match fc {
+            Some(value) => self.value(value)?,
+            None => zym_circuit::ElemValue::Numeric(0.5),
+        };
+        self.net
+            .add_junction_cap(NodeId(p), NodeId(n), cjo, vj, m, fc)
+            .map_err(map_error)
+    }
+
+    /// Diode current plus the full depletion + diffusion charge model.
+    /// Returns `(diode_current_index, charge_index)`.
+    #[pyo3(signature = (p, n, is_expr, nvt_expr, cjo, vj, m, fc=None, tt=None))]
+    fn add_diode_with_cap(
+        &mut self,
+        p: u32,
+        n: u32,
+        is_expr: &Bound<'_, PyAny>,
+        nvt_expr: &Bound<'_, PyAny>,
+        cjo: &Bound<'_, PyAny>,
+        vj: &Bound<'_, PyAny>,
+        m: &Bound<'_, PyAny>,
+        fc: Option<&Bound<'_, PyAny>>,
+        tt: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(usize, usize)> {
+        let is = self.value(is_expr)?;
+        let nvt = self.value(nvt_expr)?;
+        let cjo = self.value(cjo)?;
+        let vj = self.value(vj)?;
+        let m = self.value(m)?;
+        let fc = match fc {
+            Some(value) => self.value(value)?,
+            None => zym_circuit::ElemValue::Numeric(0.5),
+        };
+        let tt = match tt {
+            Some(value) => self.value(value)?,
+            None => zym_circuit::ElemValue::Numeric(0.0),
+        };
+        self.net
+            .add_diode_with_cap(NodeId(p), NodeId(n), is, nvt, cjo, vj, m, fc, tt)
+            .map_err(map_error)
+    }
+
+    /// Meyer-style multi-terminal gate charge `Q_g(V_gs, V_gd)`.
+    fn add_gate_charge(
+        &mut self,
+        g: u32,
+        s: u32,
+        d: u32,
+        cox: &Bound<'_, PyAny>,
+        vfb: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let cox = self.value(cox)?;
+        let vfb = self.value(vfb)?;
+        self.net
+            .add_gate_charge(NodeId(g), NodeId(s), NodeId(d), cox, vfb)
+            .map_err(map_error)
     }
 
     /// Compiles the merged topology, exact symbolic Jacobian and factorisation
@@ -2159,4 +2256,193 @@ impl PyNonlinearTransientPlan {
         d.set_item("max_steps", result.max_steps)?;
         Ok(d.into_any().unbind())
     }
+}
+
+// ----------------------------------------------------------------------
+// SPICE frontend
+// ----------------------------------------------------------------------
+
+/// A parsed SPICE `.cir` deck: a ready-to-compile netlist plus analyses.
+#[pyclass(module = "zym", name = "SpiceCircuit")]
+pub struct PySpiceCircuit {
+    title: String,
+    net: Option<NonlinearNetlist>,
+    node_map: Vec<(String, NodeId)>,
+    param_defaults: Vec<(String, f64)>,
+    initial_conditions: Vec<(NodeId, f64)>,
+    analyses: Vec<zym_circuit::spice::SpiceAnalysis>,
+}
+
+impl PySpiceCircuit {
+    fn from_circuit(circuit: zym_circuit::spice::SpiceCircuit) -> Self {
+        Self {
+            title: circuit.title,
+            net: Some(circuit.netlist),
+            node_map: circuit.node_map,
+            param_defaults: circuit.param_defaults,
+            initial_conditions: circuit.initial_conditions,
+            analyses: circuit.analyses,
+        }
+    }
+
+    fn net(&mut self) -> PyResult<&NonlinearNetlist> {
+        self.net.as_ref().ok_or_else(|| {
+            PyValueError::new_err(
+                "SpiceCircuit.netlist has already been taken; parse the deck again for a new builder",
+            )
+        })
+    }
+}
+
+#[pymethods]
+impl PySpiceCircuit {
+    #[getter]
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The flattened [`NonlinearNetlist`].
+    ///
+    /// The netlist is *moved* out of the parsed circuit, so access it once
+    /// (`net = parse_spice(text).netlist`). All remaining metadata stays
+    /// available on the circuit object.
+    #[getter]
+    fn netlist(&mut self) -> PyResult<PyNonlinearNetlist> {
+        let net = self.net.take().ok_or_else(|| {
+            PyValueError::new_err(
+                "SpiceCircuit.netlist has already been taken; parse the deck again for a new builder",
+            )
+        })?;
+        Ok(PyNonlinearNetlist {
+            ctx: global_state(),
+            net,
+        })
+    }
+
+    #[getter]
+    fn num_nodes(&self) -> u32 {
+        self.node_map.len() as u32
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.param_defaults.len()
+    }
+
+    fn param_defaults(&self) -> Vec<(String, f64)> {
+        self.param_defaults.clone()
+    }
+
+    fn param_default(&self, name: &str) -> Option<f64> {
+        let key = name.trim().to_ascii_lowercase();
+        self.param_defaults
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, v)| v)
+    }
+
+    fn initial_conditions(&self) -> Vec<(u32, f64)> {
+        self.initial_conditions
+            .iter()
+            .map(|&(node, value)| (node.0, value))
+            .collect()
+    }
+
+    fn node_id(&self, name: &str) -> PyResult<u32> {
+        let key = name.trim().to_ascii_lowercase();
+        if key == "0" || key == "gnd" {
+            return Ok(0);
+        }
+        self.node_map
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, id)| id.0)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown node '{name}'")))
+    }
+
+    fn node_names(&self) -> Vec<String> {
+        self.node_map.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Parsed analyses as `("op",)`, `("dc", src, start, stop, step)`,
+    /// `("ac", kind, n_points, f_start, f_stop)` and
+    /// `("tran", t_step, t_stop, t_start, uic)` tuples.
+    fn analyses(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        use zym_circuit::spice::SpiceAnalysis;
+        let list = PyList::empty(py);
+        for analysis in &self.analyses {
+            match analysis {
+                SpiceAnalysis::Op => list.append("op")?,
+                SpiceAnalysis::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                } => list.append(("dc", source.clone(), *start, *stop, *step))?,
+                SpiceAnalysis::Ac {
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    list.append(("ac", kind, *n_points, *f_start, *f_stop))?
+                }
+                SpiceAnalysis::Tran {
+                    t_step,
+                    t_stop,
+                    t_start,
+                    uic,
+                } => list.append(("tran", *t_step, *t_stop, *t_start, *uic))?,
+            }
+        }
+        Ok(list.into())
+    }
+
+    /// Compiles the DC plan without moving the netlist out.
+    fn compile_dc_plan(&mut self) -> PyResult<PyNonlinearDcPlan> {
+        let plan = NonlinearDcPlan::compile(self.net()?).map_err(map_error)?;
+        Ok(PyNonlinearDcPlan { plan })
+    }
+
+    /// Compiles the transient plan without moving the netlist out.
+    #[pyo3(signature = (method="bdf2", ic="dc", max_newton_iters=50))]
+    fn compile_transient_plan(
+        &mut self,
+        method: &str,
+        ic: &str,
+        max_newton_iters: usize,
+    ) -> PyResult<PyNonlinearTransientPlan> {
+        let config = zym_circuit::TransientConfig {
+            method: transient_method(method)?,
+            ic: initial_condition(ic, None)?,
+            max_newton_iters,
+            ..Default::default()
+        };
+        let plan =
+            zym_circuit::NonlinearTransientPlan::compile(self.net()?, config).map_err(map_error)?;
+        Ok(PyNonlinearTransientPlan { plan })
+    }
+}
+
+/// Parses a SPICE `.cir` deck.
+#[pyfunction]
+#[pyo3(signature = (text, symbolic_params=None, temp_k=300.15))]
+pub fn parse_spice(
+    text: &str,
+    symbolic_params: Option<Vec<String>>,
+    temp_k: f64,
+) -> PyResult<PySpiceCircuit> {
+    let config = zym_circuit::spice::SpiceParseConfig {
+        symbolic_params: symbolic_params.unwrap_or_default(),
+        temp_k,
+        ..Default::default()
+    };
+    let circuit = zym_circuit::spice::parse_spice(text, &config)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PySpiceCircuit::from_circuit(circuit))
 }

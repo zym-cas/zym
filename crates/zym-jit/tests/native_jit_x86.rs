@@ -698,8 +698,11 @@ fn real_hypot2_logsumexp2_powf_match_interpreter() {
             ],
         ),
     );
-    let powf = arena.pow(B, x, arena.rat(B, 3, 2));
-    let program = compile_multi(&arena, &[hypot, lse, powf], &[xs, ys], &[]).unwrap();
+    // `x^(3/2)` lowers to `x * sqrt(x)`; a symbolic exponent keeps the
+    // general (now inlined) `Powf` opcode in the programme.
+    let half_pow = arena.pow(B, x, arena.rat(B, 3, 2));
+    let powf = arena.pow(B, x, y);
+    let program = compile_multi(&arena, &[hypot, lse, half_pow, powf], &[xs, ys], &[]).unwrap();
     // The lowering must have recognized the stable patterns.
     assert!(program
         .instrs
@@ -713,6 +716,10 @@ fn real_hypot2_logsumexp2_powf_match_interpreter() {
         .instrs
         .iter()
         .any(|i| i.op_kind() == Some(Opcode::Powf)));
+    assert!(program
+        .instrs
+        .iter()
+        .any(|i| i.op_kind() == Some(Opcode::Sqrt)));
 
     // Ordinary grid.
     for n in [0, 1, 3, 4, 7, 8, 9, 33, 127] {

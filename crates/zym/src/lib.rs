@@ -97,6 +97,10 @@ pub use expr::Expr;
 pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
 /// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
 pub use zym_circuit as circuit;
+/// Zero-dependency SPICE `.cir` frontend.
+pub use zym_circuit::spice::{
+    parse_spice, SpiceAnalysis, SpiceCircuit, SpiceError, SpiceParseConfig, SpiceSweep,
+};
 /// Unified SIMD backend selection shared by the AC/DC/transient/MNA engines.
 pub use zym_circuit::SimdMode;
 /// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
@@ -111,8 +115,8 @@ pub use zym_circuit::{
 };
 /// Compiled nonlinear DC / PVT Newton engine and DC -> AC linearization.
 pub use zym_circuit::{
-    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCurrent,
-    NonlinearDcPlan, NonlinearNetlist,
+    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,
+    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
 
 /// Exact arbitrary-precision integer used by [`IntMatrix`].

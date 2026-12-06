@@ -74,6 +74,13 @@ impl AlignedBuf {
         let len = self.len;
         &mut self.data[offset..offset + len]
     }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[f64] {
+        let offset = self.offset;
+        let len = self.len;
+        &self.data[offset..offset + len]
+    }
 }
 
 /// Reusable per-worker SIMD scratch.

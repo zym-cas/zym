@@ -618,6 +618,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNonlinearNetlist>()?;
     m.add_class::<circuit::PyNonlinearDcPlan>()?;
     m.add_class::<circuit::PyNonlinearTransientPlan>()?;
+    m.add_class::<circuit::PySpiceCircuit>()?;
 
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;
@@ -627,6 +628,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(groebner, m)?)?;
     m.add_function(wrap_pyfunction!(solve_system, m)?)?;
     m.add_function(wrap_pyfunction!(compiled::compile, m)?)?;
+    m.add_function(wrap_pyfunction!(circuit::parse_spice, m)?)?;
     m.add_function(wrap_pyfunction!(expr::parallel, m)?)?;
     m.add_function(wrap_pyfunction!(expr::py_float, m)?)?;
     m.add_function(wrap_pyfunction!(expr::py_rational, m)?)?;

@@ -751,6 +751,11 @@ impl ZymNonlinearNetlist {
         self.net.devices().len()
     }
 
+    #[wasm_bindgen(getter, js_name = numCharges)]
+    pub fn num_charges(&self) -> usize {
+        self.net.charge_count()
+    }
+
     #[wasm_bindgen(js_name = paramNames)]
     pub fn param_names(&self) -> js_sys::Array {
         let out = js_sys::Array::new();
@@ -909,6 +914,103 @@ impl ZymNonlinearNetlist {
         Ok(self
             .net
             .add_nonlinear_current(NodeId(out_p), NodeId(out_n), &ports, id))
+    }
+
+    /// Charge-conserving nonlinear capacitance `i = dQ/dt` from `outP` to
+    /// `outN`, with `Q` written in terms of `ctrlPorts`.
+    #[wasm_bindgen(js_name = addNonlinearCharge)]
+    pub fn add_nonlinear_charge(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_ports: &js_sys::Array,
+        expr: JsValue,
+    ) -> Result<usize> {
+        let mut ports = Vec::with_capacity(ctrl_ports.length() as usize);
+        for pair in ctrl_ports.iter() {
+            let pair = pair
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| invalid("ctrlPorts must be a list of [p, n] pairs"))?;
+            if pair.length() != 2 {
+                return Err(invalid("ctrlPorts entries must be [p, n]"));
+            }
+            let p = pair.get(0).as_f64().ok_or_else(|| invalid("port p"))? as u32;
+            let n = pair.get(1).as_f64().ok_or_else(|| invalid("port n"))? as u32;
+            ports.push((NodeId(p), NodeId(n)));
+        }
+        let id = self.expr(&expr, "expr")?;
+        Ok(self
+            .net
+            .add_nonlinear_charge(NodeId(out_p), NodeId(out_n), &ports, id))
+    }
+
+    /// SPICE junction capacitor (smooth, singularity-free depletion charge).
+    #[wasm_bindgen(js_name = addJunctionCap)]
+    pub fn add_junction_cap(
+        &mut self,
+        p: u32,
+        n: u32,
+        cjo: JsValue,
+        vj: JsValue,
+        m: JsValue,
+        fc: Option<f64>,
+    ) -> Result<usize> {
+        let cjo = self.value(&cjo, "cjo")?;
+        let vj = self.value(&vj, "vj")?;
+        let m = self.value(&m, "m")?;
+        let fc = ElemValue::Numeric(fc.unwrap_or(0.5));
+        self.net
+            .add_junction_cap(NodeId(p), NodeId(n), cjo, vj, m, fc)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Diode current plus the full depletion + diffusion charge model.
+    /// Returns `[diodeIndex, chargeIndex]`.
+    #[wasm_bindgen(js_name = addDiodeWithCap)]
+    pub fn add_diode_with_cap(
+        &mut self,
+        p: u32,
+        n: u32,
+        is_expr: JsValue,
+        nvt_expr: JsValue,
+        cjo: JsValue,
+        vj: JsValue,
+        m: JsValue,
+        fc: Option<f64>,
+        tt: Option<f64>,
+    ) -> Result<js_sys::Array> {
+        let is = self.value(&is_expr, "is")?;
+        let nvt = self.value(&nvt_expr, "nvt")?;
+        let cjo = self.value(&cjo, "cjo")?;
+        let vj = self.value(&vj, "vj")?;
+        let m = self.value(&m, "m")?;
+        let fc = ElemValue::Numeric(fc.unwrap_or(0.5));
+        let tt = ElemValue::Numeric(tt.unwrap_or(0.0));
+        let (diode, charge) = self
+            .net
+            .add_diode_with_cap(NodeId(p), NodeId(n), is, nvt, cjo, vj, m, fc, tt)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&JsValue::from_f64(diode as f64));
+        out.push(&JsValue::from_f64(charge as f64));
+        Ok(out)
+    }
+
+    /// Meyer-style multi-terminal gate charge `Q_g(V_gs, V_gd)`.
+    #[wasm_bindgen(js_name = addGateCharge)]
+    pub fn add_gate_charge(
+        &mut self,
+        g: u32,
+        s: u32,
+        d: u32,
+        cox: JsValue,
+        vfb: JsValue,
+    ) -> Result<usize> {
+        let cox = self.value(&cox, "cox")?;
+        let vfb = self.value(&vfb, "vfb")?;
+        self.net
+            .add_gate_charge(NodeId(g), NodeId(s), NodeId(d), cox, vfb)
+            .map_err(|e| invalid(e.to_string()))
     }
 
     #[wasm_bindgen(js_name = compileDcPlan)]
@@ -1401,4 +1503,203 @@ impl ZymNonlinearTransientPlan {
         out.push(&JsValue::from_f64(result.total_newton_iters as f64));
         Ok(out)
     }
+}
+
+// ----------------------------------------------------------------------
+// SPICE frontend
+// ----------------------------------------------------------------------
+
+/// A parsed SPICE `.cir` deck.
+#[wasm_bindgen]
+pub struct ZymSpiceCircuit {
+    title: String,
+    net: Option<NonlinearNetlist>,
+    node_map: Vec<(String, NodeId)>,
+    param_defaults: Vec<(String, f64)>,
+    initial_conditions: Vec<(NodeId, f64)>,
+    analyses: Vec<zym_circuit::spice::SpiceAnalysis>,
+}
+
+#[wasm_bindgen]
+impl ZymSpiceCircuit {
+    #[wasm_bindgen(getter)]
+    pub fn title(&self) -> String {
+        self.title.clone()
+    }
+
+    /// The flattened netlist.
+    ///
+    /// The netlist is moved out of the parsed circuit, so access it once
+    /// (`const net = circuit.netlist`). Metadata stays available afterwards.
+    #[wasm_bindgen(getter)]
+    pub fn netlist(&mut self) -> Result<ZymNonlinearNetlist> {
+        let net = self.net.take().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        Ok(ZymNonlinearNetlist {
+            ctx: crate::context::global_state(),
+            net,
+        })
+    }
+
+    #[wasm_bindgen(js_name = takeNetlist)]
+    pub fn take_netlist(&mut self) -> Result<ZymNonlinearNetlist> {
+        self.netlist()
+    }
+
+    #[wasm_bindgen(getter, js_name = numNodes)]
+    pub fn num_nodes(&self) -> usize {
+        self.node_map.len()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.param_defaults.len()
+    }
+
+    #[wasm_bindgen(js_name = nodeId)]
+    pub fn node_id(&self, name: &str) -> Result<u32> {
+        let key = name.trim().to_ascii_lowercase();
+        if key == "0" || key == "gnd" {
+            return Ok(0);
+        }
+        self.node_map
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, id)| id.0)
+            .ok_or_else(|| invalid(format!("unknown node '{name}'")))
+    }
+
+    #[wasm_bindgen(js_name = nodeNames)]
+    pub fn node_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for (name, _) in &self.node_map {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    /// `[[name, default], ...]` aligned with the netlist parameter order.
+    #[wasm_bindgen(js_name = paramDefaults)]
+    pub fn param_defaults(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for (name, value) in &self.param_defaults {
+            let pair = js_sys::Array::new();
+            pair.push(&JsValue::from_str(name));
+            pair.push(&JsValue::from_f64(*value));
+            out.push(&pair);
+        }
+        out
+    }
+
+    #[wasm_bindgen(js_name = paramDefault)]
+    pub fn param_default(&self, name: &str) -> Option<f64> {
+        let key = name.trim().to_ascii_lowercase();
+        self.param_defaults
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, value)| value)
+    }
+
+    #[wasm_bindgen(js_name = initialConditions)]
+    pub fn initial_conditions(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for &(node, value) in &self.initial_conditions {
+            let pair = js_sys::Array::new();
+            pair.push(&JsValue::from_f64(node.0 as f64));
+            pair.push(&JsValue::from_f64(value));
+            out.push(&pair);
+        }
+        out
+    }
+
+    #[wasm_bindgen(js_name = analyses)]
+    pub fn analyses(&self) -> js_sys::Array {
+        use zym_circuit::spice::SpiceAnalysis;
+        let out = js_sys::Array::new();
+        for analysis in &self.analyses {
+            let entry = js_sys::Array::new();
+            match analysis {
+                SpiceAnalysis::Op => {
+                    entry.push(&JsValue::from_str("op"));
+                }
+                SpiceAnalysis::Dc {
+                    source,
+                    start,
+                    stop,
+                    step,
+                } => {
+                    entry.push(&JsValue::from_str("dc"));
+                    entry.push(&JsValue::from_str(source));
+                    entry.push(&JsValue::from_f64(*start));
+                    entry.push(&JsValue::from_f64(*stop));
+                    entry.push(&JsValue::from_f64(*step));
+                }
+                SpiceAnalysis::Ac {
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    entry.push(&JsValue::from_str("ac"));
+                    entry.push(&JsValue::from_str(kind));
+                    entry.push(&JsValue::from_f64(*n_points as f64));
+                    entry.push(&JsValue::from_f64(*f_start));
+                    entry.push(&JsValue::from_f64(*f_stop));
+                }
+                SpiceAnalysis::Tran {
+                    t_step,
+                    t_stop,
+                    t_start,
+                    uic,
+                } => {
+                    entry.push(&JsValue::from_str("tran"));
+                    entry.push(&JsValue::from_f64(*t_step));
+                    entry.push(&JsValue::from_f64(*t_stop));
+                    entry.push(&JsValue::from_f64(*t_start));
+                    entry.push(&JsValue::from_bool(*uic));
+                }
+            }
+            out.push(&entry);
+        }
+        out
+    }
+}
+
+/// Parses a SPICE `.cir` deck into a [`ZymSpiceCircuit`].
+#[wasm_bindgen(js_name = parseSpice)]
+pub fn parse_spice(
+    text: &str,
+    symbolic_params: Option<js_sys::Array>,
+    temp_k: Option<f64>,
+) -> Result<ZymSpiceCircuit> {
+    let mut symbolic = Vec::new();
+    if let Some(params) = symbolic_params {
+        for value in params.iter() {
+            let Some(name) = value.as_string() else {
+                return Err(invalid("symbolicParams must be an array of names"));
+            };
+            symbolic.push(name);
+        }
+    }
+    let config = zym_circuit::spice::SpiceParseConfig {
+        symbolic_params: symbolic,
+        temp_k: temp_k.unwrap_or(300.15),
+        ..Default::default()
+    };
+    let circuit =
+        zym_circuit::spice::parse_spice(text, &config).map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSpiceCircuit {
+        title: circuit.title,
+        net: Some(circuit.netlist),
+        node_map: circuit.node_map,
+        param_defaults: circuit.param_defaults,
+        initial_conditions: circuit.initial_conditions,
+        analyses: circuit.analyses,
+    })
 }
