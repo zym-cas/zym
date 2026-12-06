@@ -13,6 +13,10 @@ struct CountingAllocator;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+/// The two tests share the process-wide counter, so their measurement
+/// windows must not overlap: the harness runs them on separate threads.
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ACTIVE.load(Ordering::Relaxed) {
@@ -58,8 +62,28 @@ fn ladder(stages: usize) -> NonlinearNetlist {
     net
 }
 
+/// Same ladder, but with symbolic diode `Is`/`nVt` parameters so the adjoint
+/// fused-program path (not just the linear tables) is exercised.
+fn param_ladder(stages: usize) -> NonlinearNetlist {
+    let mut net = NonlinearNetlist::new();
+    let vdd = net.node("vdd");
+    let p_vdd = net.param("vdd");
+    let p_is = net.param("is");
+    let p_nvt = net.param("nvt");
+    net.add_vsrc(vdd, GND, p_vdd);
+    let mut prev = vdd;
+    for _ in 0..stages {
+        let node = net.add_node();
+        net.add_resistor(prev, node, 25.0);
+        net.add_diode(node, GND, p_is, p_nvt).expect("diode");
+        prev = node;
+    }
+    net
+}
+
 #[test]
 fn newton_hot_loop_allocates_nothing() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let net = ladder(30);
     let plan = NonlinearDcPlan::compile(&net).expect("plan");
     let cfg = DcSolveConfig::default();
@@ -103,6 +127,61 @@ fn newton_hot_loop_allocates_nothing() {
         assert_eq!(
             allocations, 0,
             "{mode:?} performed {allocations} heap allocation(s) in the Newton loop"
+        );
+    }
+}
+
+#[test]
+fn dc_adjoint_hot_loops_allocate_nothing() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let net = param_ladder(30);
+    let plan = NonlinearDcPlan::compile(&net).expect("plan");
+    let cfg = DcSolveConfig::default();
+    let probe = plan.unknowns() - 1;
+    let n_params = plan.param_count();
+    assert_eq!(n_params, 3);
+
+    for &(mode, cases) in &[
+        (SimdMode::Off, 1usize),
+        (SimdMode::Avx2, 4usize),
+        (SimdMode::Avx512, 8usize),
+        (SimdMode::Auto, 8usize),
+    ] {
+        if !mode.is_available() {
+            continue;
+        }
+        let mut corners = Vec::with_capacity(cases * n_params);
+        for i in 0..cases {
+            corners.extend_from_slice(&[2.0 + 0.25 * i as f64, 1e-13, 0.025_852]);
+        }
+        let dloss: Vec<f64> = (0..cases).map(|i| 1.0 + 0.1 * i as f64).collect();
+        let mut probes = vec![0.0f64; cases];
+        let mut grads = vec![0.0f64; cases * n_params];
+        let mut sens = vec![0.0f64; cases * n_params];
+        let run_vjp = |probes: &mut [f64], grads: &mut [f64]| {
+            plan.solve_batch_vjp_into(&corners, &[probe], &dloss, probes, grads, &cfg, mode)
+                .expect("vjp")
+        };
+        let run_sens = |probes: &mut [f64], sens: &mut [f64]| {
+            plan.solve_batch_sensitivities_into(&corners, &[probe], probes, sens, &cfg, mode)
+                .expect("sens")
+        };
+        for _ in 0..3 {
+            run_vjp(&mut probes, &mut grads);
+            run_sens(&mut probes, &mut sens);
+        }
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::SeqCst);
+        let vres = run_vjp(&mut probes, &mut grads);
+        let sres = run_sens(&mut probes, &mut sens);
+        ACTIVE.store(false, Ordering::SeqCst);
+        let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+        assert_eq!(vres.failed, 0, "{mode:?} VJP did not converge");
+        assert_eq!(sres.failed, 0, "{mode:?} sensitivities did not converge");
+        assert_eq!(vres.fallback_cases, 0, "{mode:?} VJP used a fallback");
+        assert_eq!(
+            allocations, 0,
+            "{mode:?} performed {allocations} heap allocation(s) in the DC adjoint loop"
         );
     }
 }

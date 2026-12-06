@@ -492,6 +492,84 @@ pub struct AdaptiveBatchResult {
 }
 
 // ----------------------------------------------------------------------
+// Zero-cost reverse-pass stage tracing (`ZYM_ADJOINT_TRACE=1`)
+// ----------------------------------------------------------------------
+
+/// Stage breakdown of the reverse discrete-adjoint pass.
+///
+/// This is a diagnostic surface used by `benches/adjoint_dc_transient.rs`.
+/// Timers are only read when `ZYM_ADJOINT_TRACE` is set, so the default path
+/// pays a single predictable `Option` branch per stage.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdjointStageTrace {
+    pub fwd_traj_ns: u64,
+    pub rev_prog_ns: u64,
+    pub rev_stamp_factor_ns: u64,
+    pub rev_rhs_ns: u64,
+    pub rev_transpose_ns: u64,
+    pub rev_accum_ns: u64,
+    pub static_contract_ns: u64,
+    pub dcop_ns: u64,
+    pub blocks: u64,
+}
+
+static TRACE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static TRACE_FWD_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_PROG_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_STAMP_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_RHS_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_TRANSPOSE_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_ACCUM_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_STATIC_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_DCOP_NS: AtomicU64 = AtomicU64::new(0);
+static TRACE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn adjoint_trace_on() -> bool {
+    *TRACE_ON.get_or_init(|| std::env::var_os("ZYM_ADJOINT_TRACE").is_some())
+}
+
+#[inline]
+fn trace_add(slot: &AtomicU64, start: std::time::Instant) {
+    slot.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Clears the stage-trace counters. No-op unless tracing is enabled.
+#[doc(hidden)]
+pub fn adjoint_trace_reset() {
+    for slot in [
+        &TRACE_FWD_NS,
+        &TRACE_PROG_NS,
+        &TRACE_STAMP_NS,
+        &TRACE_RHS_NS,
+        &TRACE_TRANSPOSE_NS,
+        &TRACE_ACCUM_NS,
+        &TRACE_STATIC_NS,
+        &TRACE_DCOP_NS,
+        &TRACE_BLOCKS,
+    ] {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of the accumulated stage times (sum over every worker block).
+#[doc(hidden)]
+pub fn adjoint_trace_snapshot() -> AdjointStageTrace {
+    AdjointStageTrace {
+        fwd_traj_ns: TRACE_FWD_NS.load(Ordering::Relaxed),
+        rev_prog_ns: TRACE_PROG_NS.load(Ordering::Relaxed),
+        rev_stamp_factor_ns: TRACE_STAMP_NS.load(Ordering::Relaxed),
+        rev_rhs_ns: TRACE_RHS_NS.load(Ordering::Relaxed),
+        rev_transpose_ns: TRACE_TRANSPOSE_NS.load(Ordering::Relaxed),
+        rev_accum_ns: TRACE_ACCUM_NS.load(Ordering::Relaxed),
+        static_contract_ns: TRACE_STATIC_NS.load(Ordering::Relaxed),
+        dcop_ns: TRACE_DCOP_NS.load(Ordering::Relaxed),
+        blocks: TRACE_BLOCKS.load(Ordering::Relaxed),
+    }
+}
+
+// ----------------------------------------------------------------------
 // Plan internals
 // ----------------------------------------------------------------------
 
@@ -622,6 +700,7 @@ struct StepBufs {
     src_base: AlignedBuf,
     vars: AlignedBuf,
     outs: AlignedBuf,
+    adj_outs: AlignedBuf,
     params_pad: AlignedBuf,
     x_prev: AlignedBuf,
     x_prev2: AlignedBuf,
@@ -636,6 +715,7 @@ struct StepBufs {
     t: [f64; 8],
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
+    adj_out_ptrs: Vec<*mut f64>,
 }
 
 impl StepBufs {
@@ -647,17 +727,18 @@ impl StepBufs {
         n_coeff: usize,
         n_inputs: usize,
         n_outs: usize,
+        n_adj_outs: usize,
         n_params: usize,
         n_caps: usize,
         n_inds: usize,
         w: usize,
     ) {
         self.vals.ensure(slots * w);
-        self.r.ensure(n * w);
+        self.r.ensure((n + 1) * w);
         self.rhs.ensure(n * w);
-        self.x_perm.ensure(n * w);
+        self.x_perm.ensure((n + 1) * w);
         self.inv.ensure(n * w);
-        self.x.ensure(n * w);
+        self.x.ensure((n + 1) * w);
         self.coeff.ensure(n_coeff.max(1) * w);
         self.lin_base.ensure(slots * w);
         self.lin_static.ensure(slots * w);
@@ -665,9 +746,10 @@ impl StepBufs {
         self.src_base.ensure(n * w);
         self.vars.ensure(n_inputs.max(1) * w);
         self.outs.ensure(n_outs.max(1) * w);
+        self.adj_outs.ensure(n_adj_outs.max(1) * w);
         self.params_pad.ensure(n_params.max(1) * w);
-        self.x_prev.ensure(n * w);
-        self.x_prev2.ensure(n * w);
+        self.x_prev.ensure((n + 1) * w);
+        self.x_prev2.ensure((n + 1) * w);
         self.x_prev3.ensure(n * w);
         self.pred.ensure(n * w);
         self.cap_val.ensure(n_caps.max(1) * w);
@@ -690,12 +772,54 @@ impl StepBufs {
             // SAFETY: `i < n_outs` and the buffer is `n_outs * w` long.
             self.out_ptrs.push(unsafe { obits.add(i * w) as *mut f64 });
         }
+        let abits = self.adj_outs.as_mut_slice().as_ptr();
+        self.adj_out_ptrs.clear();
+        self.adj_out_ptrs.reserve(n_adj_outs);
+        for i in 0..n_adj_outs {
+            // SAFETY: `i < n_adj_outs` and the buffer is `n_adj_outs * w` long.
+            self.adj_out_ptrs
+                .push(unsafe { abits.add(i * w) as *mut f64 });
+        }
     }
+
+    /// Sizes the fused reverse-program output buffer for the VJP pass only.
+    fn ensure_adjoint(&mut self, n_adj_outs: usize, w: usize) {
+        self.adj_outs.ensure(n_adj_outs.max(1) * w);
+        let bits = self.adj_outs.as_mut_slice().as_ptr();
+        self.adj_out_ptrs.clear();
+        self.adj_out_ptrs.reserve(n_adj_outs);
+        for i in 0..n_adj_outs {
+            // SAFETY: `i < n_adj_outs` and the buffer is `n_adj_outs * w` long.
+            self.adj_out_ptrs
+                .push(unsafe { bits.add(i * w) as *mut f64 });
+        }
+    }
+}
+
+/// Reusable reverse-pass storage: the full state trajectory plus the two
+/// lagged adjoint / reactive co-state vectors.
+#[derive(Default)]
+struct AdjointScratch {
+    hist: AlignedBuf,
+    lam_cur: AlignedBuf,
+    lam_next: AlignedBuf,
+    lam_next2: AlignedBuf,
+    mu_cur: AlignedBuf,
+    mu_next: AlignedBuf,
+    base_common: AlignedBuf,
+    base_step1: AlignedBuf,
+    coefs: AlignedBuf,
+    a_lin: AlignedBuf,
+    a_reac: AlignedBuf,
+    a_rhs: AlignedBuf,
+    grad_vec: AlignedBuf,
+    dloss: AlignedBuf,
 }
 
 struct TransientWorkerScratch {
     block: StepBufs,
     scalar: StepBufs,
+    adj: AdjointScratch,
 }
 
 impl Default for TransientWorkerScratch {
@@ -703,6 +827,7 @@ impl Default for TransientWorkerScratch {
         Self {
             block: StepBufs::default(),
             scalar: StepBufs::default(),
+            adj: AdjointScratch::default(),
         }
     }
 }
@@ -740,6 +865,8 @@ pub struct NonlinearTransientPlan {
     u_off: Vec<u32>,
     u_col: Vec<u32>,
     u_slot: Vec<u32>,
+    l_off: Vec<u32>,
+    l_op: Vec<u32>,
     linear: Vec<LinearStamp>,
     rhs_stamps: Vec<RhsStamp>,
     diag_slots: Vec<usize>,
@@ -754,9 +881,21 @@ pub struct NonlinearTransientPlan {
     n_outs: usize,
     current_stamps: Vec<CurrentStamp>,
     jac_stamps: Vec<JacStamp>,
+    reverse_jac_stamps: Vec<JacStamp>,
     n_params: usize,
     param_names: Vec<String>,
     param_symbols: Vec<SymbolId>,
+    adjoint_program: crate::adjoint::AdjointProgram,
+    n_devices: usize,
+    adj_lin_plans: Vec<crate::adjoint::LinearBranchPlan>,
+    adj_reac_plans: Vec<crate::adjoint::ReactiveBranchPlan>,
+    adj_lin_kernels: Vec<crate::adjoint_kernels::LinKernel>,
+    adj_reac_kernels: Vec<crate::adjoint_kernels::ReacKernel>,
+    adj_rhs_meta: Vec<(u32, f64)>,
+    adj_rhs_kernels: Vec<crate::adjoint_kernels::RhsKernel>,
+    adj_nl_kernels: Vec<crate::adjoint_kernels::NlKernel>,
+    adj_mt_kernels: Vec<crate::adjoint_kernels::MtKernel>,
+    adj_mu_kernels: Vec<crate::adjoint_kernels::MuKernel>,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1050,6 +1189,48 @@ impl NonlinearTransientPlan {
         };
 
         // ------------------------------------------------------------------
+        // Exact parameter partials (adjoint engine).
+        // ------------------------------------------------------------------
+        // Rebuild the Jacobian in the reverse pass from the port-derivative
+        // outputs only; the current outputs are residual-only.
+        let mut reverse_index: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        let mut reverse_base: Vec<ExprId> = Vec::new();
+        for &(out_idx, _, _, _) in &jac_positions {
+            if !reverse_index.contains_key(&out_idx) {
+                reverse_index.insert(out_idx, reverse_base.len() as u32);
+                reverse_base.push(outputs[out_idx as usize]);
+            }
+        }
+        let (mut adjoint_outputs, mut adjoint_stamps) =
+            crate::adjoint::device_partials(netlist, &param_symbols);
+        for wave in &waves {
+            if let WaveValue::Expr(out_idx) = wave.value {
+                let base = adjoint_outputs.len() as u32;
+                let (outputs, stamps) = crate::adjoint::waveform_partials(
+                    arena,
+                    outputs[out_idx as usize],
+                    &wave.rows[..wave.n_rows as usize],
+                    &param_symbols,
+                    base,
+                );
+                adjoint_outputs.extend(outputs);
+                adjoint_stamps.extend(stamps);
+            }
+        }
+        let adjoint_base = reverse_base.len() as u32;
+        for stamp in &mut adjoint_stamps {
+            stamp.out_idx += adjoint_base;
+        }
+        let adjoint_program = crate::adjoint::AdjointProgram::compile(
+            arena,
+            &reverse_base,
+            &crate::adjoint::untag(&adjoint_outputs),
+            &input_symbols,
+        )?;
+        let n_devices = netlist.devices().len();
+        let adjoint_rhs = crate::adjoint::rhs_param_derivs(&rhs_stamps);
+        // ------------------------------------------------------------------
         // One ordering + one static factorisation schedule for all corners.
         // ------------------------------------------------------------------
         if pattern.iter().any(|row| row.is_empty()) {
@@ -1088,6 +1269,16 @@ impl NonlinearTransientPlan {
             .map(|&(out_idx, row, col, negate)| {
                 Ok(JacStamp {
                     out_idx,
+                    slot: slot(row, col)?,
+                    negate,
+                })
+            })
+            .collect::<Result<_, CircuitError>>()?;
+        let reverse_jac_stamps: Vec<JacStamp> = jac_positions
+            .iter()
+            .map(|&(out_idx, row, col, negate)| {
+                Ok(JacStamp {
+                    out_idx: reverse_index[&out_idx],
                     slot: slot(row, col)?,
                     negate,
                 })
@@ -1143,6 +1334,181 @@ impl NonlinearTransientPlan {
             });
         }
 
+        let mut adjoint_reactive = Vec::new();
+        for (index, cap) in caps.iter().enumerate() {
+            match cap.value {
+                LinValue::Param {
+                    index: param,
+                    inverse,
+                } => {
+                    adjoint_reactive.push(crate::adjoint::ReactiveParamDeriv {
+                        param,
+                        index: index as u32,
+                        kind: crate::adjoint::ReactiveKind::Capacitor,
+                        inverse,
+                        other: u32::MAX,
+                    });
+                }
+                LinValue::Pair { a, b, inverse } => {
+                    adjoint_reactive.push(crate::adjoint::ReactiveParamDeriv {
+                        param: a,
+                        index: index as u32,
+                        kind: crate::adjoint::ReactiveKind::Capacitor,
+                        inverse,
+                        other: b,
+                    });
+                    adjoint_reactive.push(crate::adjoint::ReactiveParamDeriv {
+                        param: b,
+                        index: index as u32,
+                        kind: crate::adjoint::ReactiveKind::Capacitor,
+                        inverse,
+                        other: a,
+                    });
+                }
+                LinValue::Static(_) => {}
+            }
+        }
+        for (index, ind) in inductors.iter().enumerate() {
+            match ind.value {
+                LinValue::Param {
+                    index: param,
+                    inverse,
+                } => {
+                    adjoint_reactive.push(crate::adjoint::ReactiveParamDeriv {
+                        param,
+                        index: index as u32,
+                        kind: crate::adjoint::ReactiveKind::Inductor,
+                        inverse,
+                        other: u32::MAX,
+                    });
+                }
+                LinValue::Pair { a, b, inverse } => {
+                    adjoint_reactive.push(crate::adjoint::ReactiveParamDeriv {
+                        param: a,
+                        index: index as u32,
+                        kind: crate::adjoint::ReactiveKind::Inductor,
+                        inverse,
+                        other: b,
+                    });
+                    adjoint_reactive.push(crate::adjoint::ReactiveParamDeriv {
+                        param: b,
+                        index: index as u32,
+                        kind: crate::adjoint::ReactiveKind::Inductor,
+                        inverse,
+                        other: a,
+                    });
+                }
+                LinValue::Static(_) => {}
+            }
+        }
+
+        let zero_slot = n as u32;
+        let adj_lin_plans = crate::adjoint::linear_branch_plans(&linear, n);
+        let mut adj_reac_plans: Vec<crate::adjoint::ReactiveBranchPlan> = Vec::new();
+        for deriv in &adjoint_reactive {
+            let existing = adj_reac_plans.iter().position(|plan| match plan.kernel {
+                crate::adjoint_kernels::ReacKernel { la, lb, .. } => match deriv.kind {
+                    crate::adjoint::ReactiveKind::Capacitor => {
+                        la == caps[deriv.index as usize].p_unk.unwrap_or(zero_slot)
+                            && lb == caps[deriv.index as usize].n_unk.unwrap_or(zero_slot)
+                    }
+                    crate::adjoint::ReactiveKind::Inductor => {
+                        la == inductors[deriv.index as usize].branch && lb == zero_slot
+                    }
+                },
+            });
+            let pderiv = crate::adjoint::ParamDeriv {
+                param: deriv.param,
+                inverse: deriv.inverse,
+                other: deriv.other,
+            };
+            if let Some(pos) = existing {
+                adj_reac_plans[pos].derivs.push(pderiv);
+            } else {
+                let kernel = match deriv.kind {
+                    crate::adjoint::ReactiveKind::Capacitor => {
+                        let cap = &caps[deriv.index as usize];
+                        let p = cap.p_unk.unwrap_or(zero_slot);
+                        let q = cap.n_unk.unwrap_or(zero_slot);
+                        crate::adjoint_kernels::ReacKernel {
+                            la: p,
+                            lb: q,
+                            va: p,
+                            vb: q,
+                            bdf_sign: 1.0,
+                        }
+                    }
+                    crate::adjoint::ReactiveKind::Inductor => {
+                        let ind = &inductors[deriv.index as usize];
+                        crate::adjoint_kernels::ReacKernel {
+                            la: ind.branch,
+                            lb: zero_slot,
+                            va: ind.branch,
+                            vb: zero_slot,
+                            bdf_sign: -1.0,
+                        }
+                    }
+                };
+                adj_reac_plans.push(crate::adjoint::ReactiveBranchPlan {
+                    kernel,
+                    derivs: vec![pderiv],
+                });
+            }
+        }
+        let adj_lin_kernels: Vec<crate::adjoint_kernels::LinKernel> =
+            adj_lin_plans.iter().map(|plan| plan.kernel).collect();
+        let adj_reac_kernels: Vec<crate::adjoint_kernels::ReacKernel> =
+            adj_reac_plans.iter().map(|plan| plan.kernel).collect();
+        let adj_rhs_meta: Vec<(u32, f64)> = adjoint_rhs.iter().map(|d| (d.param, d.sign)).collect();
+        let adj_rhs_kernels: Vec<crate::adjoint_kernels::RhsKernel> = adjoint_rhs
+            .iter()
+            .map(|d| crate::adjoint_kernels::RhsKernel { row: d.row })
+            .collect();
+        let adj_nl_kernels: Vec<crate::adjoint_kernels::NlKernel> = adjoint_stamps
+            .iter()
+            .map(|st| crate::adjoint_kernels::NlKernel {
+                row: st.row,
+                out_idx: st.out_idx,
+                param: st.param,
+                f_sign: st.f_sign,
+            })
+            .collect();
+        let mut adj_mt_kernels: Vec<crate::adjoint_kernels::MtKernel> =
+            Vec::with_capacity(caps.len() + inductors.len());
+        let mut adj_mu_kernels: Vec<crate::adjoint_kernels::MuKernel> =
+            Vec::with_capacity(caps.len() + inductors.len());
+        for cap in &caps {
+            let p = cap.p_unk.unwrap_or(zero_slot);
+            let q = cap.n_unk.unwrap_or(zero_slot);
+            adj_mt_kernels.push(crate::adjoint_kernels::MtKernel {
+                la: p,
+                lb: q,
+                row_a: p,
+                row_b: q,
+                coef_sign: 1.0,
+            });
+            adj_mu_kernels.push(crate::adjoint_kernels::MuKernel {
+                la: p,
+                lb: q,
+                mu_sign: -1.0,
+            });
+        }
+        for ind in &inductors {
+            let b = ind.branch;
+            adj_mt_kernels.push(crate::adjoint_kernels::MtKernel {
+                la: b,
+                lb: zero_slot,
+                row_a: b,
+                row_b: zero_slot,
+                coef_sign: -1.0,
+            });
+            adj_mu_kernels.push(crate::adjoint_kernels::MuKernel {
+                la: b,
+                lb: zero_slot,
+                mu_sign: 1.0,
+            });
+        }
+
         let mut u_off = Vec::with_capacity(n + 1);
         let mut u_col = Vec::new();
         let mut u_slot = Vec::new();
@@ -1154,6 +1520,7 @@ impl NonlinearTransientPlan {
             }
         }
         u_off.push(u_col.len() as u32);
+        let (l_off, l_op) = dc_simd::build_l_groups(&plan);
 
         Ok(Self {
             n,
@@ -1164,6 +1531,8 @@ impl NonlinearTransientPlan {
             u_off,
             u_col,
             u_slot,
+            l_off,
+            l_op,
             plan,
             linear,
             rhs_stamps,
@@ -1179,9 +1548,21 @@ impl NonlinearTransientPlan {
             n_outs: outputs.len(),
             current_stamps,
             jac_stamps,
+            reverse_jac_stamps,
             n_params: param_names.len(),
             param_names,
             param_symbols,
+            adjoint_program,
+            n_devices,
+            adj_lin_plans,
+            adj_reac_plans,
+            adj_lin_kernels,
+            adj_reac_kernels,
+            adj_rhs_meta,
+            adj_rhs_kernels,
+            adj_nl_kernels,
+            adj_mt_kernels,
+            adj_mu_kernels,
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1239,6 +1620,43 @@ impl NonlinearTransientPlan {
         self.waves.len()
     }
 
+    /// Number of compiled nonlinear devices.
+    pub fn device_count(&self) -> usize {
+        self.n_devices
+    }
+
+    /// Instruction counts of the forward programme, fused reverse programme,
+    /// `exp` instructions in the reverse programme, and reverse outputs.
+    #[doc(hidden)]
+    pub fn adjoint_program_stats(&self) -> (usize, usize, usize, usize) {
+        let fwd = self.program.instrs.len();
+        let rev_prog = self.adjoint_program.program();
+        let rev = rev_prog.instrs.len();
+        let exps = rev_prog
+            .instrs
+            .iter()
+            .filter(|ins| ins.op_kind() == Some(zym_jit::Opcode::Exp))
+            .count();
+        (fwd, rev, exps, self.adjoint_program.output_count())
+    }
+
+    /// Number of `(linear, reactive, static-RHS)` branch rows hoisted out of
+    /// the time loop.
+    #[doc(hidden)]
+    pub fn param_static_stats(&self) -> (usize, usize, usize) {
+        (
+            self.adj_lin_kernels.len(),
+            self.adj_reac_kernels.len(),
+            self.adj_rhs_kernels.len(),
+        )
+    }
+
+    /// Whether the fused reverse programme has native AVX2 / AVX-512 kernels.
+    #[doc(hidden)]
+    pub fn adjoint_native_kernels(&self) -> (bool, bool) {
+        self.adjoint_program.native_available()
+    }
+
     pub fn program(&self) -> &FlatProgram {
         &self.program
     }
@@ -1275,6 +1693,10 @@ impl NonlinearTransientPlan {
             u_off: &self.u_off,
             u_col: &self.u_col,
             u_slot: &self.u_slot,
+            l_off: &self.l_off,
+            l_op: &self.l_op,
+            row_perm: &self.plan.row_perm,
+            col_perm: &self.plan.col_perm,
         }
     }
 
@@ -1307,15 +1729,7 @@ impl NonlinearTransientPlan {
             .map_err(CircuitError::Jit)
     }
 
-    fn eval_program_x(
-        &self,
-        kernel: RealKernel,
-        w: usize,
-        b: &mut StepBufs,
-    ) -> Result<(), CircuitError> {
-        if self.n_outs == 0 {
-            return Ok(());
-        }
+    fn fill_program_vars(&self, w: usize, b: &mut StepBufs) {
         {
             let x = b.x.as_mut_slice();
             let vars = b.vars.as_mut_slice();
@@ -1340,7 +1754,33 @@ impl NonlinearTransientPlan {
                 }
             }
         }
+    }
+
+    fn eval_program_x(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        b: &mut StepBufs,
+    ) -> Result<(), CircuitError> {
+        if self.n_outs == 0 {
+            return Ok(());
+        }
+        self.fill_program_vars(w, b);
         self.run_jit(kernel, w, b)
+    }
+
+    fn eval_adjoint_x(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        b: &mut StepBufs,
+    ) -> Result<(), CircuitError> {
+        if self.adjoint_program.output_count() == 0 {
+            return Ok(());
+        }
+        self.fill_program_vars(w, b);
+        self.adjoint_program
+            .run_real(kernel, &b.var_ptrs, &b.adj_out_ptrs, w)
     }
 
     fn resolve(&self, value: LinValue, lane_params: &[f64]) -> f64 {
@@ -1348,6 +1788,14 @@ impl NonlinearTransientPlan {
             LinValue::Static(v) => v,
             LinValue::Param { index, inverse } => {
                 let v = lane_params[index as usize];
+                if inverse {
+                    1.0 / v
+                } else {
+                    v
+                }
+            }
+            LinValue::Pair { a, b, inverse } => {
+                let v = lane_params[a as usize] * lane_params[b as usize];
                 if inverse {
                     1.0 / v
                 } else {
@@ -1518,6 +1966,74 @@ impl NonlinearTransientPlan {
                     let value = -a.a0 * l;
                     coeff[ind.coeff as usize * w + lane] = value;
                     b.lin_base.as_mut_slice()[ind.diag_slot as usize * w + lane] += value;
+                }
+            }
+        }
+    }
+
+    /// Builds only the per-step matrix (`lin_static` + reactive `alpha_0`
+    /// terms) and its coefficient columns, without any history/aux state.
+    ///
+    /// The reverse pass uses this once per block to pre-stamp the constant
+    /// `Y_lin + alpha_0 M` template.
+    fn fill_reactive_matrix(
+        &self,
+        a: &Coeffs,
+        w: usize,
+        scales: &[CornerScale; 8],
+        b: &mut StepBufs,
+    ) {
+        {
+            let lin_base = b.lin_base.as_mut_slice();
+            let lin_static = b.lin_static.as_mut_slice();
+            lin_base[..self.slots * w].copy_from_slice(&lin_static[..self.slots * w]);
+        }
+        if a.is_zero() {
+            let coeff = b.coeff.as_mut_slice();
+            for cap in &self.caps {
+                for t in 0..cap.n_terms as usize {
+                    let (_, _, idx) = cap.terms[t];
+                    for lane in 0..w {
+                        coeff[idx as usize * w + lane] = 0.0;
+                    }
+                }
+            }
+            for ind in &self.inductors {
+                for lane in 0..w {
+                    coeff[ind.coeff as usize * w + lane] = 0.0;
+                }
+            }
+            return;
+        }
+        {
+            let coeff = b.coeff.as_mut_slice();
+            let lin_base = b.lin_base.as_mut_slice();
+            let pad = b.params_pad.as_mut_slice();
+            for cap in &self.caps {
+                for lane in 0..w {
+                    let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                    let c = self.resolve(cap.value, row) * scales[lane].c;
+                    let g = a.a0 * c;
+                    for t in 0..cap.n_terms as usize {
+                        let (slot, sign, idx) = cap.terms[t];
+                        let value = sign * g;
+                        coeff[idx as usize * w + lane] = value;
+                        lin_base[slot as usize * w + lane] += value;
+                    }
+                }
+            }
+        }
+        {
+            let coeff = b.coeff.as_mut_slice();
+            let lin_base = b.lin_base.as_mut_slice();
+            let pad = b.params_pad.as_mut_slice();
+            for ind in &self.inductors {
+                for lane in 0..w {
+                    let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                    let l = self.resolve(ind.value, row) * scales[lane].l;
+                    let value = -a.a0 * l;
+                    coeff[ind.coeff as usize * w + lane] = value;
+                    lin_base[ind.diag_slot as usize * w + lane] += value;
                 }
             }
         }
@@ -1776,17 +2292,24 @@ impl NonlinearTransientPlan {
             self.n_coeff,
             self.inputs.len(),
             self.n_outs,
+            0,
             self.n_params,
             self.caps.len(),
             self.inductors.len(),
             w,
         );
+        let z = self.n * w;
+        b.r.as_mut_slice()[z..z + w].fill(0.0);
+        b.x.as_mut_slice()[z..z + w].fill(0.0);
+        b.x_perm.as_mut_slice()[z..z + w].fill(0.0);
+        b.x_prev.as_mut_slice()[z..z + w].fill(0.0);
+        b.x_prev2.as_mut_slice()[z..z + w].fill(0.0);
     }
 
     fn zero_state(&self, w: usize, b: &mut StepBufs) {
-        b.x.as_mut_slice()[..self.n * w].fill(0.0);
-        b.x_prev.as_mut_slice()[..self.n * w].fill(0.0);
-        b.x_prev2.as_mut_slice()[..self.n * w].fill(0.0);
+        b.x.as_mut_slice()[..(self.n + 1) * w].fill(0.0);
+        b.x_prev.as_mut_slice()[..(self.n + 1) * w].fill(0.0);
+        b.x_prev2.as_mut_slice()[..(self.n + 1) * w].fill(0.0);
         b.x_prev3.as_mut_slice()[..self.n * w].fill(0.0);
         b.cap_i.as_mut_slice()[..self.caps.len().max(1) * w].fill(0.0);
         b.ind_v.as_mut_slice()[..self.inductors.len().max(1) * w].fill(0.0);
@@ -1960,7 +2483,7 @@ impl NonlinearTransientPlan {
         let cfg = &self.config;
         let stride = n_steps + 1;
         with_worker(|tw| {
-            let TransientWorkerScratch { block, scalar } = tw;
+            let TransientWorkerScratch { block, scalar, .. } = tw;
             self.ensure_bufs(w, block);
             self.fill_static(params, real, w, scales, cfg.gmin, block);
 
@@ -2129,6 +2652,737 @@ impl NonlinearTransientPlan {
                 out.iter().filter(|v| !v.is_finite()).count(),
                 Ordering::Relaxed,
             );
+            Ok(())
+        })
+    }
+
+    /// Exact discrete-adjoint VJP for one `w`-corner fixed-step block.
+    #[allow(clippy::too_many_arguments)]
+    fn run_fixed_block_vjp(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        params: &[f64],
+        real: usize,
+        scales: &[CornerScale; 8],
+        case0: usize,
+        ic: FixedIc<'_>,
+        h: f64,
+        n_steps: usize,
+        probes: &[usize],
+        out_probes: &mut [f64],
+        d_loss: &[f64],
+        mse_target: Option<&[f64]>,
+        mut out_loss: Option<&mut [f64]>,
+        out_grads: &mut [f64],
+        config: &TransientConfig,
+        stats: &BlockOut,
+    ) -> Result<(), CircuitError> {
+        let n = self.n;
+        let n_probes = probes.len();
+        let stride = n_steps + 1;
+        with_worker(|tw| {
+            let TransientWorkerScratch { block, scalar, adj } = tw;
+            self.ensure_bufs(w, block);
+            block.ensure_adjoint(self.adjoint_program.output_count(), w);
+            self.fill_static(params, real, w, scales, config.gmin, block);
+            adj.hist.ensure((n_steps + 1) * n * w);
+            adj.lam_cur.ensure((n + 1) * w);
+            adj.lam_next.ensure((n + 1) * w);
+            adj.lam_next2.ensure((n + 1) * w);
+            adj.lam_cur.as_mut_slice()[n * w..(n + 1) * w].fill(0.0);
+            adj.lam_next.as_mut_slice()[n * w..(n + 1) * w].fill(0.0);
+            adj.lam_next2.as_mut_slice()[n * w..(n + 1) * w].fill(0.0);
+            adj.mu_cur
+                .ensure((self.caps.len() + self.inductors.len()).max(1) * w);
+            adj.mu_next
+                .ensure((self.caps.len() + self.inductors.len()).max(1) * w);
+            adj.base_common.ensure(self.slots * w);
+            adj.base_step1.ensure(self.slots * w);
+            adj.coefs.ensure(self.adj_mt_kernels.len().max(1) * w);
+            adj.a_lin.ensure(self.adj_lin_kernels.len().max(1) * w);
+            adj.a_reac.ensure(self.adj_reac_kernels.len().max(1) * w);
+            adj.a_rhs.ensure(self.adj_rhs_kernels.len().max(1) * w);
+            adj.grad_vec.ensure(self.n_params.max(1) * w);
+            adj.dloss.ensure((real * n_probes * stride).max(1));
+            // Per-block static coefficients: C/L values (and corner scales).
+            {
+                let coefs = adj.coefs.as_mut_slice();
+                let pad = block.params_pad.as_mut_slice();
+                for lane in 0..w {
+                    let lane_params = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                    let mut e = 0usize;
+                    for cap in &self.caps {
+                        coefs[e * w + lane] = self.resolve(cap.value, lane_params) * scales[lane].c;
+                        e += 1;
+                    }
+                    for ind in &self.inductors {
+                        coefs[e * w + lane] = self.resolve(ind.value, lane_params) * scales[lane].l;
+                        e += 1;
+                    }
+                }
+            }
+            // Constant Y_lin + alpha_0 M templates (common step and BDF-1
+            // bootstrap). The reverse loop copies these into `vals`.
+            {
+                let common = Coeffs::for_step(config.method, config.method.target_order(), h, h);
+                self.fill_reactive_matrix(&common, w, scales, block);
+                adj.base_common.as_mut_slice()[..self.slots * w]
+                    .copy_from_slice(&block.lin_base.as_mut_slice()[..self.slots * w]);
+                let step1 = Coeffs::bdf1(h);
+                self.fill_reactive_matrix(&step1, w, scales, block);
+                adj.base_step1.as_mut_slice()[..self.slots * w]
+                    .copy_from_slice(&block.lin_base.as_mut_slice()[..self.slots * w]);
+            }
+            let trace = adjoint_trace_on();
+            let t_fwd = trace.then(std::time::Instant::now);
+
+            let all_lanes: u32 = (1u32 << real) - 1;
+            let mut lane_ok: u32 = all_lanes;
+            let mut substepped: u32 = 0;
+            let mut fallbacks = 0usize;
+
+            match ic {
+                FixedIc::Zero => self.zero_state(w, block),
+                FixedIc::ExplicitCommon(_) | FixedIc::ExplicitCorners(_) => {
+                    self.zero_state(w, block);
+                    for lane in 0..real {
+                        for i in 0..n {
+                            let value = match ic {
+                                FixedIc::ExplicitCommon(v) => v[i],
+                                FixedIc::ExplicitCorners(v) => v[(case0 + lane) * n + i],
+                                _ => 0.0,
+                            };
+                            block.x_prev.as_mut_slice()[i * w + lane] = value;
+                            block.x_prev2.as_mut_slice()[i * w + lane] = value;
+                            block.x.as_mut_slice()[i * w + lane] = value;
+                        }
+                    }
+                }
+                FixedIc::DcOp => {
+                    let init = self.dc_initial(kernel, w, real, params, scales, config, block)?;
+                    let mut failed = (!init.converged) & all_lanes;
+                    if failed != 0 {
+                        for lane in 0..real {
+                            let bit = 1u32 << lane;
+                            if failed & bit == 0 {
+                                continue;
+                            }
+                            let row = &params[lane * self.n_params..(lane + 1) * self.n_params];
+                            let (ok, iters, _) =
+                                self.dc_init_lane(row, scales[lane], config, scalar)?;
+                            stats.total_iters.fetch_add(iters as u64, Ordering::Relaxed);
+                            if ok {
+                                failed &= !bit;
+                                fallbacks += 1;
+                                for i in 0..n {
+                                    block.x.as_mut_slice()[i * w + lane] =
+                                        scalar.x.as_mut_slice()[i];
+                                }
+                            }
+                        }
+                    }
+                    if failed != 0 {
+                        lane_ok &= !failed;
+                    }
+                    let x = block.x.as_mut_slice();
+                    let x_prev = block.x_prev.as_mut_slice();
+                    let x_prev2 = block.x_prev2.as_mut_slice();
+                    for lane in 0..real {
+                        for i in 0..n {
+                            x_prev[i * w + lane] = x[i * w + lane];
+                            x_prev2[i * w + lane] = x[i * w + lane];
+                        }
+                    }
+                }
+            }
+
+            // x_0 is the state used by the first step's history term.
+            {
+                let hist = adj.hist.as_mut_slice();
+                let x_prev = block.x_prev.as_mut_slice();
+                for lane in 0..real {
+                    for i in 0..n {
+                        hist[(i) * w + lane] = x_prev[i * w + lane];
+                    }
+                }
+                for lane in real..w {
+                    let source = lane.min(real.saturating_sub(1));
+                    for i in 0..n {
+                        hist[i * w + lane] = hist[i * w + source];
+                    }
+                }
+            }
+            record_probes(out_probes, 0, probes, stride, 0, block, w, real);
+
+            let mut total_iters = 0u64;
+            let mut max_res = 0.0f64;
+            let target = config.method.target_order();
+            for step in 1..=n_steps {
+                let order = if step == 1 { 1 } else { target };
+                let a = Coeffs::for_step(config.method, order, h, h);
+                let t = step as f64 * h;
+                {
+                    let x = block.x.as_mut_slice();
+                    let x_prev = block.x_prev.as_mut_slice();
+                    let x_prev2 = block.x_prev2.as_mut_slice();
+                    if step == 1 {
+                        x[..n * w].copy_from_slice(&x_prev[..n * w]);
+                    } else {
+                        for i in 0..n * w {
+                            x[i] = 2.0 * x_prev[i] - x_prev2[i];
+                        }
+                    }
+                }
+                block.t = [t; 8];
+                self.fill_reactive(&a, w, scales, block);
+                self.eval_program_x(kernel, w, block)?;
+                self.fill_src(t, w, block);
+                let result = self.newton(kernel, w, real, config, config.gmin, true, block)?;
+                total_iters += result.iters[..real].iter().sum::<usize>() as u64;
+                for lane in 0..real {
+                    let residual = result.residuals[lane];
+                    if residual.is_finite() {
+                        max_res = max_res.max(residual);
+                    }
+                }
+                let mut failed = (!result.converged) & all_lanes;
+                let mut rescued = 0u32;
+                if failed != 0 {
+                    for lane in 0..real {
+                        let bit = 1u32 << lane;
+                        if failed & bit == 0 {
+                            continue;
+                        }
+                        let row = &params[lane * self.n_params..(lane + 1) * self.n_params];
+                        match self.rescue_lane(
+                            row,
+                            scales[lane],
+                            t,
+                            h,
+                            order,
+                            config,
+                            lane,
+                            w,
+                            block,
+                            scalar,
+                        )? {
+                            Some(iters) => {
+                                total_iters += iters as u64;
+                                rescued |= bit;
+                                substepped |= bit;
+                                fallbacks += 1;
+                                failed &= !bit;
+                            }
+                            None => {
+                                for i in 0..n {
+                                    block.x.as_mut_slice()[i * w + lane] =
+                                        block.x_prev.as_mut_slice()[i * w + lane];
+                                }
+                                lane_ok &= !bit;
+                            }
+                        }
+                    }
+                }
+                self.update_aux(&a, w, all_lanes & !rescued, block);
+                {
+                    let x = block.x.as_mut_slice();
+                    let x_prev = block.x_prev.as_mut_slice();
+                    let x_prev2 = block.x_prev2.as_mut_slice();
+                    for lane in 0..real {
+                        if rescued & (1u32 << lane) != 0 {
+                            continue;
+                        }
+                        for i in 0..n {
+                            x_prev2[i * w + lane] = x_prev[i * w + lane];
+                            x_prev[i * w + lane] = x[i * w + lane];
+                        }
+                    }
+                }
+                {
+                    let hist = adj.hist.as_mut_slice();
+                    let x = block.x.as_mut_slice();
+                    for lane in 0..real {
+                        for i in 0..n {
+                            hist[(step * n + i) * w + lane] = x[i * w + lane];
+                        }
+                    }
+                    for lane in real..w {
+                        let source = lane.min(real.saturating_sub(1));
+                        for i in 0..n {
+                            hist[(step * n + i) * w + lane] = hist[(step * n + i) * w + source];
+                        }
+                    }
+                }
+                record_probes(out_probes, 0, probes, stride, step, block, w, real);
+            }
+
+            if let Some(t) = t_fwd {
+                trace_add(&TRACE_FWD_NS, t);
+            }
+            let d_loss = if let Some(mse_target) = mse_target {
+                let dloss = adj.dloss.as_mut_slice();
+                let total = (n_probes * stride) as f64;
+                if total > 0.0 {
+                    for lane in 0..real {
+                        let mut loss = 0.0;
+                        for p in 0..n_probes {
+                            for step in 0..=n_steps {
+                                let idx = (lane * n_probes + p) * stride + step;
+                                let diff = out_probes[idx] - mse_target[idx];
+                                loss += diff * diff;
+                                dloss[idx] = 2.0 * diff / total;
+                            }
+                        }
+                        if let Some(out) = out_loss.as_deref_mut() {
+                            out[lane] = loss / total;
+                        }
+                    }
+                } else if let Some(out) = out_loss.as_deref_mut() {
+                    out[..real].fill(0.0);
+                }
+                &adj.dloss.as_mut_slice()[..real * n_probes * stride]
+            } else {
+                d_loss
+            };
+
+            // ----------------------------------------------------------
+            // Reverse pass
+            // ----------------------------------------------------------
+            adj.lam_next.as_mut_slice()[..(n + 1) * w].fill(0.0);
+            adj.lam_next2.as_mut_slice()[..(n + 1) * w].fill(0.0);
+            let n_react = self.caps.len() + self.inductors.len();
+            adj.mu_next.as_mut_slice()[..(n_react.max(1)) * w].fill(0.0);
+            let mut bad_lanes: u32 = (substepped | (!lane_ok & all_lanes)) & all_lanes;
+            adj.a_lin.as_mut_slice()[..self.adj_lin_kernels.len() * w].fill(0.0);
+            adj.a_reac.as_mut_slice()[..self.adj_reac_kernels.len() * w].fill(0.0);
+            adj.a_rhs.as_mut_slice()[..self.adj_rhs_kernels.len() * w].fill(0.0);
+            adj.grad_vec.as_mut_slice()[..self.n_params * w].fill(0.0);
+
+            if real > 0 {
+                for step in (1..=n_steps).rev() {
+                    let order = if step == 1 { 1 } else { target };
+                    let a = Coeffs::for_step(config.method, order, h, h);
+                    {
+                        let hist = adj.hist.as_mut_slice();
+                        let x = block.x.as_mut_slice();
+                        let x_prev = block.x_prev.as_mut_slice();
+                        let x_prev2 = block.x_prev2.as_mut_slice();
+                        for lane in 0..w {
+                            let source = lane.min(real - 1);
+                            for i in 0..n {
+                                x[i * w + lane] = hist[(step * n + i) * w + source];
+                                x_prev[i * w + lane] = hist[((step - 1) * n + i) * w + source];
+                                x_prev2[i * w + lane] = if step >= 2 {
+                                    hist[((step - 2) * n + i) * w + source]
+                                } else {
+                                    x_prev[i * w + lane]
+                                };
+                            }
+                        }
+                        block.cap_i.as_mut_slice()[..self.caps.len().max(1) * w].fill(0.0);
+                        block.ind_v.as_mut_slice()[..self.inductors.len().max(1) * w].fill(0.0);
+                    }
+                    block.t = [step as f64 * h; 8];
+                    let t_stamp = trace.then(std::time::Instant::now);
+                    {
+                        let vals = block.vals.as_mut_slice();
+                        let base = if step == 1 {
+                            adj.base_step1.as_mut_slice()
+                        } else {
+                            adj.base_common.as_mut_slice()
+                        };
+                        vals[..self.slots * w].copy_from_slice(&base[..self.slots * w]);
+                    }
+                    if let Some(t) = t_stamp {
+                        trace_add(&TRACE_STAMP_NS, t);
+                    }
+                    let t_prog = trace.then(std::time::Instant::now);
+                    let combined = self.adjoint_program.output_count() > 0;
+                    if combined {
+                        self.eval_adjoint_x(kernel, w, block)?;
+                    } else {
+                        self.eval_program_x(kernel, w, block)?;
+                    }
+                    if let Some(t) = t_prog {
+                        trace_add(&TRACE_PROG_NS, t);
+                    }
+                    let t_stamp = trace.then(std::time::Instant::now);
+                    {
+                        let vals = block.vals.as_mut_slice();
+                        if combined {
+                            let adj = block.adj_outs.as_mut_slice();
+                            dc_simd::stamp_jacobian(
+                                kernel,
+                                &self.reverse_jac_stamps,
+                                &adj[..self.adjoint_program.base_output_count() * w],
+                                vals,
+                                w,
+                            );
+                        } else {
+                            let outs = block.outs.as_mut_slice();
+                            dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
+                        }
+                    }
+                    let bad = dc_simd::factor_block(
+                        kernel,
+                        &self.sched(),
+                        block.vals.as_mut_slice(),
+                        block.inv.as_mut_slice(),
+                    );
+                    bad_lanes |= bad & all_lanes;
+                    if let Some(t) = t_stamp {
+                        trace_add(&TRACE_STAMP_NS, t);
+                    }
+
+                    let t_rhs = trace.then(std::time::Instant::now);
+                    {
+                        let rhs = block.r.as_mut_slice();
+                        rhs[..(n + 1) * w].fill(0.0);
+                        for lane in 0..real {
+                            for (j, &probe) in probes.iter().enumerate() {
+                                rhs[probe * w + lane] +=
+                                    d_loss[(lane * n_probes + j) * stride + step];
+                            }
+                        }
+                        if config.method == TransientMethod::Trapezoidal {
+                            let coupling = if step == 1 { 3.0 / h } else { 4.0 / h };
+                            crate::adjoint_kernels::accum_bt(
+                                kernel,
+                                w,
+                                &self.adj_mt_kernels,
+                                adj.coefs.as_mut_slice(),
+                                adj.mu_next.as_mut_slice(),
+                                -coupling,
+                                rhs,
+                            );
+                        } else {
+                            // Step 1 is a BDF-1 bootstrap, but F_2 and F_3 still
+                            // depend on x_1 through the BDF-2 coefficients.
+                            let mut coupling = a;
+                            if config.method == TransientMethod::Bdf2 && step == 1 {
+                                coupling = Coeffs::bdf2(h, h);
+                            }
+                            if coupling.a2 != 0.0 {
+                                crate::adjoint_kernels::accum_mt2(
+                                    kernel,
+                                    w,
+                                    &self.adj_mt_kernels,
+                                    adj.coefs.as_mut_slice(),
+                                    adj.lam_next.as_mut_slice(),
+                                    -coupling.a1,
+                                    adj.lam_next2.as_mut_slice(),
+                                    -coupling.a2,
+                                    rhs,
+                                );
+                            } else {
+                                crate::adjoint_kernels::accum_mt(
+                                    kernel,
+                                    w,
+                                    &self.adj_mt_kernels,
+                                    adj.coefs.as_mut_slice(),
+                                    adj.lam_next.as_mut_slice(),
+                                    -coupling.a1,
+                                    rhs,
+                                );
+                            }
+                        }
+                        if let Some(t) = t_rhs {
+                            trace_add(&TRACE_RHS_NS, t);
+                        }
+                        let t_tr = trace.then(std::time::Instant::now);
+                        let sched = self.sched();
+                        let lam_cur = block.x_perm.as_mut_slice();
+                        let tmp = block.src.as_mut_slice();
+                        dc_simd::lu_solve_transpose_block(
+                            kernel,
+                            &sched,
+                            block.vals.as_mut_slice(),
+                            block.inv.as_mut_slice(),
+                            rhs,
+                            lam_cur,
+                            tmp,
+                            w,
+                        );
+                        if let Some(t) = t_tr {
+                            trace_add(&TRACE_TRANSPOSE_NS, t);
+                        }
+                    }
+
+                    let t_acc = trace.then(std::time::Instant::now);
+                    if config.method == TransientMethod::Trapezoidal {
+                        crate::adjoint_kernels::accum_mu(
+                            kernel,
+                            w,
+                            &self.adj_mu_kernels,
+                            block.x_perm.as_mut_slice(),
+                            adj.mu_cur.as_mut_slice(),
+                            adj.mu_next.as_mut_slice(),
+                        );
+                    }
+                    {
+                        let lam = block.x_perm.as_mut_slice();
+                        let x = block.x.as_mut_slice();
+                        let x_prev = block.x_prev.as_mut_slice();
+                        let x_prev2 = block.x_prev2.as_mut_slice();
+                        let adj_outs = block.adj_outs.as_mut_slice();
+                        let trap = config.method == TransientMethod::Trapezoidal;
+                        crate::adjoint_kernels::accum_all(
+                            kernel,
+                            w,
+                            &self.adj_lin_kernels,
+                            lam,
+                            x,
+                            adj.a_lin.as_mut_slice(),
+                            &self.adj_reac_kernels,
+                            if trap { adj.mu_cur.as_mut_slice() } else { &[] },
+                            x_prev,
+                            x_prev2,
+                            a.a0,
+                            a.a1,
+                            a.a2,
+                            trap,
+                            adj.a_reac.as_mut_slice(),
+                            &self.adj_rhs_kernels,
+                            adj.a_rhs.as_mut_slice(),
+                            &self.adj_nl_kernels,
+                            adj_outs,
+                            adj.grad_vec.as_mut_slice(),
+                        );
+                    }
+                    if config.method == TransientMethod::Trapezoidal {
+                        let mu_cur = adj.mu_cur.as_mut_slice();
+                        let mu_next = adj.mu_next.as_mut_slice();
+                        mu_next[..n_react.max(1) * w]
+                            .copy_from_slice(&mu_cur[..n_react.max(1) * w]);
+                    } else {
+                        let lam = block.x_perm.as_mut_slice();
+                        adj.lam_next2.as_mut_slice()[..(n + 1) * w]
+                            .copy_from_slice(&adj.lam_next.as_mut_slice()[..(n + 1) * w]);
+                        adj.lam_next.as_mut_slice()[..(n + 1) * w]
+                            .copy_from_slice(&lam[..(n + 1) * w]);
+                    }
+                    if let Some(t) = t_acc {
+                        trace_add(&TRACE_ACCUM_NS, t);
+                    }
+                }
+
+                // ------------------------------------------------------
+                // Exact InitialCondition::DcOp backpropagation
+                // ------------------------------------------------------
+                if matches!(config.ic, InitialCondition::DcOp) {
+                    let t_dcop = trace.then(std::time::Instant::now);
+                    {
+                        let hist = adj.hist.as_mut_slice();
+                        let x = block.x.as_mut_slice();
+                        let x_prev = block.x_prev.as_mut_slice();
+                        let x_prev2 = block.x_prev2.as_mut_slice();
+                        for lane in 0..w {
+                            let source = lane.min(real - 1);
+                            for i in 0..n {
+                                let value = hist[i * w + source];
+                                x[i * w + lane] = value;
+                                x_prev[i * w + lane] = value;
+                                x_prev2[i * w + lane] = value;
+                            }
+                        }
+                    }
+                    self.fill_static(params, real, w, scales, config.gmin, block);
+                    block.t = [0.0; 8];
+                    let combined = self.adjoint_program.output_count() > 0;
+                    if combined {
+                        self.eval_adjoint_x(kernel, w, block)?;
+                    } else {
+                        self.eval_program_x(kernel, w, block)?;
+                    }
+                    {
+                        let vals = block.vals.as_mut_slice();
+                        let lin_static = block.lin_static.as_mut_slice();
+                        vals[..self.slots * w].copy_from_slice(&lin_static[..self.slots * w]);
+                    }
+                    {
+                        let vals = block.vals.as_mut_slice();
+                        if combined {
+                            let adj = block.adj_outs.as_mut_slice();
+                            dc_simd::stamp_jacobian(
+                                kernel,
+                                &self.reverse_jac_stamps,
+                                &adj[..self.adjoint_program.base_output_count() * w],
+                                vals,
+                                w,
+                            );
+                        } else {
+                            let outs = block.outs.as_mut_slice();
+                            dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
+                        }
+                    }
+                    let bad = dc_simd::factor_block(
+                        kernel,
+                        &self.sched(),
+                        block.vals.as_mut_slice(),
+                        block.inv.as_mut_slice(),
+                    );
+                    bad_lanes |= bad & all_lanes;
+                    {
+                        let rhs = block.r.as_mut_slice();
+                        rhs[..(n + 1) * w].fill(0.0);
+                        for lane in 0..real {
+                            for (j, &probe) in probes.iter().enumerate() {
+                                rhs[probe * w + lane] += d_loss[(lane * n_probes + j) * stride];
+                            }
+                        }
+                        if config.method == TransientMethod::Trapezoidal && n_steps >= 1 {
+                            crate::adjoint_kernels::accum_bt(
+                                kernel,
+                                w,
+                                &self.adj_mt_kernels,
+                                adj.coefs.as_mut_slice(),
+                                adj.mu_next.as_mut_slice(),
+                                -1.0 / h,
+                                rhs,
+                            );
+                        } else {
+                            if config.method == TransientMethod::Bdf2 && n_steps >= 2 {
+                                let alpha2 = Coeffs::bdf2(h, h).a2;
+                                crate::adjoint_kernels::accum_mt2(
+                                    kernel,
+                                    w,
+                                    &self.adj_mt_kernels,
+                                    adj.coefs.as_mut_slice(),
+                                    adj.lam_next.as_mut_slice(),
+                                    1.0 / h,
+                                    adj.lam_next2.as_mut_slice(),
+                                    -alpha2,
+                                    rhs,
+                                );
+                            } else {
+                                crate::adjoint_kernels::accum_mt(
+                                    kernel,
+                                    w,
+                                    &self.adj_mt_kernels,
+                                    adj.coefs.as_mut_slice(),
+                                    adj.lam_next.as_mut_slice(),
+                                    1.0 / h,
+                                    rhs,
+                                );
+                            }
+                        }
+                        let sched = self.sched();
+                        let lam_cur = block.x_perm.as_mut_slice();
+                        let tmp = block.src.as_mut_slice();
+                        dc_simd::lu_solve_transpose_block(
+                            kernel,
+                            &sched,
+                            block.vals.as_mut_slice(),
+                            block.inv.as_mut_slice(),
+                            rhs,
+                            lam_cur,
+                            tmp,
+                            w,
+                        );
+                    }
+                    {
+                        let lam = block.x_perm.as_mut_slice();
+                        let x = block.x.as_mut_slice();
+                        let adj_outs = block.adj_outs.as_mut_slice();
+                        crate::adjoint_kernels::accum_lin(
+                            kernel,
+                            w,
+                            &self.adj_lin_kernels,
+                            lam,
+                            x,
+                            adj.a_lin.as_mut_slice(),
+                        );
+                        crate::adjoint_kernels::accum_rhs(
+                            kernel,
+                            w,
+                            &self.adj_rhs_kernels,
+                            lam,
+                            adj.a_rhs.as_mut_slice(),
+                        );
+                        crate::adjoint_kernels::accum_nl(
+                            kernel,
+                            w,
+                            &self.adj_nl_kernels,
+                            lam,
+                            adj_outs,
+                            adj.grad_vec.as_mut_slice(),
+                        );
+                    }
+                    if let Some(t) = t_dcop {
+                        trace_add(&TRACE_DCOP_NS, t);
+                    }
+                }
+
+                // Once per block: contract the hoisted linear/reactive/RHS
+                // branch accumulators into the parameter gradient vector.
+                let t_static = trace.then(std::time::Instant::now);
+                crate::adjoint::contract_linear(
+                    &self.adj_lin_plans,
+                    adj.a_lin.as_mut_slice(),
+                    w,
+                    real,
+                    params,
+                    self.n_params,
+                    adj.grad_vec.as_mut_slice(),
+                );
+                crate::adjoint::contract_reactive(
+                    &self.adj_reac_plans,
+                    adj.a_reac.as_mut_slice(),
+                    w,
+                    real,
+                    params,
+                    self.n_params,
+                    adj.grad_vec.as_mut_slice(),
+                );
+                {
+                    let grad = adj.grad_vec.as_mut_slice();
+                    let a_rhs = adj.a_rhs.as_mut_slice();
+                    for (e, (param, sign)) in self.adj_rhs_meta.iter().enumerate() {
+                        for lane in 0..real {
+                            grad[*param as usize * w + lane] += a_rhs[e * w + lane] * sign;
+                        }
+                    }
+                    for lane in 0..real {
+                        for p in 0..self.n_params {
+                            out_grads[lane * self.n_params + p] = grad[p * w + lane];
+                        }
+                    }
+                }
+                if let Some(t) = t_static {
+                    trace_add(&TRACE_STATIC_NS, t);
+                }
+            }
+
+            if bad_lanes != 0 {
+                for lane in 0..real {
+                    if bad_lanes & (1u32 << lane) != 0 {
+                        let start = lane * self.n_params;
+                        out_grads[start..start + self.n_params].fill(f64::NAN);
+                    }
+                }
+                lane_ok &= !bad_lanes;
+            }
+
+            stats.total_iters.fetch_add(total_iters, Ordering::Relaxed);
+            stats.fallback_steps.fetch_add(fallbacks, Ordering::Relaxed);
+            stats
+                .max_residual_bits
+                .fetch_max(max_res.to_bits(), Ordering::Relaxed);
+            stats
+                .converged
+                .fetch_add(lane_ok.count_ones() as usize, Ordering::Relaxed);
+            stats.failed.fetch_add(
+                (all_lanes & !lane_ok).count_ones() as usize,
+                Ordering::Relaxed,
+            );
+            stats.nan_count.fetch_add(
+                out_probes.iter().filter(|v| !v.is_finite()).count(),
+                Ordering::Relaxed,
+            );
+            if trace {
+                TRACE_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         })
     }
@@ -2337,6 +3591,352 @@ impl NonlinearTransientPlan {
             mode,
         )?;
         Ok((out, stats))
+    }
+
+    /// Exact discrete-adjoint VJP for a fixed-step transient batch.
+    ///
+    /// `d_loss_d_probes` and `out_probes` use the same layout as
+    /// [`Self::solve_fixed_step_into`]: `[corner][probe][step]` with
+    /// `step = 0 ..= n_steps`. `out_param_grads` is `[corner][param]`.
+    ///
+    /// Performs no heap allocation after the thread-local trajectory/scratch
+    /// buffers have been warmed up.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_fixed_step_vjp_impl(
+        &self,
+        corners: &[f64],
+        t_stop: f64,
+        n_steps: usize,
+        probe_unknowns: &[usize],
+        d_loss_d_probes: &[f64],
+        mse_target: Option<&[f64]>,
+        out_loss: Option<&mut [f64]>,
+        out_probes: &mut [f64],
+        out_param_grads: &mut [f64],
+        config: &TransientConfig,
+        mode: SimdMode,
+    ) -> Result<TransientBatchResult, CircuitError> {
+        if !(t_stop.is_finite() && t_stop > 0.0) || n_steps == 0 {
+            return Err(CircuitError::Shape(
+                "transient stop time and step count must be positive".into(),
+            ));
+        }
+        for &probe in probe_unknowns {
+            if probe >= self.n {
+                return Err(CircuitError::Shape(format!(
+                    "probe unknown {probe} out of range ({} unknowns)",
+                    self.n
+                )));
+            }
+        }
+        let n_probes = probe_unknowns.len();
+        let stride = n_steps + 1;
+        let n_corners = if self.n_params > 0 {
+            if corners.len() % self.n_params != 0 {
+                return Err(CircuitError::Shape(format!(
+                    "corner buffer length {} is not a multiple of {} parameters",
+                    corners.len(),
+                    self.n_params
+                )));
+            }
+            corners.len() / self.n_params
+        } else if n_probes > 0 {
+            let per_corner = n_probes * stride;
+            if per_corner == 0 || out_probes.len() % per_corner != 0 {
+                return Err(CircuitError::Shape(
+                    "cannot infer the corner count for a parameter-free VJP".into(),
+                ));
+            }
+            out_probes.len() / per_corner
+        } else {
+            0
+        };
+        let needed = n_corners * n_probes * stride;
+        if let Some(target) = mse_target {
+            if target.len() < needed {
+                return Err(CircuitError::Shape(format!(
+                    "transient MSE target buffer needs {needed} values, got {}",
+                    target.len()
+                )));
+            }
+            if let Some(loss) = out_loss.as_ref() {
+                if loss.len() < n_corners {
+                    return Err(CircuitError::Shape(
+                        "transient MSE loss buffer is too short".into(),
+                    ));
+                }
+            }
+        } else if d_loss_d_probes.len() < needed {
+            return Err(CircuitError::Shape(format!(
+                "transient VJP cotangent buffer needs {needed} values, got {}",
+                d_loss_d_probes.len()
+            )));
+        }
+        if out_probes.len() < needed {
+            return Err(CircuitError::Shape(format!(
+                "transient VJP probe buffer needs {needed} values, got {}",
+                out_probes.len()
+            )));
+        }
+        if out_param_grads.len() < n_corners * self.n_params {
+            return Err(CircuitError::Shape(
+                "transient VJP gradient buffer is too short".into(),
+            ));
+        }
+        let ic = match &config.ic {
+            InitialCondition::Zero => FixedIc::Zero,
+            InitialCondition::DcOp => FixedIc::DcOp,
+            InitialCondition::Explicit(values) => {
+                if values.len() == self.n {
+                    FixedIc::ExplicitCommon(values)
+                } else if values.len() == n_corners * self.n {
+                    FixedIc::ExplicitCorners(values)
+                } else {
+                    return Err(CircuitError::Shape(format!(
+                        "explicit initial condition needs {} or {} values, got {}",
+                        self.n,
+                        n_corners * self.n,
+                        values.len()
+                    )));
+                }
+            }
+        };
+        let mode = transient_mode(mode);
+        let kernel = dc_adaptive_kernel(mode, n_corners);
+        let w = kernel.width();
+        let h = t_stop / n_steps as f64;
+        let n_blocks = n_corners.div_ceil(w);
+        let stats = BlockOut::new();
+        let loss_ptr = out_loss.as_deref().map(|s| SendPtr(s.as_ptr() as *mut f64));
+        let parallel = n_blocks > 1 && n_corners >= 2 * w && !cfg!(target_arch = "wasm32");
+
+        if parallel {
+            let out_ptr = SendPtr(out_probes.as_mut_ptr());
+            let grads_ptr = SendPtr(out_param_grads.as_mut_ptr());
+            let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
+            let this = self;
+            let probes_ref = probe_unknowns;
+            let stats_ref = &stats;
+            let corners_ref = corners;
+            let loss_ref = d_loss_d_probes;
+            let cfg_ref = config;
+            zym_core::for_each(n_blocks, |block| {
+                if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                    return;
+                }
+                let case0 = block * w;
+                let real = (n_corners - case0).min(w);
+                let scale_lanes = [CornerScale::default(); 8];
+                let params = &corners_ref[case0 * this.n_params..(case0 + real) * this.n_params];
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.offset(case0 * n_probes * stride),
+                        real * n_probes * stride,
+                    )
+                };
+                let grads_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        grads_ptr.offset(case0 * this.n_params),
+                        real * this.n_params,
+                    )
+                };
+                let dl = if mse_target.is_some() {
+                    loss_ref
+                } else {
+                    &loss_ref[case0 * n_probes * stride..(case0 + real) * n_probes * stride]
+                };
+                if let Err(error) = this.run_fixed_block_vjp(
+                    kernel,
+                    w,
+                    params,
+                    real,
+                    &scale_lanes,
+                    case0,
+                    ic,
+                    h,
+                    n_steps,
+                    probes_ref,
+                    out_slice,
+                    dl,
+                    mse_target
+                        .map(|t| &t[case0 * n_probes * stride..(case0 + real) * n_probes * stride]),
+                    loss_ptr.as_ref().map(|ptr| unsafe {
+                        std::slice::from_raw_parts_mut(ptr.offset(case0), real)
+                    }),
+                    grads_slice,
+                    cfg_ref,
+                    stats_ref,
+                ) {
+                    if let Ok(mut slot) = failure.lock() {
+                        slot.get_or_insert(error);
+                    }
+                }
+            });
+            if let Some(error) = failure.into_inner().unwrap_or(None) {
+                return Err(error);
+            }
+        } else {
+            for block in 0..n_blocks {
+                let case0 = block * w;
+                let real = (n_corners - case0).min(w);
+                let scale_lanes = [CornerScale::default(); 8];
+                let params = &corners[case0 * self.n_params..(case0 + real) * self.n_params];
+                let offset = case0 * n_probes * stride;
+                let gbase = case0 * self.n_params;
+                self.run_fixed_block_vjp(
+                    kernel,
+                    w,
+                    params,
+                    real,
+                    &scale_lanes,
+                    case0,
+                    ic,
+                    h,
+                    n_steps,
+                    probe_unknowns,
+                    &mut out_probes[offset..offset + real * n_probes * stride],
+                    if mse_target.is_some() {
+                        d_loss_d_probes
+                    } else {
+                        &d_loss_d_probes[offset..offset + real * n_probes * stride]
+                    },
+                    mse_target.map(|t| &t[offset..offset + real * n_probes * stride]),
+                    loss_ptr.as_ref().map(|ptr| unsafe {
+                        std::slice::from_raw_parts_mut(ptr.offset(case0), real)
+                    }),
+                    &mut out_param_grads[gbase..gbase + real * self.n_params],
+                    config,
+                    &stats,
+                )?;
+            }
+        }
+
+        let converged = stats.converged.load(Ordering::Relaxed);
+        let failed = stats.failed.load(Ordering::Relaxed);
+        let total = stats.total_iters.load(Ordering::Relaxed);
+        let denom = (n_corners * n_steps).max(1) as f64;
+        Ok(TransientBatchResult {
+            corners: n_corners,
+            steps: n_steps,
+            blocks: n_blocks,
+            converged,
+            failed,
+            fallback_steps: stats.fallback_steps.load(Ordering::Relaxed),
+            nan_count: stats.nan_count.load(Ordering::Relaxed),
+            total_newton_iters: total,
+            avg_newton_iters: total as f64 / denom,
+            max_residual: f64::from_bits(stats.max_residual_bits.load(Ordering::Relaxed)),
+        })
+    }
+
+    /// Exact discrete-adjoint VJP for a fixed-step transient batch.
+    ///
+    /// `d_loss_d_probes` and `out_probes` use the same layout as
+    /// [`Self::solve_fixed_step_into`]: `[corner][probe][step]` with
+    /// `step = 0 ..= n_steps`. `out_param_grads` is `[corner][param]`.
+    ///
+    /// Performs no heap allocation after the thread-local trajectory/scratch
+    /// buffers have been warmed up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_fixed_step_vjp_into(
+        &self,
+        corners: &[f64],
+        t_stop: f64,
+        n_steps: usize,
+        probe_unknowns: &[usize],
+        d_loss_d_probes: &[f64],
+        out_probes: &mut [f64],
+        out_param_grads: &mut [f64],
+        config: &TransientConfig,
+        mode: SimdMode,
+    ) -> Result<TransientBatchResult, CircuitError> {
+        self.solve_fixed_step_vjp_impl(
+            corners,
+            t_stop,
+            n_steps,
+            probe_unknowns,
+            d_loss_d_probes,
+            None,
+            None,
+            out_probes,
+            out_param_grads,
+            config,
+            mode,
+        )
+    }
+
+    /// Exact mean-squared-error transient VJP.
+    ///
+    /// One forward pass computes `loss[c] = mean((probe - target)^2)` over
+    /// `n_probes * (n_steps + 1)` samples per corner and immediately feeds the
+    /// exact cotangent into the discrete adjoint, so a differentiable sizing
+    /// loop pays for one forward and one backward pass per iteration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_fixed_step_mse_vjp_into(
+        &self,
+        corners: &[f64],
+        t_stop: f64,
+        n_steps: usize,
+        probe_unknowns: &[usize],
+        target: &[f64],
+        out_loss: &mut [f64],
+        out_probes: &mut [f64],
+        out_param_grads: &mut [f64],
+        config: &TransientConfig,
+        mode: SimdMode,
+    ) -> Result<TransientBatchResult, CircuitError> {
+        self.solve_fixed_step_vjp_impl(
+            corners,
+            t_stop,
+            n_steps,
+            probe_unknowns,
+            &[],
+            Some(target),
+            Some(out_loss),
+            out_probes,
+            out_param_grads,
+            config,
+            mode,
+        )
+    }
+
+    /// Allocating [`Self::solve_fixed_step_vjp_into`] wrapper. Returns
+    /// `(probes, param_grads, stats)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_fixed_step_vjp(
+        &self,
+        corners: &[f64],
+        t_stop: f64,
+        n_steps: usize,
+        probe_unknowns: &[usize],
+        d_loss_d_probes: &[f64],
+        config: &TransientConfig,
+        mode: SimdMode,
+    ) -> Result<(Vec<f64>, Vec<f64>, TransientBatchResult), CircuitError> {
+        let n_probes = probe_unknowns.len();
+        let stride = n_steps + 1;
+        let n_corners = if self.n_params > 0 {
+            corners.len() / self.n_params
+        } else if n_probes > 0 {
+            d_loss_d_probes.len() / (n_probes * stride)
+        } else {
+            0
+        };
+        let mut out_probes = vec![0.0; n_corners * n_probes * stride];
+        let mut grads = vec![0.0; n_corners * self.n_params];
+        let stats = self.solve_fixed_step_vjp_into(
+            corners,
+            t_stop,
+            n_steps,
+            probe_unknowns,
+            d_loss_d_probes,
+            &mut out_probes,
+            &mut grads,
+            config,
+            mode,
+        )?;
+        Ok((out_probes, grads, stats))
     }
 }
 

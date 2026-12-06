@@ -818,6 +818,36 @@ class NonlinearDcPlan:
         out: Any,
         mode: str = ...,
     ) -> int: ...
+    def solve_batch_vjp_into(
+        self,
+        corners: Any,
+        probe_nodes: Any,
+        d_loss_d_probes: Any,
+        out_probes: Any,
+        out_param_grads: Any,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_batch_vjp(
+        self,
+        corners: Any,
+        probe_nodes: Any,
+        d_loss_d_probes: Any,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_batch_sensitivities_into(
+        self,
+        corners: Any,
+        probe_nodes: Any,
+        out_probes: Any,
+        out_sensitivities: Any,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_batch_sensitivities(
+        self,
+        corners: Any,
+        probe_nodes: Any,
+        mode: str = ...,
+    ) -> dict: ...
     def linearize_ac_plan(
         self,
         dc_solution: Any,
@@ -867,6 +897,38 @@ class NonlinearTransientPlan:
         probe_nodes: Any,
         n_corners: Optional[int] = ...,
         scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_fixed_step_vjp_into(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        d_loss_d_probes: Any,
+        out_probes: Any,
+        out_param_grads: Any,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_fixed_step_mse_vjp_into(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        target: Any,
+        out_loss: Any,
+        out_probes: Any,
+        out_param_grads: Any,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_fixed_step_vjp(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        d_loss_d_probes: Any,
         mode: str = ...,
     ) -> dict: ...
     def solve_adaptive(

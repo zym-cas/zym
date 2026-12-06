@@ -1030,6 +1030,66 @@ impl ZymNonlinearDcPlan {
         Ok(out)
     }
 
+    /// Exact DC adjoint VJP. Returns
+    /// `[probes, paramGrads, failed, maxResidual]`.
+    #[wasm_bindgen(js_name = solveBatchVjp)]
+    pub fn solve_batch_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        probe_nodes: &js_sys::Uint32Array,
+        d_loss_d_probes: &js_sys::Float64Array,
+        mode: &str,
+    ) -> Result<js_sys::Array> {
+        let corners = corners.to_vec();
+        let probes: Vec<usize> = probe_nodes
+            .to_vec()
+            .into_iter()
+            .map(|p| p as usize)
+            .collect();
+        let dloss = d_loss_d_probes.to_vec();
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (probe_values, grads, result) = self
+            .plan
+            .solve_batch_vjp(&corners, &probes, &dloss, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&probe_values));
+        out.push(&f64_array(&grads));
+        out.push(&JsValue::from_f64(result.failed as f64));
+        out.push(&JsValue::from_f64(result.max_residual));
+        Ok(out)
+    }
+
+    /// Exact full probe Jacobian. Returns
+    /// `[probes, sensitivities, failed, maxResidual]`.
+    #[wasm_bindgen(js_name = solveBatchSensitivities)]
+    pub fn solve_batch_sensitivities(
+        &self,
+        corners: &js_sys::Float64Array,
+        probe_nodes: &js_sys::Uint32Array,
+        mode: &str,
+    ) -> Result<js_sys::Array> {
+        let corners = corners.to_vec();
+        let probes: Vec<usize> = probe_nodes
+            .to_vec()
+            .into_iter()
+            .map(|p| p as usize)
+            .collect();
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (probe_values, sens, result) = self
+            .plan
+            .solve_batch_sensitivities(&corners, &probes, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&probe_values));
+        out.push(&f64_array(&sens));
+        out.push(&JsValue::from_f64(result.failed as f64));
+        out.push(&JsValue::from_f64(result.max_residual));
+        Ok(out)
+    }
+
     /// Warm-started 1-D sweep into a caller-owned output array.
     #[wasm_bindgen(js_name = solveDcSweepInto)]
     pub fn solve_dc_sweep_into(
@@ -1273,6 +1333,41 @@ impl ZymNonlinearTransientPlan {
         result.push(&JsValue::from_f64(stats.avg_newton_iters));
         result.push(&JsValue::from_f64(stats.max_residual));
         Ok(result)
+    }
+
+    /// Exact transient discrete-adjoint VJP. Returns
+    /// `[probes, paramGrads, failed, fallbackSteps, avgIters, maxResidual]`.
+    #[wasm_bindgen(js_name = solveFixedStepVjp)]
+    pub fn solve_fixed_step_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: &js_sys::Uint32Array,
+        d_loss_d_probes: &js_sys::Float64Array,
+        mode: &str,
+    ) -> Result<js_sys::Array> {
+        let corners = corners.to_vec();
+        let probes: Vec<usize> = probe_nodes
+            .to_vec()
+            .into_iter()
+            .map(|p| p as usize)
+            .collect();
+        let dloss = d_loss_d_probes.to_vec();
+        let mode = dc_mode(mode)?;
+        let cfg = self.plan.config().clone();
+        let (probe_values, grads, stats) = self
+            .plan
+            .solve_fixed_step_vjp(&corners, t_stop, n_steps, &probes, &dloss, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&probe_values));
+        out.push(&f64_array(&grads));
+        out.push(&JsValue::from_f64(stats.failed as f64));
+        out.push(&JsValue::from_f64(stats.fallback_steps as f64));
+        out.push(&JsValue::from_f64(stats.avg_newton_iters));
+        out.push(&JsValue::from_f64(stats.max_residual));
+        Ok(out)
     }
 
     /// Adaptive LTE integration. Returns

@@ -211,3 +211,8 @@ harness = false
 name = "modular_lu_kernel"
 path = "benches/modular_lu_kernel.rs"
 harness = false
+
+[[bench]]
+name = "adjoint_dc_transient"
+path = "benches/adjoint_dc_transient.rs"
+harness = false
