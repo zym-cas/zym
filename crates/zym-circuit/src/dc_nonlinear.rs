@@ -87,11 +87,16 @@ pub(crate) fn dc_adaptive_kernel(mode: SimdMode, n_cases: usize) -> RealKernel {
     let kernel = dc_kernel_for(requested);
     if requested == SimdMode::Auto
         && kernel == RealKernel::Avx512
-        && n_cases >= 8
         && dc_simd::available(RealKernel::Avx2)
     {
+        // A batch narrower than one AVX-512 block cannot fill the vector; the
+        // 4-lane kernel is faster than paying AVX-512 downclock/width overhead
+        // for a handful of live lanes (e.g. the one-corner Python sizing loop).
+        if n_cases < 8 {
+            return RealKernel::Avx2;
+        }
         let threads = zym_core::configured_num_threads();
-        if threads > 1 && n_cases / 8 < threads && n_cases / 4 >= threads {
+        if n_cases >= 8 && threads > 1 && n_cases / 8 < threads && n_cases / 4 >= threads {
             return RealKernel::Avx2;
         }
     }
@@ -326,8 +331,17 @@ impl NonlinearNetlist {
     }
 
     fn note_value(&mut self, value: ElemValue) {
-        if let ElemValue::Sym(sym) = value {
-            self.register_param(sym);
+        match value {
+            ElemValue::Sym(sym) => self.register_param(sym),
+            ElemValue::Expr(expr) => {
+                // Register free symbols used by expression-valued elements so
+                // a `p_a * p_b` R/C/L value is immediately corner-parametric.
+                let symbols = zym_rules::free_symbols(&self.arena, expr);
+                for sym in symbols {
+                    self.register_param(sym);
+                }
+            }
+            ElemValue::Numeric(_) | ElemValue::Rational(_, _) => {}
         }
     }
 
@@ -679,7 +693,16 @@ impl NonlinearNetlist {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LinValue {
     Static(f64),
-    Param { index: u32, inverse: bool },
+    Param {
+        index: u32,
+        inverse: bool,
+    },
+    /// A two-parameter monomial `p_a * p_b` (or its reciprocal).
+    Pair {
+        a: u32,
+        b: u32,
+        inverse: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -704,6 +727,8 @@ pub(crate) struct LinearStamp {
     pub value: LinValue,
     pub sign: f64,
     pub scale: ScaleKind,
+    /// Parametric-element group id (`u32::MAX` for static incidence stamps).
+    pub branch: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -755,6 +780,7 @@ enum InputRef {
 enum AcBaseValue {
     Static(f64),
     Param(u32),
+    Pair { a: u32, b: u32, inverse: bool },
 }
 
 use crate::ac_simd::AlignedBuf;
@@ -773,9 +799,11 @@ struct DcWorker {
     src: AlignedBuf,
     vars: AlignedBuf,
     outs: AlignedBuf,
+    adj_outs: AlignedBuf,
     params_pad: AlignedBuf,
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
+    adj_out_ptrs: Vec<*mut f64>,
 }
 
 impl DcWorker {
@@ -787,6 +815,7 @@ impl DcWorker {
         n_linear: usize,
         n_inputs: usize,
         n_outs: usize,
+        n_adj_outs: usize,
         n_params: usize,
         w: usize,
     ) {
@@ -801,6 +830,7 @@ impl DcWorker {
         self.src.ensure(n * w);
         self.vars.ensure(n_inputs * w);
         self.outs.ensure(n_outs * w);
+        self.adj_outs.ensure(n_adj_outs.max(1) * w);
         self.params_pad.ensure(n_params * w);
         let bits = self.vars.as_mut_slice().as_ptr();
         self.var_ptrs.clear();
@@ -816,11 +846,33 @@ impl DcWorker {
             // SAFETY: `i < n_outs` and the buffer is `n_outs * w` long.
             self.out_ptrs.push(unsafe { obits.add(i * w) as *mut f64 });
         }
+        let abits = self.adj_outs.as_mut_slice().as_ptr();
+        self.adj_out_ptrs.clear();
+        self.adj_out_ptrs.reserve(n_adj_outs);
+        for i in 0..n_adj_outs {
+            // SAFETY: `i < n_adj_outs` and the buffer is `n_adj_outs * w` long.
+            self.adj_out_ptrs
+                .push(unsafe { abits.add(i * w) as *mut f64 });
+        }
+    }
+    /// Sizes the fused reverse-program output buffer. Only the adjoint entry
+    /// points call this, so a forward-only plan never allocates it.
+    fn ensure_adjoint(&mut self, n_adj_outs: usize, w: usize) {
+        self.adj_outs.ensure(n_adj_outs.max(1) * w);
+        let bits = self.adj_outs.as_mut_slice().as_ptr();
+        self.adj_out_ptrs.clear();
+        self.adj_out_ptrs.reserve(n_adj_outs);
+        for i in 0..n_adj_outs {
+            // SAFETY: `i < n_adj_outs` and the buffer is `n_adj_outs * w` long.
+            self.adj_out_ptrs
+                .push(unsafe { bits.add(i * w) as *mut f64 });
+        }
     }
 }
 
 thread_local! {
     static DC_WORKER: RefCell<DcWorker> = RefCell::new(DcWorker::default());
+    static DC_ADJ_STATE: RefCell<AlignedBuf> = RefCell::new(AlignedBuf::default());
 }
 
 fn with_worker<R>(f: impl FnOnce(&mut DcWorker) -> R) -> R {
@@ -844,6 +896,8 @@ pub struct NonlinearDcPlan {
     u_off: Vec<u32>,
     u_col: Vec<u32>,
     u_slot: Vec<u32>,
+    l_off: Vec<u32>,
+    l_op: Vec<u32>,
     linear: Vec<LinearStamp>,
     linear_entries: Vec<(u32, u32, u32)>,
     rhs_stamps: Vec<RhsStamp>,
@@ -853,11 +907,16 @@ pub struct NonlinearDcPlan {
     n_outs: usize,
     current_stamps: Vec<CurrentStamp>,
     jac_stamps: Vec<JacStamp>,
+    reverse_jac_stamps: Vec<JacStamp>,
     ac_deriv_outs: Vec<u32>,
     ac_base_values: Vec<AcBaseValue>,
     n_params: usize,
     param_names: Vec<String>,
     param_symbols: Vec<SymbolId>,
+    adjoint_linear: Vec<crate::adjoint::LinearParamDeriv>,
+    adjoint_rhs: Vec<crate::adjoint::RhsParamDeriv>,
+    adjoint_program: crate::adjoint::AdjointProgram,
+    adjoint_stamps: Vec<crate::adjoint::PartialStamp>,
     net: Netlist,
     devices: Vec<NonlinearCurrent>,
     #[cfg(all(
@@ -988,6 +1047,16 @@ impl NonlinearDcPlan {
         for &(_, row, col, _) in &jac_positions {
             pattern[row as usize].insert(col as usize);
         }
+        // Only the port-derivative outputs are needed to rebuild the Jacobian
+        // in the reverse pass; the current outputs are residual-only.
+        let mut reverse_index: HashMap<u32, u32> = HashMap::new();
+        let mut reverse_base: Vec<ExprId> = Vec::new();
+        for &(out_idx, _, _, _) in &jac_positions {
+            if !reverse_index.contains_key(&out_idx) {
+                reverse_index.insert(out_idx, reverse_base.len() as u32);
+                reverse_base.push(outputs[out_idx as usize]);
+            }
+        }
 
         // ------------------------------------------------------------------
         // Input layout: node voltages first (ascending), then parameters.
@@ -1046,6 +1115,20 @@ impl NonlinearDcPlan {
 
         // A purely linear DC plan has no outputs to evaluate; the empty
         // programme keeps the solver path allocation-free and valid.
+        let (adjoint_partial_outputs, mut adjoint_stamps) =
+            crate::adjoint::device_partials(netlist, &param_symbols);
+        let adjoint_base = reverse_base.len() as u32;
+        for stamp in &mut adjoint_stamps {
+            stamp.out_idx += adjoint_base;
+        }
+        let adjoint_program = crate::adjoint::AdjointProgram::compile(
+            arena,
+            &reverse_base,
+            &crate::adjoint::untag(&adjoint_partial_outputs),
+            &input_symbols,
+        )?;
+        let adjoint_linear = crate::adjoint::linear_param_derivs(&linear);
+        let adjoint_rhs = crate::adjoint::rhs_param_derivs(&rhs_stamps);
         let program = if outputs.is_empty() {
             FlatProgram::default()
         } else {
@@ -1129,6 +1212,16 @@ impl NonlinearDcPlan {
                 })
             })
             .collect::<Result<_, CircuitError>>()?;
+        let reverse_jac_stamps: Vec<JacStamp> = jac_positions
+            .iter()
+            .map(|&(out_idx, row, col, negate)| {
+                Ok(JacStamp {
+                    out_idx: reverse_index[&out_idx],
+                    slot: slot(row, col)?,
+                    negate,
+                })
+            })
+            .collect::<Result<_, CircuitError>>()?;
         let diag_slots: Vec<usize> = (0..n_nodes)
             .filter_map(|i| slot_of.get(&(i, i)).copied())
             .collect();
@@ -1147,6 +1240,7 @@ impl NonlinearDcPlan {
             }
         }
         u_off.push(u_col.len() as u32);
+        let (l_off, l_op) = dc_simd::build_l_groups(&plan);
         let ac_base_values = netlist
             .net
             .elements()
@@ -1167,14 +1261,18 @@ impl NonlinearDcPlan {
                         .ok_or(CircuitError::NonNumericValue)?;
                     Ok(AcBaseValue::Param(index as u32))
                 }
-                ElemValue::Expr(expr) => {
-                    let value = zym_jit::eval_f64(arena, expr)?;
-                    if value.is_finite() {
-                        Ok(AcBaseValue::Static(value))
-                    } else {
-                        Err(CircuitError::NonRationalValue)
-                    }
-                }
+                ElemValue::Expr(expr) => match zym_jit::eval_f64(arena, expr) {
+                    Ok(value) if value.is_finite() => Ok(AcBaseValue::Static(value)),
+                    Ok(_) => Err(CircuitError::NonRationalValue),
+                    Err(err) => match parse_param_pair(netlist, expr) {
+                        Some((a, b)) => Ok(AcBaseValue::Pair {
+                            a,
+                            b,
+                            inverse: false,
+                        }),
+                        None => Err(CircuitError::Jit(err)),
+                    },
+                },
             })
             .collect::<Result<Vec<_>, CircuitError>>()?;
 
@@ -1186,6 +1284,8 @@ impl NonlinearDcPlan {
             u_off,
             u_col,
             u_slot,
+            l_off,
+            l_op,
             plan,
             linear,
             linear_entries,
@@ -1196,11 +1296,16 @@ impl NonlinearDcPlan {
             n_outs: outputs.len(),
             current_stamps,
             jac_stamps,
+            reverse_jac_stamps,
             ac_deriv_outs,
             ac_base_values,
             n_params: param_names.len(),
             param_names,
             param_symbols,
+            adjoint_linear,
+            adjoint_rhs,
+            adjoint_program,
+            adjoint_stamps,
             net: netlist.net.clone(),
             devices: netlist.devices.clone(),
             #[cfg(all(
@@ -1275,6 +1380,10 @@ impl NonlinearDcPlan {
             u_off: &self.u_off,
             u_col: &self.u_col,
             u_slot: &self.u_slot,
+            l_off: &self.l_off,
+            l_op: &self.l_op,
+            row_perm: &self.plan.row_perm,
+            col_perm: &self.plan.col_perm,
         }
     }
 
@@ -1282,15 +1391,7 @@ impl NonlinearDcPlan {
     // Evaluation
     // ------------------------------------------------------------------
 
-    fn eval_program_x(
-        &self,
-        kernel: RealKernel,
-        w: usize,
-        wk: &mut DcWorker,
-    ) -> Result<(), CircuitError> {
-        if self.n_outs == 0 {
-            return Ok(());
-        }
+    fn fill_program_vars(&self, w: usize, wk: &mut DcWorker) {
         let x = wk.x.as_mut_slice();
         let vars = wk.vars.as_mut_slice();
         for (index, input) in self.inputs.iter().enumerate() {
@@ -1307,7 +1408,33 @@ impl NonlinearDcPlan {
                 }
             }
         }
+    }
+
+    fn eval_program_x(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        wk: &mut DcWorker,
+    ) -> Result<(), CircuitError> {
+        if self.n_outs == 0 {
+            return Ok(());
+        }
+        self.fill_program_vars(w, wk);
         self.run_jit(kernel, w, wk)
+    }
+
+    fn eval_adjoint_x(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        wk: &mut DcWorker,
+    ) -> Result<(), CircuitError> {
+        if self.adjoint_program.output_count() == 0 {
+            return Ok(());
+        }
+        self.fill_program_vars(w, wk);
+        self.adjoint_program
+            .run_real(kernel, &wk.var_ptrs, &wk.adj_out_ptrs, w)
     }
 
     fn run_jit(&self, kernel: RealKernel, w: usize, wk: &mut DcWorker) -> Result<(), CircuitError> {
@@ -1370,6 +1497,7 @@ impl NonlinearDcPlan {
                 self.linear.len(),
                 self.inputs.len(),
                 self.n_outs,
+                0,
                 self.n_params,
                 w,
             );
@@ -1418,6 +1546,110 @@ impl NonlinearDcPlan {
     // Newton
     // ------------------------------------------------------------------
 
+    /// Fills the per-lane parameter rows, static linear coefficients, source
+    /// vector and Jacobian base for one block. Also (re)initialises `wk.x`.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_block(
+        &self,
+        params: &[f64],
+        real_lanes: usize,
+        w: usize,
+        gmin: f64,
+        source_scale: f64,
+        initial: Option<&[f64]>,
+        wk: &mut DcWorker,
+    ) {
+        wk.ensure(
+            self.slots,
+            self.n,
+            self.linear.len(),
+            self.inputs.len(),
+            self.n_outs,
+            self.adjoint_program.output_count(),
+            self.n_params,
+            w,
+        );
+        // Pad the per-case parameter rows to all `w` lanes.
+        {
+            let pad = wk.params_pad.as_mut_slice();
+            for lane in 0..w {
+                let source = lane.min(real_lanes.saturating_sub(1));
+                for p in 0..self.n_params {
+                    pad[lane * self.n_params + p] = params[source * self.n_params + p];
+                }
+            }
+        }
+        {
+            let x = wk.x.as_mut_slice();
+            match initial {
+                Some(init) => x[..self.n * w].copy_from_slice(init),
+                None => x[..self.n * w].fill(0.0),
+            }
+        }
+        // Per-lane linear coefficients, static matrix values and sources.
+        {
+            let coeff = wk.coeff.as_mut_slice();
+            for (index, stamp) in self.linear.iter().enumerate() {
+                for lane in 0..w {
+                    let value = match stamp.value {
+                        LinValue::Static(v) => v,
+                        LinValue::Param { index, inverse } => {
+                            let p =
+                                wk.params_pad.as_mut_slice()[lane * self.n_params + index as usize];
+                            if inverse {
+                                1.0 / p
+                            } else {
+                                p
+                            }
+                        }
+                        LinValue::Pair { a, b, inverse } => {
+                            let pa =
+                                wk.params_pad.as_mut_slice()[lane * self.n_params + a as usize];
+                            let pb =
+                                wk.params_pad.as_mut_slice()[lane * self.n_params + b as usize];
+                            let v = pa * pb;
+                            if inverse {
+                                1.0 / v
+                            } else {
+                                v
+                            }
+                        }
+                    };
+                    coeff[index * w + lane] = stamp.sign * value;
+                }
+            }
+            let lin_base = wk.lin_base.as_mut_slice();
+            lin_base[..self.slots * w].fill(0.0);
+            for (index, stamp) in self.linear.iter().enumerate() {
+                let slot = stamp.slot as usize * w;
+                for lane in 0..w {
+                    lin_base[slot + lane] += coeff[index * w + lane];
+                }
+            }
+            for &slot in &self.diag_slots {
+                let base = slot * w;
+                for lane in 0..w {
+                    lin_base[base + lane] += gmin;
+                }
+            }
+            let src = wk.src.as_mut_slice();
+            src[..self.n * w].fill(0.0);
+            for stamp in &self.rhs_stamps {
+                // Per-lane sources use the lane's own parameter row.
+                for lane in 0..w {
+                    let v = match stamp.value {
+                        RhsValue::Static(v) => v,
+                        RhsValue::Param(index) => {
+                            wk.params_pad.as_mut_slice()[lane * self.n_params + index as usize]
+                        }
+                    };
+                    let row = stamp.row as usize * w;
+                    src[row + lane] += stamp.sign * v * source_scale;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn newton_block(
         &self,
@@ -1440,82 +1672,7 @@ impl NonlinearDcPlan {
             return Ok(outcome);
         }
         with_worker(|wk| {
-            wk.ensure(
-                self.slots,
-                self.n,
-                self.linear.len(),
-                self.inputs.len(),
-                self.n_outs,
-                self.n_params,
-                w,
-            );
-            // Pad the per-case parameter rows to all `w` lanes.
-            {
-                let pad = wk.params_pad.as_mut_slice();
-                for lane in 0..w {
-                    let source = lane.min(real_lanes.saturating_sub(1));
-                    for p in 0..self.n_params {
-                        pad[lane * self.n_params + p] = params[source * self.n_params + p];
-                    }
-                }
-            }
-            {
-                let x = wk.x.as_mut_slice();
-                match initial {
-                    Some(init) => x[..self.n * w].copy_from_slice(init),
-                    None => x[..self.n * w].fill(0.0),
-                }
-            }
-            // Per-lane linear coefficients, static matrix values and sources.
-            {
-                let coeff = wk.coeff.as_mut_slice();
-                for (index, stamp) in self.linear.iter().enumerate() {
-                    for lane in 0..w {
-                        let value = match stamp.value {
-                            LinValue::Static(v) => v,
-                            LinValue::Param { index, inverse } => {
-                                let p = wk.params_pad.as_mut_slice()
-                                    [lane * self.n_params + index as usize];
-                                if inverse {
-                                    1.0 / p
-                                } else {
-                                    p
-                                }
-                            }
-                        };
-                        coeff[index * w + lane] = stamp.sign * value;
-                    }
-                }
-                let lin_base = wk.lin_base.as_mut_slice();
-                lin_base[..self.slots * w].fill(0.0);
-                for (index, stamp) in self.linear.iter().enumerate() {
-                    let slot = stamp.slot as usize * w;
-                    for lane in 0..w {
-                        lin_base[slot + lane] += coeff[index * w + lane];
-                    }
-                }
-                for &slot in &self.diag_slots {
-                    let base = slot * w;
-                    for lane in 0..w {
-                        lin_base[base + lane] += gmin;
-                    }
-                }
-                let src = wk.src.as_mut_slice();
-                src[..self.n * w].fill(0.0);
-                for stamp in &self.rhs_stamps {
-                    // Per-lane sources use the lane's own parameter row.
-                    for lane in 0..w {
-                        let v = match stamp.value {
-                            RhsValue::Static(v) => v,
-                            RhsValue::Param(index) => {
-                                wk.params_pad.as_mut_slice()[lane * self.n_params + index as usize]
-                            }
-                        };
-                        let row = stamp.row as usize * w;
-                        src[row + lane] += stamp.sign * v * source_scale;
-                    }
-                }
-            }
+            self.prepare_block(params, real_lanes, w, gmin, source_scale, initial, wk);
 
             let mut active: u32 = ((1u32 << real_lanes) - 1) & 0xFF;
             let mut iter = 0usize;
@@ -2041,6 +2198,574 @@ impl NonlinearDcPlan {
         Ok((out, result))
     }
 
+    // ------------------------------------------------------------------
+    // Exact adjoint / sensitivity engine
+    // ------------------------------------------------------------------
+
+    /// Accumulates `-lambda^T dF/dp` for one lane into `out_row`.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_lane_grad(
+        &self,
+        w: usize,
+        lane: usize,
+        lambda: &[f64],
+        x: &[f64],
+        adj_outs: &[f64],
+        params: &[f64],
+        out_row: &mut [f64],
+    ) {
+        let prow = lane * self.n_params;
+        for d in &self.adjoint_linear {
+            let p = params[prow + d.param as usize];
+            let v = if d.other == u32::MAX {
+                if d.inverse {
+                    1.0 / p
+                } else {
+                    p
+                }
+            } else {
+                let q = params[prow + d.other as usize];
+                let product = p * q;
+                if d.inverse {
+                    1.0 / product
+                } else {
+                    product
+                }
+            };
+            let dval = d.sign * if d.inverse { -v / p } else { v / p };
+            out_row[d.param as usize] -=
+                lambda[d.row as usize * w + lane] * dval * x[d.col as usize * w + lane];
+        }
+        for d in &self.adjoint_rhs {
+            // F contains `-source`, so dF/dp = -sign and the adjoint flips it.
+            out_row[d.param as usize] += lambda[d.row as usize * w + lane] * d.sign;
+        }
+        for st in &self.adjoint_stamps {
+            out_row[st.param as usize] -= lambda[st.row as usize * w + lane]
+                * st.f_sign
+                * adj_outs[st.out_idx as usize * w + lane];
+        }
+    }
+
+    /// Forward solve + final-factorisation + one adjoint pass for a block.
+    ///
+    /// Returns `(fallback_cases, converged, max_residual, bad_lane_mask)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_adjoint_block(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        params: &[f64],
+        real: usize,
+        probes: &[usize],
+        d_loss: Option<&[f64]>,
+        grads: Option<&mut [f64]>,
+        sens: Option<&mut [f64]>,
+        out_probes: &mut [f64],
+        config: &DcSolveConfig,
+    ) -> Result<(usize, usize, f64, u32), CircuitError> {
+        DC_ADJ_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.ensure(real * self.n);
+            let x_star = state.as_mut_slice();
+            let mut iterations = [0usize; 8];
+            let mut residuals = [f64::INFINITY; 8];
+            let mut converged_lane = [false; 8];
+            let fallbacks = self.run_block(
+                kernel,
+                w,
+                params,
+                real,
+                None,
+                config,
+                x_star,
+                &mut iterations,
+                &mut residuals,
+                &mut converged_lane,
+            )?;
+
+            let bad_real = with_worker(|wk| -> Result<u32, CircuitError> {
+                self.prepare_block(params, real, w, config.gmin, 1.0, None, wk);
+                wk.ensure_adjoint(self.adjoint_program.output_count(), w);
+                {
+                    let x = wk.x.as_mut_slice();
+                    for lane in 0..real {
+                        for i in 0..self.n {
+                            x[i * w + lane] = x_star[lane * self.n + i];
+                        }
+                    }
+                    if real > 0 {
+                        for lane in real..w {
+                            let source = lane.min(real - 1);
+                            for i in 0..self.n {
+                                x[i * w + lane] = x_star[source * self.n + i];
+                            }
+                        }
+                    }
+                }
+                let combined = self.adjoint_program.output_count() > 0;
+                if combined {
+                    self.eval_adjoint_x(kernel, w, wk)?;
+                } else {
+                    self.eval_program_x(kernel, w, wk)?;
+                }
+                {
+                    let vals = wk.vals.as_mut_slice();
+                    let lin_base = wk.lin_base.as_mut_slice();
+                    vals[..self.slots * w].copy_from_slice(&lin_base[..self.slots * w]);
+                }
+                {
+                    let vals = wk.vals.as_mut_slice();
+                    if combined {
+                        let adj = wk.adj_outs.as_mut_slice();
+                        dc_simd::stamp_jacobian(
+                            kernel,
+                            &self.reverse_jac_stamps,
+                            &adj[..self.adjoint_program.base_output_count() * w],
+                            vals,
+                            w,
+                        );
+                    } else {
+                        let outs = wk.outs.as_mut_slice();
+                        dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
+                    }
+                }
+                let bad = dc_simd::factor_block(
+                    kernel,
+                    &self.sched(),
+                    wk.vals.as_mut_slice(),
+                    wk.inv.as_mut_slice(),
+                );
+                let real_mask = if real >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << real) - 1
+                };
+                let bad_real = bad & real_mask;
+                {
+                    let x = wk.x.as_mut_slice();
+                    for lane in 0..real {
+                        for (j, &probe) in probes.iter().enumerate() {
+                            out_probes[lane * probes.len() + j] = x[probe * w + lane];
+                        }
+                    }
+                }
+
+                let sched = self.sched();
+                let rhs = wk.r.as_mut_slice();
+                let lambda = wk.x_perm.as_mut_slice();
+                let tmp = wk.src.as_mut_slice();
+                let x = wk.x.as_mut_slice();
+                let adj_outs = wk.adj_outs.as_mut_slice();
+                if let Some(sens) = sens {
+                    for (j, &probe) in probes.iter().enumerate() {
+                        rhs[..self.n * w].fill(0.0);
+                        for lane in 0..w {
+                            rhs[probe * w + lane] = 1.0;
+                        }
+                        dc_simd::lu_solve_transpose_block(
+                            kernel,
+                            &sched,
+                            wk.vals.as_mut_slice(),
+                            wk.inv.as_mut_slice(),
+                            rhs,
+                            lambda,
+                            tmp,
+                            w,
+                        );
+                        for lane in 0..real {
+                            let start = (lane * probes.len() + j) * self.n_params;
+                            sens[start..start + self.n_params].fill(0.0);
+                            self.accumulate_lane_grad(
+                                w,
+                                lane,
+                                lambda,
+                                x,
+                                adj_outs,
+                                params,
+                                &mut sens[start..start + self.n_params],
+                            );
+                        }
+                    }
+                    if bad_real != 0 {
+                        let stride = probes.len() * self.n_params;
+                        for lane in 0..real {
+                            if bad_real & (1u32 << lane) != 0 {
+                                let start = lane * stride;
+                                sens[start..start + stride].fill(f64::NAN);
+                            }
+                        }
+                    }
+                } else if let Some(grads) = grads {
+                    rhs[..self.n * w].fill(0.0);
+                    if let Some(dl) = d_loss {
+                        for lane in 0..real {
+                            for (j, &probe) in probes.iter().enumerate() {
+                                rhs[probe * w + lane] = dl[lane * probes.len() + j];
+                            }
+                        }
+                    }
+                    dc_simd::lu_solve_transpose_block(
+                        kernel,
+                        &sched,
+                        wk.vals.as_mut_slice(),
+                        wk.inv.as_mut_slice(),
+                        rhs,
+                        lambda,
+                        tmp,
+                        w,
+                    );
+                    for lane in 0..real {
+                        let start = lane * self.n_params;
+                        grads[start..start + self.n_params].fill(0.0);
+                        self.accumulate_lane_grad(
+                            w,
+                            lane,
+                            lambda,
+                            x,
+                            adj_outs,
+                            params,
+                            &mut grads[start..start + self.n_params],
+                        );
+                    }
+                    if bad_real != 0 {
+                        for lane in 0..real {
+                            if bad_real & (1u32 << lane) != 0 {
+                                let start = lane * self.n_params;
+                                grads[start..start + self.n_params].fill(f64::NAN);
+                            }
+                        }
+                    }
+                }
+                Ok(bad_real)
+            })?;
+
+            for lane in 0..real {
+                if bad_real & (1u32 << lane) != 0 {
+                    converged_lane[lane] = false;
+                }
+            }
+            let converged = converged_lane[..real].iter().filter(|&&ok| ok).count();
+            let max_res = residuals[..real].iter().fold(0.0f64, |acc, &r| {
+                if r.is_finite() {
+                    acc.max(r.abs())
+                } else {
+                    acc
+                }
+            });
+            Ok((fallbacks, converged, max_res, bad_real))
+        })
+    }
+
+    fn infer_adjoint_corners(
+        &self,
+        corners: &[f64],
+        probes: usize,
+        aux_len: usize,
+    ) -> Result<usize, CircuitError> {
+        if self.n_params > 0 {
+            if corners.len() % self.n_params != 0 {
+                return Err(CircuitError::Shape(format!(
+                    "corner buffer length {} is not a multiple of {} parameters",
+                    corners.len(),
+                    self.n_params
+                )));
+            }
+            Ok(corners.len() / self.n_params)
+        } else if probes > 0 {
+            if aux_len % probes != 0 {
+                return Err(CircuitError::Shape(
+                    "adjoint auxiliary buffer has a non-integral corner count".into(),
+                ));
+            }
+            Ok(aux_len / probes)
+        } else {
+            Ok(0)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_adjoint_batch(
+        &self,
+        corners: &[f64],
+        n_corners: usize,
+        probes: &[usize],
+        d_loss: Option<&[f64]>,
+        out_probes: &mut [f64],
+        grads: Option<&mut [f64]>,
+        sens: Option<&mut [f64]>,
+        config: &DcSolveConfig,
+        mode: SimdMode,
+        allow_parallel: bool,
+    ) -> Result<DcBatchResult, CircuitError> {
+        let n_params = self.n_params;
+        let n_probes = probes.len();
+        for &probe in probes {
+            if probe >= self.n {
+                return Err(CircuitError::Shape(format!(
+                    "probe unknown {probe} out of range ({} unknowns)",
+                    self.n
+                )));
+            }
+        }
+        if corners.len() < n_corners * n_params {
+            return Err(CircuitError::Shape(format!(
+                "expected {} parameter values, got {}",
+                n_corners * n_params,
+                corners.len()
+            )));
+        }
+        if out_probes.len() < n_corners * n_probes {
+            return Err(CircuitError::Shape(
+                "adjoint probe output buffer is too short".into(),
+            ));
+        }
+        if let Some(dl) = d_loss {
+            if dl.len() < n_corners * n_probes {
+                return Err(CircuitError::Shape(
+                    "d_loss_d_probes buffer is too short".into(),
+                ));
+            }
+        }
+        if let Some(g) = grads.as_ref() {
+            if g.len() < n_corners * n_params {
+                return Err(CircuitError::Shape(
+                    "adjoint parameter gradient buffer is too short".into(),
+                ));
+            }
+        }
+        if let Some(s) = sens.as_ref() {
+            if s.len() < n_corners * n_probes * n_params {
+                return Err(CircuitError::Shape(
+                    "adjoint sensitivity output buffer is too short".into(),
+                ));
+            }
+        }
+
+        let kernel = dc_adaptive_kernel(mode, n_corners);
+        let w = kernel.width();
+        let n_blocks = n_corners.div_ceil(w);
+        let grads_ptr = grads.as_ref().map(|g| SendPtr(g.as_ptr() as *mut f64));
+        let sens_ptr = sens.as_ref().map(|s| SendPtr(s.as_ptr() as *mut f64));
+        let fallback_total = std::sync::atomic::AtomicUsize::new(0);
+        let converged_total = std::sync::atomic::AtomicUsize::new(0);
+        let max_res_bits = std::sync::atomic::AtomicU64::new(0);
+
+        if !allow_parallel || n_blocks <= 1 || cfg!(target_arch = "wasm32") {
+            for block in 0..n_blocks {
+                let case0 = block * w;
+                let real = (n_corners - case0).min(w);
+                let params = &corners[case0 * n_params..(case0 + real) * n_params];
+                let dl = d_loss.map(|dl| &dl[case0 * n_probes..(case0 + real) * n_probes]);
+                let grads_slice = grads_ptr.as_ref().map(|ptr| unsafe {
+                    std::slice::from_raw_parts_mut(ptr.offset(case0 * n_params), real * n_params)
+                });
+                let sens_slice = sens_ptr.as_ref().map(|ptr| unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ptr.offset(case0 * n_probes * n_params),
+                        real * n_probes * n_params,
+                    )
+                });
+                let (fallbacks, converged, max_res, _) = self.run_adjoint_block(
+                    kernel,
+                    w,
+                    params,
+                    real,
+                    probes,
+                    dl,
+                    grads_slice,
+                    sens_slice,
+                    &mut out_probes[case0 * n_probes..(case0 + real) * n_probes],
+                    config,
+                )?;
+                fallback_total.fetch_add(fallbacks, std::sync::atomic::Ordering::Relaxed);
+                converged_total.fetch_add(converged, std::sync::atomic::Ordering::Relaxed);
+                max_res_bits.fetch_max(max_res.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            let out_ptr = SendPtr(out_probes.as_mut_ptr());
+            let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
+            let this = self;
+            zym_core::for_each(n_blocks, |block| {
+                if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                    return;
+                }
+                let case0 = block * w;
+                let real = (n_corners - case0).min(w);
+                let params = &corners[case0 * n_params..(case0 + real) * n_params];
+                let dl = d_loss.map(|dl| &dl[case0 * n_probes..(case0 + real) * n_probes]);
+                let grads_slice = grads_ptr.as_ref().map(|ptr| unsafe {
+                    std::slice::from_raw_parts_mut(ptr.offset(case0 * n_params), real * n_params)
+                });
+                let sens_slice = sens_ptr.as_ref().map(|ptr| unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ptr.offset(case0 * n_probes * n_params),
+                        real * n_probes * n_params,
+                    )
+                });
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.offset(case0 * n_probes),
+                        real * n_probes,
+                    )
+                };
+                match this.run_adjoint_block(
+                    kernel,
+                    w,
+                    params,
+                    real,
+                    probes,
+                    dl,
+                    grads_slice,
+                    sens_slice,
+                    out_slice,
+                    config,
+                ) {
+                    Ok((fallbacks, converged, max_res, _)) => {
+                        fallback_total.fetch_add(fallbacks, std::sync::atomic::Ordering::Relaxed);
+                        converged_total.fetch_add(converged, std::sync::atomic::Ordering::Relaxed);
+                        max_res_bits
+                            .fetch_max(max_res.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        if let Ok(mut slot) = failure.lock() {
+                            slot.get_or_insert(error);
+                        }
+                    }
+                }
+            });
+            if let Some(error) = failure.into_inner().unwrap_or(None) {
+                return Err(error);
+            }
+        }
+
+        let fallback_cases = fallback_total.load(std::sync::atomic::Ordering::Relaxed);
+        let converged = converged_total.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(DcBatchResult {
+            cases: n_corners,
+            converged,
+            failed: n_corners.saturating_sub(converged),
+            fallback_cases,
+            blocks: n_blocks,
+            iterations: Vec::new(),
+            residuals: Vec::new(),
+            converged_mask: Vec::new(),
+            max_residual: f64::from_bits(max_res_bits.load(std::sync::atomic::Ordering::Relaxed)),
+            avg_iterations: 0.0,
+        })
+    }
+
+    /// Exact adjoint VJP of a converged DC operating point.
+    ///
+    /// `corners` is `n_corners * param_count`, `d_loss_d_probes` is
+    /// `n_corners * n_probes` and the two output buffers are
+    /// `n_corners * n_probes` / `n_corners * param_count`. The corner count is
+    /// inferred from the buffer lengths. Performs no heap allocation after the
+    /// thread-local scratch has been warmed up.
+    pub fn solve_batch_vjp_into(
+        &self,
+        corners: &[f64],
+        probe_unknowns: &[usize],
+        d_loss_d_probes: &[f64],
+        out_probes: &mut [f64],
+        out_param_grads: &mut [f64],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<DcBatchResult, CircuitError> {
+        let n_corners =
+            self.infer_adjoint_corners(corners, probe_unknowns.len(), d_loss_d_probes.len())?;
+        self.solve_adjoint_batch(
+            corners,
+            n_corners,
+            probe_unknowns,
+            Some(d_loss_d_probes),
+            out_probes,
+            Some(out_param_grads),
+            None,
+            config,
+            mode,
+            true,
+        )
+    }
+
+    /// Exact full probe Jacobian `d x_probe / d p`.
+    ///
+    /// The output layout is `[corner][probe][param]`. `J(x*)` is factored once
+    /// per block and then reused by one transpose solve per probe, so the cost
+    /// is `O(n_probes)` and completely independent of the parameter count.
+    pub fn solve_batch_sensitivities_into(
+        &self,
+        corners: &[f64],
+        probe_unknowns: &[usize],
+        out_probes: &mut [f64],
+        out_sensitivities: &mut [f64],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<DcBatchResult, CircuitError> {
+        let n_corners =
+            self.infer_adjoint_corners(corners, probe_unknowns.len(), out_probes.len())?;
+        self.solve_adjoint_batch(
+            corners,
+            n_corners,
+            probe_unknowns,
+            None,
+            out_probes,
+            None,
+            Some(out_sensitivities),
+            config,
+            mode,
+            true,
+        )
+    }
+
+    /// Allocating [`Self::solve_batch_vjp_into`] wrapper.
+    pub fn solve_batch_vjp(
+        &self,
+        corners: &[f64],
+        probe_unknowns: &[usize],
+        d_loss_d_probes: &[f64],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<(Vec<f64>, Vec<f64>, DcBatchResult), CircuitError> {
+        let n_corners =
+            self.infer_adjoint_corners(corners, probe_unknowns.len(), d_loss_d_probes.len())?;
+        let mut out_probes = vec![0.0; n_corners * probe_unknowns.len()];
+        let mut grads = vec![0.0; n_corners * self.n_params];
+        let result = self.solve_batch_vjp_into(
+            corners,
+            probe_unknowns,
+            d_loss_d_probes,
+            &mut out_probes,
+            &mut grads,
+            config,
+            mode,
+        )?;
+        Ok((out_probes, grads, result))
+    }
+
+    /// Allocating [`Self::solve_batch_sensitivities_into`] wrapper.
+    pub fn solve_batch_sensitivities(
+        &self,
+        corners: &[f64],
+        probe_unknowns: &[usize],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<(Vec<f64>, Vec<f64>, DcBatchResult), CircuitError> {
+        let n_corners = self.infer_adjoint_corners(corners, probe_unknowns.len(), 0)?;
+        let n_probes = probe_unknowns.len();
+        let mut out_probes = vec![0.0; n_corners * n_probes];
+        let mut sens = vec![0.0; n_corners * n_probes * self.n_params];
+        let result = self.solve_batch_sensitivities_into(
+            corners,
+            probe_unknowns,
+            &mut out_probes,
+            &mut sens,
+            config,
+            mode,
+        )?;
+        Ok((out_probes, sens, result))
+    }
+
     /// Warm-started 1-D DC sweep: `sweep_values[i]` replaces parameter
     /// `param_index` while all other parameters stay at `base_params`.
     ///
@@ -2309,6 +3034,14 @@ impl NonlinearDcPlan {
             let resolved = match *value {
                 AcBaseValue::Static(v) => v,
                 AcBaseValue::Param(p) => params[p as usize],
+                AcBaseValue::Pair { a, b, inverse } => {
+                    let v = params[a as usize] * params[b as usize];
+                    if inverse {
+                        1.0 / v
+                    } else {
+                        v
+                    }
+                }
             };
             element.set_value(ElemValue::Numeric(resolved));
         }
@@ -2467,6 +3200,14 @@ impl NonlinearAcTemplate {
             out[index] = match *value {
                 AcBaseValue::Static(v) => v,
                 AcBaseValue::Param(p) => params[p as usize],
+                AcBaseValue::Pair { a, b, inverse } => {
+                    let v = params[a as usize] * params[b as usize];
+                    if inverse {
+                        1.0 / v
+                    } else {
+                        v
+                    }
+                }
             };
         }
         for (k, &element) in self.deriv_elems.iter().enumerate() {
@@ -2502,6 +3243,14 @@ impl NonlinearAcTemplate {
                 row[index] = match *value {
                     AcBaseValue::Static(v) => v,
                     AcBaseValue::Param(p) => params[p as usize],
+                    AcBaseValue::Pair { a, b, inverse } => {
+                        let v = params[a as usize] * params[b as usize];
+                        if inverse {
+                            1.0 / v
+                        } else {
+                            v
+                        }
+                    }
                 };
             }
             let outputs = &outs[case * self.dc.n_outs..(case + 1) * self.dc.n_outs];
@@ -2537,6 +3286,30 @@ pub struct DcAcCornersResult {
 /// diagonal pattern entry. `skip_rhs[i]` suppresses the static source
 /// contribution of element `i`: transient waveform sources are evaluated at
 /// runtime instead, and their base value must not be added twice.
+/// Recognizes an expression of the form `p_a * p_b` (two registered
+/// parameters). This lets a single `R` / `C` / `L` element depend on two
+/// symbolic parameters without requiring a general per-corner expression
+/// evaluator in the linear stamp path.
+fn parse_param_pair(netlist: &NonlinearNetlist, expr: ExprId) -> Option<(u32, u32)> {
+    let arena = &netlist.arena;
+    if arena.op(expr) != zym_core::Op::Mul {
+        return None;
+    }
+    let children = arena.children(expr);
+    if children.len() != 2 {
+        return None;
+    }
+    let mut indices = [0u32; 2];
+    for (i, &child) in children.iter().enumerate() {
+        if arena.op(child) != zym_core::Op::Sym {
+            return None;
+        }
+        let sym = SymbolId(arena.node(child).payload);
+        indices[i] = *netlist.param_index.get(&sym.0)? as u32;
+    }
+    Some((indices[0], indices[1]))
+}
+
 pub(crate) fn compile_linear_stamps(
     netlist: &NonlinearNetlist,
     linear: &mut Vec<LinearStamp>,
@@ -2547,36 +3320,49 @@ pub(crate) fn compile_linear_stamps(
 ) -> Result<(), CircuitError> {
     let net = &netlist.net;
     let n = net.unknowns();
-    let mut push = |row: usize, col: usize, value: LinValue, sign: f64, scale: ScaleKind| {
-        if row < n && col < n {
-            add_pattern(row, col);
-            linear.push(LinearStamp {
-                row: row as u32,
-                col: col as u32,
-                slot: 0,
-                value,
-                sign,
-                scale,
-            });
-        }
-    };
+    let mut next_branch: u32 = 0;
+    let mut push =
+        |row: usize, col: usize, value: LinValue, sign: f64, scale: ScaleKind, branch: u32| {
+            if row < n && col < n {
+                add_pattern(row, col);
+                linear.push(LinearStamp {
+                    row: row as u32,
+                    col: col as u32,
+                    slot: 0,
+                    value,
+                    sign,
+                    scale,
+                    branch,
+                });
+            }
+        };
     let node = |id: NodeId| net.node_unknown(id);
-    let pair = |push: &mut dyn FnMut(usize, usize, LinValue, f64, ScaleKind),
+    let pair = |push: &mut dyn FnMut(usize, usize, LinValue, f64, ScaleKind, u32),
                 p: NodeId,
                 q: NodeId,
                 value: LinValue,
-                scale: ScaleKind| {
+                scale: ScaleKind,
+                branch: u32| {
         if let Some(i) = node(p) {
-            push(i, i, value, 1.0, scale);
+            push(i, i, value, 1.0, scale, branch);
         }
         if let Some(j) = node(q) {
-            push(j, j, value, 1.0, scale);
+            push(j, j, value, 1.0, scale, branch);
         }
         if let (Some(i), Some(j)) = (node(p), node(q)) {
-            push(i, j, value, -1.0, scale);
-            push(j, i, value, -1.0, scale);
+            push(i, j, value, -1.0, scale, branch);
+            push(j, i, value, -1.0, scale, branch);
         }
     };
+    fn next_param_branch(next: &mut u32, value: &LinValue) -> u32 {
+        if matches!(value, LinValue::Param { .. } | LinValue::Pair { .. }) {
+            let branch = *next;
+            *next += 1;
+            branch
+        } else {
+            u32::MAX
+        }
+    }
     fn lin_value(netlist: &NonlinearNetlist, value: ElemValue) -> Result<LinValue, CircuitError> {
         match value {
             ElemValue::Numeric(v) => {
@@ -2597,14 +3383,18 @@ pub(crate) fn compile_linear_stamps(
                     inverse: false,
                 })
             }
-            ElemValue::Expr(e) => {
-                let v = zym_jit::eval_f64(&netlist.arena, e)?;
-                if v.is_finite() {
-                    Ok(LinValue::Static(v))
-                } else {
-                    Err(CircuitError::NonRationalValue)
-                }
-            }
+            ElemValue::Expr(e) => match zym_jit::eval_f64(&netlist.arena, e) {
+                Ok(v) if v.is_finite() => Ok(LinValue::Static(v)),
+                Ok(_) => Err(CircuitError::NonRationalValue),
+                Err(err) => match parse_param_pair(netlist, e) {
+                    Some((a, b)) => Ok(LinValue::Pair {
+                        a,
+                        b,
+                        inverse: false,
+                    }),
+                    None => Err(CircuitError::Jit(err)),
+                },
+            },
         }
     }
     fn rhs_value(netlist: &NonlinearNetlist, value: ElemValue) -> Result<RhsValue, CircuitError> {
@@ -2642,7 +3432,9 @@ pub(crate) fn compile_linear_stamps(
         let value = element.value();
         match element {
             Element::Resistor { p, n: q, .. } => {
-                let g = match lin_value(netlist, value)? {
+                let lv = lin_value(netlist, value)?;
+                let branch = next_param_branch(&mut next_branch, &lv);
+                let g = match lv {
                     LinValue::Static(r) => {
                         if r == 0.0 {
                             return Err(CircuitError::NonRationalValue);
@@ -2653,17 +3445,18 @@ pub(crate) fn compile_linear_stamps(
                         index,
                         inverse: true,
                     },
+                    LinValue::Pair { a, b, .. } => LinValue::Pair {
+                        a,
+                        b,
+                        inverse: true,
+                    },
                 };
-                pair(&mut push, *p, *q, g, ScaleKind::Resistor);
+                pair(&mut push, *p, *q, g, ScaleKind::Resistor, branch);
             }
             Element::Conductance { p, n: q, .. } => {
-                pair(
-                    &mut push,
-                    *p,
-                    *q,
-                    lin_value(netlist, value)?,
-                    ScaleKind::None,
-                );
+                let lv = lin_value(netlist, value)?;
+                let branch = next_param_branch(&mut next_branch, &lv);
+                pair(&mut push, *p, *q, lv, ScaleKind::None, branch);
             }
             Element::Capacitor { p, n: q, .. } => {
                 if let Some(react) = reactive.as_deref_mut() {
@@ -2712,12 +3505,12 @@ pub(crate) fn compile_linear_stamps(
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*p) {
-                    push(b, i, one, 1.0, ScaleKind::None);
-                    push(i, b, one, 1.0, ScaleKind::None);
+                    push(b, i, one, 1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, 1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(j) = node(*q) {
-                    push(b, j, one, -1.0, ScaleKind::None);
-                    push(j, b, one, -1.0, ScaleKind::None);
+                    push(b, j, one, -1.0, ScaleKind::None, u32::MAX);
+                    push(j, b, one, -1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(react) = reactive.as_deref_mut() {
                     extra_pattern.push((b, b));
@@ -2736,18 +3529,19 @@ pub(crate) fn compile_linear_stamps(
                 ..
             } => {
                 let v = lin_value(netlist, value)?;
+                let branch = next_param_branch(&mut next_branch, &v);
                 let (op, on, cp, cn) = (node(*out_p), node(*out_n), node(*ctrl_p), node(*ctrl_n));
                 if let (Some(r), Some(c)) = (op, cp) {
-                    push(r, c, v, 1.0, ScaleKind::None);
+                    push(r, c, v, 1.0, ScaleKind::None, branch);
                 }
                 if let (Some(r), Some(c)) = (op, cn) {
-                    push(r, c, v, -1.0, ScaleKind::None);
+                    push(r, c, v, -1.0, ScaleKind::None, branch);
                 }
                 if let (Some(r), Some(c)) = (on, cp) {
-                    push(r, c, v, -1.0, ScaleKind::None);
+                    push(r, c, v, -1.0, ScaleKind::None, branch);
                 }
                 if let (Some(r), Some(c)) = (on, cn) {
-                    push(r, c, v, 1.0, ScaleKind::None);
+                    push(r, c, v, 1.0, ScaleKind::None, branch);
                 }
             }
             Element::Vcvs {
@@ -2759,21 +3553,22 @@ pub(crate) fn compile_linear_stamps(
                 ..
             } => {
                 let v = lin_value(netlist, value)?;
+                let param_branch = next_param_branch(&mut next_branch, &v);
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*out_p) {
-                    push(b, i, one, 1.0, ScaleKind::None);
-                    push(i, b, one, 1.0, ScaleKind::None);
+                    push(b, i, one, 1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, 1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(i) = node(*out_n) {
-                    push(b, i, one, -1.0, ScaleKind::None);
-                    push(i, b, one, -1.0, ScaleKind::None);
+                    push(b, i, one, -1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, -1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(i) = node(*ctrl_p) {
-                    push(b, i, v, -1.0, ScaleKind::None);
+                    push(b, i, v, -1.0, ScaleKind::None, param_branch);
                 }
                 if let Some(i) = node(*ctrl_n) {
-                    push(b, i, v, 1.0, ScaleKind::None);
+                    push(b, i, v, 1.0, ScaleKind::None, param_branch);
                 }
             }
             Element::Cccs {
@@ -2783,12 +3578,13 @@ pub(crate) fn compile_linear_stamps(
                 ..
             } => {
                 let v = lin_value(netlist, value)?;
+                let branch = next_param_branch(&mut next_branch, &v);
                 let col = net.branch_unknown(*sense);
                 if let Some(i) = node(*out_p) {
-                    push(i, col, v, 1.0, ScaleKind::None);
+                    push(i, col, v, 1.0, ScaleKind::None, branch);
                 }
                 if let Some(i) = node(*out_n) {
-                    push(i, col, v, -1.0, ScaleKind::None);
+                    push(i, col, v, -1.0, ScaleKind::None, branch);
                 }
             }
             Element::Ccvs {
@@ -2799,18 +3595,19 @@ pub(crate) fn compile_linear_stamps(
                 ..
             } => {
                 let v = lin_value(netlist, value)?;
+                let param_branch = next_param_branch(&mut next_branch, &v);
                 let b = net.branch_unknown(*branch);
                 let col = net.branch_unknown(*sense);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*out_p) {
-                    push(b, i, one, 1.0, ScaleKind::None);
-                    push(i, b, one, 1.0, ScaleKind::None);
+                    push(b, i, one, 1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, 1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(i) = node(*out_n) {
-                    push(b, i, one, -1.0, ScaleKind::None);
-                    push(i, b, one, -1.0, ScaleKind::None);
+                    push(b, i, one, -1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, -1.0, ScaleKind::None, u32::MAX);
                 }
-                push(b, col, v, -1.0, ScaleKind::None);
+                push(b, col, v, -1.0, ScaleKind::None, param_branch);
             }
             Element::IdealOpAmp {
                 in_p,
@@ -2821,13 +3618,13 @@ pub(crate) fn compile_linear_stamps(
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*in_p) {
-                    push(b, i, one, 1.0, ScaleKind::None);
+                    push(b, i, one, 1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(i) = node(*in_n) {
-                    push(b, i, one, -1.0, ScaleKind::None);
+                    push(b, i, one, -1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(i) = node(*out) {
-                    push(i, b, one, 1.0, ScaleKind::None);
+                    push(i, b, one, 1.0, ScaleKind::None, u32::MAX);
                 }
             }
             Element::Vsrc {
@@ -2836,12 +3633,12 @@ pub(crate) fn compile_linear_stamps(
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*p) {
-                    push(b, i, one, 1.0, ScaleKind::None);
-                    push(i, b, one, 1.0, ScaleKind::None);
+                    push(b, i, one, 1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, 1.0, ScaleKind::None, u32::MAX);
                 }
                 if let Some(i) = node(*q) {
-                    push(b, i, one, -1.0, ScaleKind::None);
-                    push(i, b, one, -1.0, ScaleKind::None);
+                    push(b, i, one, -1.0, ScaleKind::None, u32::MAX);
+                    push(i, b, one, -1.0, ScaleKind::None, u32::MAX);
                 }
                 if !skip(index) {
                     rhs.push(RhsStamp {

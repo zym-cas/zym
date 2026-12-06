@@ -26,6 +26,8 @@
 
 pub mod ac_plan;
 mod ac_simd;
+mod adjoint;
+mod adjoint_kernels;
 pub mod asymptotic;
 pub mod batch;
 pub mod dc_nonlinear;

@@ -788,6 +788,30 @@ fn f64_array(py: Python<'_>, values: &[f64]) -> PyResult<Py<PyAny>> {
         .unbind())
 }
 
+/// Borrows a validated read-only `f64` buffer of any rank without copying.
+fn input_f64_flat<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<&'a [f64]> {
+    let buf = buffer_check::get_buffer(obj)?;
+    let checked = buffer_check::check_py_buffer_flat(&buf, Elem::F64, false)?;
+    // SAFETY: the validated buffer is a contiguous f64 span that stays alive
+    // for the duration of the call.
+    Ok(unsafe { std::slice::from_raw_parts(checked.range.start as *const f64, checked.n) })
+}
+
+/// Borrows a validated writable `f64` buffer of any rank without copying.
+fn output_f64_flat_mut<'a>(obj: &'a Bound<'_, PyAny>, len: usize) -> PyResult<&'a mut [f64]> {
+    let buf = buffer_check::get_buffer(obj)?;
+    let checked = buffer_check::check_py_buffer_flat(&buf, Elem::F64, true)?;
+    if checked.n < len {
+        return Err(value(format!(
+            "output buffer needs {len} entries, got {}",
+            checked.n
+        )));
+    }
+    // SAFETY: the validated buffer is a contiguous writable f64 span of at
+    // least `len` elements and stays alive for the duration of the call.
+    Ok(unsafe { std::slice::from_raw_parts_mut(checked.range.start as *mut f64, len) })
+}
+
 fn output_f64_span(obj: &Bound<'_, PyAny>, len: usize) -> PyResult<Checked> {
     let buf = buffer_check::get_buffer(obj)?;
     let checked = buffer_check::check_py_buffer(&buf, Elem::F64, Role::Output { n_outputs: 1 })?;
@@ -825,6 +849,41 @@ fn output_f64_mut_slice<'a>(obj: &'a Bound<'_, PyAny>, len: usize) -> PyResult<&
     // SAFETY: the validated buffer is a contiguous writable f64 span of at
     // least `len` elements and stays alive for the duration of the call.
     Ok(unsafe { std::slice::from_raw_parts_mut(checked.range.start as *mut f64, len) })
+}
+
+fn f64_byte_range(slice: &[f64]) -> buffer_check::ByteRange {
+    let start = slice.as_ptr() as usize;
+    buffer_check::ByteRange {
+        start,
+        end: start + slice.len() * 8,
+    }
+}
+
+fn check_adjoint_aliasing(outs: &[&[f64]], ins: &[&[f64]]) -> PyResult<()> {
+    let out_ranges: Vec<_> = outs.iter().map(|s| f64_byte_range(s)).collect();
+    let in_ranges: Vec<_> = ins.iter().map(|s| f64_byte_range(s)).collect();
+    buffer_check::check_disjoint(&out_ranges, &in_ranges).map_err(value)
+}
+
+fn adjoint_corners(
+    n_params: usize,
+    corners: &[f64],
+    n_probes: usize,
+    aux_len: usize,
+) -> PyResult<usize> {
+    if n_params > 0 {
+        if corners.len() % n_params != 0 {
+            return Err(value(format!(
+                "corner buffer length {} is not a multiple of {n_params} parameters",
+                corners.len()
+            )));
+        }
+        Ok(corners.len() / n_params)
+    } else if n_probes > 0 && aux_len % n_probes == 0 {
+        Ok(aux_len / n_probes)
+    } else {
+        Ok(0)
+    }
 }
 
 fn dc_stats(py: Python<'_>, result: &zym_circuit::DcBatchResult) -> PyResult<Py<PyAny>> {
@@ -1414,6 +1473,133 @@ impl PyNonlinearDcPlan {
         Ok(result.fallback_cases)
     }
 
+    /// Exact DC adjoint VJP into caller-owned NumPy buffers (zero-copy).
+    #[pyo3(signature = (corners, probe_nodes, d_loss_d_probes, out_probes, out_param_grads, mode="auto"))]
+    fn solve_batch_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probe_nodes: &Bound<'_, PyAny>,
+        d_loss_d_probes: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let dloss = input_f64_flat(d_loss_d_probes)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let n_params = self.plan.param_count();
+        let n_corners = adjoint_corners(n_params, corners, probes.len(), dloss.len())?;
+        let mut out_probes = output_f64_flat_mut(out_probes, n_corners * probes.len())?;
+        let mut grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        check_adjoint_aliasing(&[&out_probes, &grads], &[corners, dloss])?;
+        let cfg = DcSolveConfig::default();
+        let result = py
+            .detach(|| {
+                self.plan.solve_batch_vjp_into(
+                    corners,
+                    &probes,
+                    dloss,
+                    &mut out_probes,
+                    &mut grads,
+                    &cfg,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        dc_stats(py, &result)
+    }
+
+    /// Exact full probe Jacobian into caller-owned NumPy buffers (zero-copy).
+    #[pyo3(signature = (corners, probe_nodes, out_probes, out_sensitivities, mode="auto"))]
+    fn solve_batch_sensitivities_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probe_nodes: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_sensitivities: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let n_params = self.plan.param_count();
+        let n_corners = adjoint_corners(n_params, corners, probes.len(), 0)?;
+        let mut out_probes = output_f64_flat_mut(out_probes, n_corners * probes.len())?;
+        let mut sens = output_f64_flat_mut(out_sensitivities, n_corners * probes.len() * n_params)?;
+        check_adjoint_aliasing(&[&out_probes, &sens], &[corners])?;
+        let cfg = DcSolveConfig::default();
+        let result = py
+            .detach(|| {
+                self.plan.solve_batch_sensitivities_into(
+                    corners,
+                    &probes,
+                    &mut out_probes,
+                    &mut sens,
+                    &cfg,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        dc_stats(py, &result)
+    }
+
+    /// Allocating DC adjoint VJP returning `{"probes", "param_grads", ...}`.
+    #[pyo3(signature = (corners, probe_nodes, d_loss_d_probes, mode="auto"))]
+    fn solve_batch_vjp(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probe_nodes: &Bound<'_, PyAny>,
+        d_loss_d_probes: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let dloss = input_f64_flat(d_loss_d_probes)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (probes_out, grads, result) = py
+            .detach(|| {
+                self.plan
+                    .solve_batch_vjp(corners, &probes, dloss, &cfg, mode)
+            })
+            .map_err(map_error)?;
+        let d = dc_stats(py, &result)?;
+        let dict = d.bind(py).cast::<PyDict>()?;
+        dict.set_item("probes", f64_array(py, &probes_out)?)?;
+        dict.set_item("param_grads", f64_array(py, &grads)?)?;
+        Ok(d)
+    }
+
+    /// Allocating DC probe-Jacobian sensitivity wrapper.
+    #[pyo3(signature = (corners, probe_nodes, mode="auto"))]
+    fn solve_batch_sensitivities(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probe_nodes: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (probes_out, sens, result) = py
+            .detach(|| {
+                self.plan
+                    .solve_batch_sensitivities(corners, &probes, &cfg, mode)
+            })
+            .map_err(map_error)?;
+        let d = dc_stats(py, &result)?;
+        let dict = d.bind(py).cast::<PyDict>()?;
+        dict.set_item("probes", f64_array(py, &probes_out)?)?;
+        dict.set_item("sensitivities", f64_array(py, &sens)?)?;
+        Ok(d)
+    }
+
     #[pyo3(signature = (dc_solution, params, out_p, out_n, excitation=None, gmin=0.0))]
     fn linearize_ac_plan(
         &self,
@@ -1730,6 +1916,170 @@ impl PyNonlinearTransientPlan {
         let stats = transient_stats(py, &result)?;
         let dict = stats.bind(py).cast::<PyDict>()?;
         dict.set_item("values", f64_array(py, &values)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    /// Exact discrete-adjoint transient VJP into caller-owned NumPy buffers.
+    ///
+    /// `d_loss_d_probes` and `out_probes` are
+    /// `n_corners * n_probes * (n_steps + 1)`; `out_param_grads` is
+    /// `n_corners * num_params`. All buffers pass full aliasing/shape checks.
+    #[pyo3(signature = (corners, t_stop, n_steps, probe_nodes, d_loss_d_probes, out_probes, out_param_grads, mode="auto"))]
+    fn solve_fixed_step_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: &Bound<'_, PyAny>,
+        d_loss_d_probes: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let dloss = input_f64_flat(d_loss_d_probes)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let n_params = self.plan.param_count();
+        let n_probes = probes.len();
+        let stride = n_steps + 1;
+        let n_corners = if n_params > 0 {
+            if corners.len() % n_params != 0 {
+                return Err(value(format!(
+                    "corner buffer length {} is not a multiple of {n_params} parameters",
+                    corners.len()
+                )));
+            }
+            corners.len() / n_params
+        } else if n_probes > 0 && dloss.len() % (n_probes * stride) == 0 {
+            dloss.len() / (n_probes * stride)
+        } else {
+            0
+        };
+        let mut probes_out = output_f64_flat_mut(out_probes, n_corners * n_probes * stride)?;
+        let mut grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        check_adjoint_aliasing(&[&probes_out, &grads], &[corners, dloss])?;
+        let cfg = self.plan.config().clone();
+        let result = py
+            .detach(|| {
+                self.plan.solve_fixed_step_vjp_into(
+                    corners,
+                    t_stop,
+                    n_steps,
+                    &probes,
+                    dloss,
+                    &mut probes_out,
+                    &mut grads,
+                    &cfg,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        transient_stats(py, &result)
+    }
+
+    /// Exact MSE-loss transient VJP: one forward and one backward pass.
+    ///
+    /// `target`, `out_probes` are `n_corners * n_probes * (n_steps + 1)`;
+    /// `out_loss` is `n_corners`; `out_param_grads` is `n_corners * num_params`.
+    #[pyo3(signature = (corners, t_stop, n_steps, probe_nodes, target, out_loss, out_probes, out_param_grads, mode="auto"))]
+    fn solve_fixed_step_mse_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        out_loss: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let target = input_f64_flat(target)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let n_params = self.plan.param_count();
+        let n_probes = probes.len();
+        let stride = n_steps + 1;
+        let n_corners = if n_params > 0 {
+            if corners.len() % n_params != 0 {
+                return Err(value(format!(
+                    "corner buffer length {} is not a multiple of {n_params} parameters",
+                    corners.len()
+                )));
+            }
+            corners.len() / n_params
+        } else if n_probes > 0 && target.len() % (n_probes * stride) == 0 {
+            target.len() / (n_probes * stride)
+        } else {
+            0
+        };
+        let mut loss = output_f64_flat_mut(out_loss, n_corners)?;
+        let mut probes_out = output_f64_flat_mut(out_probes, n_corners * n_probes * stride)?;
+        let mut grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        check_adjoint_aliasing(&[&loss, &probes_out, &grads], &[corners, target])?;
+        let cfg = self.plan.config().clone();
+        let result = py
+            .detach(|| {
+                self.plan.solve_fixed_step_mse_vjp_into(
+                    corners,
+                    t_stop,
+                    n_steps,
+                    &probes,
+                    target,
+                    &mut loss,
+                    &mut probes_out,
+                    &mut grads,
+                    &cfg,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        transient_stats(py, &result)
+    }
+
+    /// Allocating transient discrete-adjoint VJP returning
+    /// `{"probes", "param_grads", ...stats}`.
+    #[pyo3(signature = (corners, t_stop, n_steps, probe_nodes, d_loss_d_probes, mode="auto"))]
+    fn solve_fixed_step_vjp(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: &Bound<'_, PyAny>,
+        d_loss_d_probes: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let dloss = input_f64_flat(d_loss_d_probes)?;
+        let probes = read_usize_indices(probe_nodes)?;
+        let mode = dc_mode(mode)?;
+        let n_params = self.plan.param_count();
+        let n_probes = probes.len();
+        let stride = n_steps + 1;
+        let n_corners = if n_params > 0 {
+            corners.len() / n_params
+        } else if n_probes > 0 {
+            dloss.len() / (n_probes * stride)
+        } else {
+            0
+        };
+        let cfg = self.plan.config().clone();
+        let (probes_out, grads, result) = py
+            .detach(|| {
+                self.plan
+                    .solve_fixed_step_vjp(corners, t_stop, n_steps, &probes, dloss, &cfg, mode)
+            })
+            .map_err(map_error)?;
+        let _ = n_corners;
+        let stats = transient_stats(py, &result)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("probes", f64_array(py, &probes_out)?)?;
+        dict.set_item("param_grads", f64_array(py, &grads)?)?;
         Ok(dict.clone().into_any().unbind())
     }
 

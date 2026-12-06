@@ -330,6 +330,38 @@ pub fn check_py_buffer(buf: &PyUntypedBuffer, elem: Elem, role: Role) -> pyo3::P
     check_buffer(&meta, elem, role).map_err(PyValueError::new_err)
 }
 
+/// Validates a C-contiguous buffer of any rank as a flat element span.
+///
+/// Used by the adjoint entry points, where NumPy callers naturally pass
+/// `(n_corners, n_params)` or `(n_corners, n_probes, n_steps)` arrays. The
+/// total element count, contiguity, alignment, format and writability are still
+/// checked exactly; only the rank restriction is lifted.
+pub fn check_py_buffer_flat(
+    buf: &PyUntypedBuffer,
+    elem: Elem,
+    writable: bool,
+) -> pyo3::PyResult<Checked> {
+    let meta = meta_of(buf).map_err(PyValueError::new_err)?;
+    if meta.len_bytes % elem.size() != 0 {
+        return Err(PyValueError::new_err(format!(
+            "buffer length {} is not a multiple of the {}-byte element size",
+            meta.len_bytes,
+            elem.size()
+        )));
+    }
+    let n = meta.len_bytes / elem.size();
+    let flat = BufferMeta {
+        shape: &[n],
+        ..meta
+    };
+    let role = if writable {
+        Role::Output { n_outputs: 1 }
+    } else {
+        Role::Input
+    };
+    check_buffer(&flat, elem, role).map_err(PyValueError::new_err)
+}
+
 /// Acquires a `Py_buffer` view of `obj`.
 pub fn get_buffer(obj: &pyo3::Bound<'_, pyo3::PyAny>) -> pyo3::PyResult<PyUntypedBuffer> {
     PyUntypedBuffer::get(obj)

@@ -1029,6 +1029,20 @@ fn gpu_f64_shader_matches_cpu_when_supported() {
         eprintln!("adapter does not expose SHADER_F64; F64 profile validated via naga only");
         return;
     }
+    // Mesa's AMD ACO backend crashes (SIGSEGV) on 64-bit `fsin`/`div` while
+    // selecting NIR instructions; the naga/CPU tests above still validate the
+    // F64 shader text. Keep the hardware path for drivers that support it.
+    if let Some(adapter) = ctx.adapter.as_ref() {
+        let name = adapter.name.to_ascii_lowercase();
+        if adapter.backend.eq_ignore_ascii_case("vulkan")
+            && (name.contains("amd") || name.contains("radeon") || name.contains("gfx"))
+        {
+            eprintln!(
+                "AMD Vulkan/Mesa ACO lacks f64 transcendental support; F64 profile validated via naga only"
+            );
+            return;
+        }
+    }
 
     let arena = Arena::new(4);
     let inputs: Vec<ExprId> = (0..2).map(|i| sym(&arena, &format!("d{i}"))).collect();
