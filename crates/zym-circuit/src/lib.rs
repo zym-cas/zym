@@ -30,11 +30,13 @@ mod adjoint;
 mod adjoint_kernels;
 pub mod asymptotic;
 pub mod batch;
+mod charge_kernels;
 pub mod dc_nonlinear;
 mod dc_simd;
 pub mod netlist;
 pub mod sag;
 pub mod semi_symbolic;
+pub mod spice;
 pub mod stamp;
 pub mod symbolic;
 pub mod transient;
@@ -127,8 +129,8 @@ pub use batch::{
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
 };
 pub use dc_nonlinear::{
-    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCurrent,
-    NonlinearDcPlan, NonlinearNetlist,
+    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,
+    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
 pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};

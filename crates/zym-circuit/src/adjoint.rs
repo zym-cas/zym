@@ -69,8 +69,9 @@ impl AdjointProgram {
         base_outputs: &[ExprId],
         partial_outputs: &[ExprId],
         input_symbols: &[SymbolId],
+        require_base: bool,
     ) -> Result<Self, CircuitError> {
-        if partial_outputs.is_empty() {
+        if partial_outputs.is_empty() && !(require_base && !base_outputs.is_empty()) {
             return Ok(Self {
                 program: FlatProgram::default(),
                 n_outs: 0,
@@ -389,6 +390,57 @@ pub(crate) fn device_partials(
                     f_sign: -1.0,
                 });
             }
+        }
+    }
+    (outputs, stamps)
+}
+
+/// One parameter derivative of a nonlinear charge `Q_q`.
+///
+/// Unlike [`PartialStamp`], the contraction weight is not a node adjoint but
+/// the summation-by-parts effective charge co-state `eta_q`, so the stamp only
+/// records which charge and parameter the fused output belongs to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QpStamp {
+    pub charge: u32,
+    pub param: u32,
+    /// Index into the charge-partial output list.
+    pub out_idx: u32,
+}
+
+/// Every structurally non-zero `dQ_q/dp_m`, fused into one programme.
+pub(crate) fn charge_partials(
+    netlist: &NonlinearNetlist,
+    params: &[SymbolId],
+) -> (Vec<(u32, ExprId)>, Vec<QpStamp>) {
+    let arena = netlist.arena();
+    let mut outputs: Vec<(u32, ExprId)> = Vec::new();
+    let mut stamps: Vec<QpStamp> = Vec::new();
+    if params.is_empty() || netlist.charges().is_empty() {
+        return (outputs, stamps);
+    }
+    for (qi, charge) in netlist.charges().iter().enumerate() {
+        let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(charge.ports.len());
+        for &(cp, cn) in &charge.ports {
+            let expr = if cp == cn {
+                ExprId::ZERO
+            } else {
+                netlist.sub(netlist.node_expr(cp), netlist.node_expr(cn))
+            };
+            pairs.push((netlist.port_symbol(pairs.len()), expr));
+        }
+        for (param, raw) in param_partials(arena, charge.charge, params) {
+            let substituted = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+            if substituted == ExprId::ZERO {
+                continue;
+            }
+            let out_idx = outputs.len() as u32;
+            outputs.push((param, substituted));
+            stamps.push(QpStamp {
+                charge: qi as u32,
+                param,
+                out_idx,
+            });
         }
     }
     (outputs, stamps)

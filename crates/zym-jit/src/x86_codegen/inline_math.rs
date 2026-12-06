@@ -223,7 +223,41 @@ impl<'a> Builder<'a> {
             label: cold,
             cont,
             src,
+            src_b: None,
             helper_off: unary_helper_offset(op),
+            save_mask: self.save_mask[idx],
+        });
+    }
+
+    /// Inlined general real `a^b` on the positive-base domain.
+    ///
+    /// The fast path is `exp(b * log(a))` using the same inline `log` / `exp`
+    /// emitters as the unary opcodes (no call, no register spill). Both
+    /// emitters' guards are redirected to the same cold stub, which calls the
+    /// exact Phase 7A `powf` helper for the whole vector whenever any lane has
+    /// a non-normal / non-positive base, a non-finite exponent, or a product
+    /// outside the safe `exp` range. That keeps `(-2)^3`, `0^0`, `(-1)^0.5`,
+    /// subnormal bases and overflow bit-identical to `f64::powf`.
+    pub(super) fn emit_inline_powf(&mut self, a: Loc, b: Loc, dst: Loc, idx: usize) {
+        const V0: u8 = 0;
+        const V1: u8 = 1;
+        self.copy_to_scratch(a, V1);
+        let cold = self.new_label();
+        // ln(a): its guard (normal, positive, finite) covers the base.
+        self.inline_log(cold, V1);
+        // prod = b * ln(a); exp's guard covers |prod| >= 708 and NaN/inf.
+        self.copy_to_scratch(b, V1);
+        self.mul(V1, V1, Operand::Reg(V0));
+        self.inline_exp(cold, V1);
+        let cont = self.new_label();
+        self.bind(cont);
+        self.write_dst(dst, V0);
+        self.stubs.push(ColdStub {
+            label: cold,
+            cont,
+            src: a,
+            src_b: Some(b),
+            helper_off: off_powf(),
             save_mask: self.save_mask[idx],
         });
     }
@@ -233,12 +267,21 @@ impl<'a> Builder<'a> {
         self.bind(stub.label);
         let halves = if self.lane == 8 { 2 } else { 1 };
         let in_off = self.stage_helper_operand(stub.src, 0);
+        let in_b = stub.src_b.map(|b| self.stage_helper_operand(b, 1));
         let live = stub.save_mask;
         self.emit_save_live(live);
         for h in 0..halves {
             let hoff = (h * 32) as i32;
             self.lea_rsp(7, in_off + hoff);
-            self.lea_rsp(6, self.helper_out(0) + hoff);
+            match in_b {
+                // Binary ABI: rdi = in0, rsi = in1, rdx = out.
+                Some(in1) => {
+                    self.lea_rsp(6, in1 + hoff);
+                    self.lea_rsp(2, self.helper_out(0) + hoff);
+                }
+                // Unary ABI: rdi = in, rsi = out.
+                None => self.lea_rsp(6, self.helper_out(0) + hoff),
+            }
             self.mov_reg_mem(0, 15, stub.helper_off as i32);
             self.call_rax();
         }

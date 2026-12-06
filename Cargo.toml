@@ -216,3 +216,8 @@ harness = false
 name = "adjoint_dc_transient"
 path = "benches/adjoint_dc_transient.rs"
 harness = false
+
+[[bench]]
+name = "spice_nlcap"
+path = "benches/spice_nlcap.rs"
+harness = false

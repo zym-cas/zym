@@ -251,10 +251,10 @@ fn program_supported(program: &FlatProgram, mode: NativeMode) -> bool {
 /// Whether the auto tier should use the native kernel for `program`.
 ///
 /// Complex SoA kernels win on every measured workload. In real mode `exp`,
-/// `log`, `sin`, `cos` and `tanh` are emitted inline (no helper call, no
-/// live-register save/restore), so they are free for this decision; the ops
-/// that still call out (`tan`, `atan`, `powf`, ...) cost roughly ten native
-/// instructions each because the helper needs operand staging, the
+/// `log`, `sin`, `cos`, `tanh` and the general `powf` are emitted inline (no
+/// helper call, no live-register save/restore), so they are free for this
+/// decision; the ops that still call out (`tan`, `atan`, ...) cost roughly ten
+/// native instructions each because the helper needs operand staging, the
 /// eight-lane half split and a live-register round trip.
 ///
 /// `help * 16 <= instrs` keeps helper-free and helper-light DAGs native while
@@ -281,7 +281,6 @@ pub(crate) fn auto_profitable(program: &FlatProgram, complex: bool) -> bool {
                 | Opcode::Cosh
                 | Opcode::Asin
                 | Opcode::Atan
-                | Opcode::Powf
                 | Opcode::Hypot2
                 | Opcode::LogSumExp2
         ));
@@ -492,6 +491,9 @@ struct ColdStub {
     /// Continuation bound immediately after the guard branch.
     cont: usize,
     src: Loc,
+    /// Second operand for an inlined binary opcode (`powf`); `None` for the
+    /// unary transcendentals.
+    src_b: Option<Loc>,
     helper_off: u32,
     save_mask: u32,
 }
@@ -801,7 +803,14 @@ impl<'a> Builder<'a> {
             && prog.instrs.iter().any(|ins| {
                 matches!(
                     ins.op_kind(),
-                    Some(Opcode::Exp | Opcode::Log | Opcode::Sin | Opcode::Cos | Opcode::Tanh)
+                    Some(
+                        Opcode::Exp
+                            | Opcode::Log
+                            | Opcode::Sin
+                            | Opcode::Cos
+                            | Opcode::Tanh
+                            | Opcode::Powf
+                    )
                 )
             });
         let helper_slots = N_HELPER_BUFS + if uses_inline { N_INLINE_SCRATCH } else { 0 };
@@ -1456,7 +1465,7 @@ impl<'a> Builder<'a> {
             Opcode::Powf => {
                 let a = self.src_loc(idx, 0, 0);
                 let b = self.src_loc(idx, 1, 0);
-                self.emit_bin_helper(off_powf(), a, b, dst, idx);
+                self.emit_inline_powf(a, b, dst, idx);
             }
             Opcode::Hypot2 => {
                 let a = self.src_loc(idx, 0, 0);

@@ -1,0 +1,2625 @@
+//! Zero-dependency SPICE `.cir` netlist frontend.
+//!
+//! [`parse_spice`] turns a SPICE deck into a ready-to-compile
+//! [`SpiceCircuit`]: a [`NonlinearNetlist`] plus the parsed analyses, initial
+//! conditions and parameter defaults. Nothing here is regex-based or
+//! allocation-happy: the lexer walks `&str` slices, `+` continuation lines are
+//! only joined when one is actually present, and engineering suffixes are
+//! decoded arithmetically.
+//!
+//! # Semantics
+//!
+//! * Names are case-insensitive; `0` and `GND` map to [`GND`].
+//! * `.param` values are folded to constants unless the name is listed in
+//!   [`SpiceParseConfig::symbolic_params`], in which case it stays a live
+//!   [`SymbolId`] on the [`NonlinearNetlist`] (the differentiable sizing
+//!   path) and its `.param` default is reported in
+//!   [`SpiceCircuit::param_defaults`].
+//! * `.subckt` bodies are flattened hierarchically. Internal nodes are
+//!   qualified as `xinst:local` (`x1:x2:local` for nested instances), and
+//!   instance `PARAMS:` overrides shadow outer values.
+//! * `D` models with `CJO` or `TT` and `C` elements written as `Q={...}`
+//!   become **charge-conserving** nonlinear capacitors; a `D` model with
+//!   `CJO = TT = 0` stays a pure current device, so charge-free decks pay
+//!   nothing for the charge engine.
+//! * `PULSE` / `SIN` / `PWL` lower to [`Waveform`]s; `EXP` lowers to a smooth
+//!   [`Waveform::Expr`]. `B` sources lower to fused nonlinear currents.
+//! * Malformed input never panics: every failure is a line-numbered
+//!   [`SpiceError`].
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use zym_core::{Arena, ExprId, FunKind, RegionKind, SymbolId};
+
+use crate::dc_nonlinear::NonlinearNetlist;
+use crate::netlist::{NodeId, GND};
+use crate::transient::Waveform;
+
+const BOLTZMANN: f64 = 1.380_649e-23;
+const ELEMENTARY_CHARGE: f64 = 1.602_176_634e-19;
+
+/// Parser configuration.
+#[derive(Clone, Debug)]
+pub struct SpiceParseConfig {
+    /// Names of `.param` symbols (case-insensitive) to keep as live symbolic
+    /// parameters on the [`NonlinearNetlist`] instead of substituting their
+    /// defaults.
+    pub symbolic_params: Vec<String>,
+    /// Default temperature in Kelvin (`Vt = kT/q`, default `300.15` K).
+    pub temp_k: f64,
+    /// Maximum `.subckt` nesting depth (default `32`).
+    pub max_subckt_depth: usize,
+}
+
+impl Default for SpiceParseConfig {
+    fn default() -> Self {
+        Self {
+            symbolic_params: Vec::new(),
+            temp_k: 300.15,
+            max_subckt_depth: 32,
+        }
+    }
+}
+
+/// `.ac` sweep kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpiceSweep {
+    Dec,
+    Oct,
+    Lin,
+}
+
+/// One analysis directive.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpiceAnalysis {
+    /// `.op`
+    Op,
+    /// `.dc src start stop step`
+    Dc {
+        source: String,
+        start: f64,
+        stop: f64,
+        step: f64,
+    },
+    /// `.ac dec|oct|lin n_points f_start f_stop`
+    Ac {
+        sweep: SpiceSweep,
+        n_points: usize,
+        f_start: f64,
+        f_stop: f64,
+    },
+    /// `.tran t_step t_stop [t_start] [uic]`
+    Tran {
+        t_step: f64,
+        t_stop: f64,
+        t_start: f64,
+        uic: bool,
+    },
+}
+
+/// A parsed and flattened SPICE deck.
+pub struct SpiceCircuit {
+    /// Deck title (empty for bare snippet netlists).
+    pub title: String,
+    /// The flattened, ready-to-compile netlist.
+    pub netlist: NonlinearNetlist,
+    /// Canonical lowercased node name -> node id, in creation order.
+    pub node_map: Vec<(String, NodeId)>,
+    /// Defaults for every netlist parameter, aligned with
+    /// [`NonlinearNetlist::param_names`].
+    pub param_defaults: Vec<(String, f64)>,
+    /// `.ic V(node)=value` entries.
+    pub initial_conditions: Vec<(NodeId, f64)>,
+    /// Parsed `.op` / `.dc` / `.ac` / `.tran` directives.
+    pub analyses: Vec<SpiceAnalysis>,
+}
+
+impl SpiceCircuit {
+    /// Node id by case-insensitive name (`0` / `gnd` map to [`GND`]).
+    pub fn node_id(&self, name: &str) -> Option<NodeId> {
+        let key = name.trim().to_ascii_lowercase();
+        if key == "0" || key == "gnd" {
+            return Some(GND);
+        }
+        self.node_map
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, id)| id)
+    }
+
+    /// Default value of a parameter by case-insensitive name.
+    pub fn param_default(&self, name: &str) -> Option<f64> {
+        let key = name.trim().to_ascii_lowercase();
+        self.param_defaults
+            .iter()
+            .find(|(n, _)| *n == key)
+            .map(|&(_, v)| v)
+    }
+}
+
+/// Every failure mode of the SPICE frontend.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpiceError {
+    /// Malformed statement.
+    Syntax { line: usize, message: String },
+    /// An expression inside `{}` or a `.param` value could not be parsed.
+    ExprParse { line: usize, message: String },
+    /// A device referenced an undefined `.model`.
+    UnknownModel { line: usize, name: String },
+    /// An `X` element referenced an undefined `.subckt`.
+    UnknownSubckt { line: usize, name: String },
+    /// An `X` element supplied the wrong number of port nodes.
+    SubcktPortMismatch {
+        line: usize,
+        name: String,
+        expected: usize,
+        got: usize,
+    },
+    /// Recursive `.subckt` instantiation.
+    SubcktCycle { line: usize, name: String },
+    /// A referenced `.param` has no value.
+    UnknownParam { line: usize, name: String },
+    /// A syntactically valid element this frontend does not lower.
+    UnsupportedElement { line: usize, name: String },
+    /// `.subckt` nesting exceeded [`SpiceParseConfig::max_subckt_depth`].
+    DepthExceeded { line: usize, depth: usize },
+}
+
+impl std::fmt::Display for SpiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax { line, message } => write!(f, "line {line}: {message}"),
+            Self::ExprParse { line, message } => write!(f, "line {line}: {message}"),
+            Self::UnknownModel { line, name } => write!(f, "line {line}: unknown model '{name}'"),
+            Self::UnknownSubckt { line, name } => {
+                write!(f, "line {line}: unknown subcircuit '{name}'")
+            }
+            Self::SubcktPortMismatch {
+                line,
+                name,
+                expected,
+                got,
+            } => write!(
+                f,
+                "line {line}: subcircuit '{name}' expects {expected} ports, got {got}"
+            ),
+            Self::SubcktCycle { line, name } => {
+                write!(f, "line {line}: recursive subcircuit '{name}'")
+            }
+            Self::UnknownParam { line, name } => {
+                write!(f, "line {line}: unknown parameter '{name}'")
+            }
+            Self::UnsupportedElement { line, name } => {
+                write!(f, "line {line}: unsupported element '{name}'")
+            }
+            Self::DepthExceeded { line, depth } => write!(
+                f,
+                "line {line}: subcircuit nesting depth {depth} exceeds the configured maximum"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SpiceError {}
+
+impl From<SpiceError> for crate::CircuitError {
+    fn from(e: SpiceError) -> Self {
+        crate::CircuitError::Shape(e.to_string())
+    }
+}
+
+// ----------------------------------------------------------------------
+// Public entry point
+// ----------------------------------------------------------------------
+
+/// Parses and flattens a SPICE `.cir` deck.
+pub fn parse_spice(text: &str, config: &SpiceParseConfig) -> Result<SpiceCircuit, SpiceError> {
+    let (title, lines) = logical_lines(text);
+    let mut parser = Parser::new(config, title);
+    // Split the deck into global definitions/parameters and the top-level body.
+    let mut top: Vec<Line<'_>> = Vec::new();
+    let mut stack: Vec<(SubcktDef<'_>, Vec<Line<'_>>)> = Vec::new();
+    for line in lines {
+        let trimmed = line.text.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with(".subckt") {
+            let (name, ports, defaults) = parse_subckt_header(&line)?;
+            stack.push((
+                SubcktDef {
+                    name,
+                    ports,
+                    defaults,
+                    body: Vec::new(),
+                },
+                Vec::new(),
+            ));
+            continue;
+        }
+        if lower.starts_with(".ends") {
+            let Some((def, body)) = stack.pop() else {
+                return Err(SpiceError::Syntax {
+                    line: line.number,
+                    message: ".ends without a matching .subckt".into(),
+                });
+            };
+            let mut def = def;
+            def.body = body;
+            parser.subckts.insert(def.name.to_ascii_lowercase(), def);
+            continue;
+        }
+        match stack.last_mut() {
+            Some((_, body)) => body.push(line),
+            None => top.push(line),
+        }
+    }
+    if let Some((def, _)) = stack.pop() {
+        return Err(SpiceError::Syntax {
+            line: def.body.last().map(|l| l.number).unwrap_or(1),
+            message: format!("subcircuit '{}' is missing .ends", def.name),
+        });
+    }
+    parser.run(top)
+}
+
+// ----------------------------------------------------------------------
+// Lexing
+// ----------------------------------------------------------------------
+
+/// One logical line. Borrowed from the deck unless a `+` continuation forced a
+/// join, so a continuation-free file allocates nothing per line.
+#[derive(Clone, Debug)]
+struct Line<'a> {
+    number: usize,
+    text: Cow<'a, str>,
+}
+
+/// Splits the deck into logical lines: strips full-line and inline comments,
+/// joins `+` continuations, and extracts the title line.
+fn logical_lines<'a>(text: &'a str) -> (String, Vec<Line<'a>>) {
+    let mut title = String::new();
+    let mut title_pending = true;
+    let mut out: Vec<Line<'a>> = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let number = index + 1;
+        let trimmed = raw.trim();
+        if title_pending && !trimmed.is_empty() {
+            if !trimmed.starts_with('.') && !trimmed.starts_with('*') {
+                title = strip_inline_comment(trimmed).trim().to_string();
+                title_pending = false;
+                continue;
+            }
+            title_pending = false;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        let body = strip_inline_comment(trimmed);
+        let body = body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix('+') {
+            if let Some(previous) = out.last_mut() {
+                previous.text.to_mut().push(' ');
+                previous.text.to_mut().push_str(rest.trim());
+                continue;
+            }
+            // A continuation with no predecessor behaves like a plain line.
+            out.push(Line {
+                number,
+                text: Cow::Borrowed(rest.trim()),
+            });
+            continue;
+        }
+        out.push(Line {
+            number,
+            text: Cow::Borrowed(body),
+        });
+    }
+    (title, out)
+}
+
+/// Strips `;` / `$` comments outside `{}` / `()`.
+fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth -= 1,
+            b';' | b'$' if depth <= 0 => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Whitespace tokenizer that keeps parenthesised / braced groups intact.
+fn tokenize(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in line.chars() {
+        match ch {
+            '(' | '{' | '[' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | '}' | ']' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if c.is_whitespace() && depth <= 0 => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Parses a SPICE engineering value (`10k`, `4.7uF`, `2.2meg`, `1mil`, ...).
+fn parse_engineering(token: &str) -> Option<f64> {
+    let s = token.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == start_digits {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let digits = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digits {
+            i = j;
+        }
+    }
+    let mantissa: f64 = s[..i].parse().ok()?;
+    let suffix = s[i..].trim().to_ascii_lowercase();
+    let mult = if suffix.is_empty() {
+        1.0
+    } else if suffix.starts_with("mil") {
+        25.4e-6
+    } else if suffix.starts_with("meg") {
+        1e6
+    } else {
+        match suffix.as_bytes()[0] {
+            b'f' => 1e-15,
+            b'p' => 1e-12,
+            b'n' => 1e-9,
+            b'u' => 1e-6,
+            b'm' => 1e-3,
+            b'k' => 1e3,
+            b'g' => 1e9,
+            b't' => 1e12,
+            // Unrecognized unit letters (`ohm`, `v`, `a`, `s`, `hz`, ...) are
+            // ignored; a genuinely malformed token fails later in the
+            // expression parser.
+            _ => 1.0,
+        }
+    };
+    Some(mantissa * mult)
+}
+
+/// Splits `k=v k2=v2` assignments, keeping braced expressions intact.
+fn split_assignments(text: &str) -> Vec<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut starts: Vec<(usize, usize, String)> = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || bytes[j] == b'.'
+                    || bytes[j] == b':')
+            {
+                j += 1;
+            }
+            let name = text[start..j].to_ascii_lowercase();
+            let mut k = j;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'=' {
+                starts.push((start, k + 1, name));
+                i = k + 1;
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    for (index, &(start, value_start, ref name)) in starts.iter().enumerate() {
+        let end = starts
+            .get(index + 1)
+            .map(|&(next_start, _, _)| next_start)
+            .unwrap_or(text.len());
+        let _ = start;
+        let value = text[value_start..end].trim().trim_end_matches(',').trim();
+        if value.is_empty() {
+            continue;
+        }
+        out.push((name.clone(), value.to_string()));
+    }
+    out
+}
+
+/// Parses `subcktname p1 p2 ... [params: k=v ...]`.
+fn parse_subckt_header(
+    line: &Line,
+) -> Result<(String, Vec<String>, Vec<(String, String)>), SpiceError> {
+    let tokens = tokenize(&line.text);
+    if tokens.len() < 2 {
+        return Err(SpiceError::Syntax {
+            line: line.number,
+            message: ".subckt needs a name".into(),
+        });
+    }
+    let name = tokens[1].to_ascii_lowercase();
+    let mut ports = Vec::new();
+    let mut defaults = Vec::new();
+    let mut i = 2usize;
+    while i < tokens.len() {
+        let lower = tokens[i].to_ascii_lowercase();
+        if lower == "params:" {
+            i += 1;
+            break;
+        }
+        if tokens[i].contains('=') {
+            break;
+        }
+        ports.push(tokens[i].to_ascii_lowercase());
+        i += 1;
+    }
+    let rest = tokens[i..].join(" ");
+    defaults.extend(split_assignments(&rest));
+    Ok((name, ports, defaults))
+}
+
+// ----------------------------------------------------------------------
+// Parser state
+// ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Binding {
+    live: Option<SymbolId>,
+    value: f64,
+}
+
+#[derive(Clone, Default)]
+struct Scope {
+    prefix: String,
+    nodes: HashMap<String, NodeId>,
+    params: HashMap<String, Binding>,
+    elements: HashMap<String, usize>,
+}
+
+#[derive(Clone, Debug)]
+struct SubcktDef<'a> {
+    name: String,
+    ports: Vec<String>,
+    defaults: Vec<(String, String)>,
+    body: Vec<Line<'a>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LocalModel {
+    kind: String,
+    /// Expression plus statically-known numeric default for every parameter.
+    params: HashMap<String, ExprVal>,
+}
+
+impl LocalModel {
+    fn val(&self, name: &str) -> Option<ExprVal> {
+        self.params.get(name).copied()
+    }
+
+    fn num(&self, name: &str) -> Option<f64> {
+        self.params
+            .get(name)
+            .and_then(|p| p.numeric)
+            .filter(|v| v.is_finite())
+    }
+}
+
+struct Parser<'a> {
+    config: &'a SpiceParseConfig,
+    net: NonlinearNetlist,
+    node_map: Vec<(String, NodeId)>,
+    node_index: HashMap<String, usize>,
+    defaults: HashMap<u32, f64>,
+    promoted: HashMap<String, SymbolId>,
+    initial_conditions: Vec<(NodeId, f64)>,
+    analyses: Vec<SpiceAnalysis>,
+    subckts: HashMap<String, SubcktDef<'a>>,
+    models: Vec<HashMap<String, LocalModel>>,
+    scopes: Vec<Scope>,
+    active: Vec<String>,
+    title: String,
+    v_thermal: f64,
+}
+
+impl<'a> Parser<'a> {
+    fn new(config: &'a SpiceParseConfig, title: String) -> Self {
+        let temp = if config.temp_k.is_finite() && config.temp_k > 0.0 {
+            config.temp_k
+        } else {
+            300.15
+        };
+        let mut net = NonlinearNetlist::new();
+        let mut promoted = HashMap::new();
+        let mut defaults = HashMap::new();
+        let mut root_params = HashMap::new();
+        for name in &config.symbolic_params {
+            let key = name.trim().to_ascii_lowercase();
+            if key.is_empty() || promoted.contains_key(&key) {
+                continue;
+            }
+            let sym = net.param(&key);
+            promoted.insert(key.clone(), sym);
+            defaults.insert(sym.0, f64::NAN);
+            root_params.insert(
+                key,
+                Binding {
+                    live: Some(sym),
+                    value: f64::NAN,
+                },
+            );
+        }
+        Self {
+            config,
+            net,
+            node_map: Vec::new(),
+            node_index: HashMap::new(),
+            defaults,
+            promoted,
+            initial_conditions: Vec::new(),
+            analyses: Vec::new(),
+            subckts: HashMap::new(),
+            models: vec![HashMap::new()],
+            scopes: vec![Scope {
+                params: root_params,
+                ..Scope::default()
+            }],
+            active: Vec::new(),
+            title,
+            v_thermal: BOLTZMANN * temp / ELEMENTARY_CHARGE,
+        }
+    }
+
+    fn run(mut self, top: Vec<Line<'a>>) -> Result<SpiceCircuit, SpiceError> {
+        // Global `.param` / `.model` statements are visible to every element.
+        for line in &top {
+            let lower = line.text.trim_start().to_ascii_lowercase();
+            if lower.starts_with(".param") {
+                let rest = line.text.trim_start()[".param".len()..].trim();
+                self.process_params(0, line.number, rest)?;
+            }
+        }
+        for line in &top {
+            let lower = line.text.trim_start().to_ascii_lowercase();
+            if lower.starts_with(".model") {
+                self.process_model(0, line)?;
+            }
+        }
+        for line in &top {
+            let trimmed = line.text.trim_start();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with(".param") || lower.starts_with(".model") {
+                continue;
+            }
+            self.process_line(0, line)?;
+        }
+
+        let mut param_defaults = Vec::new();
+        let names = self.net.param_names().to_vec();
+        let symbols = self.net.param_symbols().to_vec();
+        for (index, name) in names.iter().enumerate() {
+            let value = symbols
+                .get(index)
+                .and_then(|sym| self.defaults.get(&sym.0).copied())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            param_defaults.push((name.clone(), value));
+        }
+        Ok(SpiceCircuit {
+            title: self.title,
+            netlist: self.net,
+            node_map: self.node_map,
+            param_defaults,
+            initial_conditions: self.initial_conditions,
+            analyses: self.analyses,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Scopes and nodes
+    // ------------------------------------------------------------------
+
+    fn node(&mut self, scope: usize, raw: &str) -> NodeId {
+        let name = raw.trim().trim_end_matches(',').to_ascii_lowercase();
+        if name == "0" || name == "gnd" || name == "gnd!" {
+            return GND;
+        }
+        if let Some(&id) = self.scopes[scope].nodes.get(&name) {
+            return id;
+        }
+        let prefix = self.scopes[scope].prefix.clone();
+        let full = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}:{name}")
+        };
+        let id = self.net.node(&full);
+        self.scopes[scope].nodes.insert(name, id);
+        if !self.node_index.contains_key(&full) {
+            self.node_index.insert(full.clone(), self.node_map.len());
+            self.node_map.push((full, id));
+        }
+        id
+    }
+
+    fn internal_node(&mut self, scope: usize, name: &str) -> NodeId {
+        let prefix = self.scopes[scope].prefix.clone();
+        let full = if prefix.is_empty() {
+            format!("{name}:internal")
+        } else {
+            format!("{prefix}:{name}:internal")
+        };
+        let id = self.net.node(&full);
+        if !self.node_index.contains_key(&full) {
+            self.node_index.insert(full.clone(), self.node_map.len());
+            self.node_map.push((full, id));
+        }
+        id
+    }
+
+    fn bind_param(
+        &mut self,
+        scope: usize,
+        name: &str,
+        raw_value: &str,
+        line: usize,
+    ) -> Result<(), SpiceError> {
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(SpiceError::Syntax {
+                line,
+                message: "empty parameter name".into(),
+            });
+        }
+        let value = self.eval_value(scope, raw_value, line)?;
+        let live = self.promoted.get(&key).copied();
+        self.scopes[scope]
+            .params
+            .insert(key.clone(), Binding { live, value });
+        if let Some(sym) = live {
+            self.defaults.insert(sym.0, value);
+        }
+        Ok(())
+    }
+
+    fn process_params(&mut self, scope: usize, line: usize, text: &str) -> Result<(), SpiceError> {
+        for (name, value) in split_assignments(text) {
+            self.bind_param(scope, &name, &value, line)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Models
+    // ------------------------------------------------------------------
+
+    fn process_model(&mut self, scope: usize, line: &Line<'_>) -> Result<(), SpiceError> {
+        let _ = scope;
+        let rest = line.text.trim_start()[".model".len()..].trim();
+        let tokens = tokenize(rest);
+        if tokens.len() < 2 {
+            return Err(SpiceError::Syntax {
+                line: line.number,
+                message: ".model needs a name and a type".into(),
+            });
+        }
+        let name = tokens[0].to_ascii_lowercase();
+        let joined = tokens[1..].join(" ");
+        let (kind, args) = match joined.find('(') {
+            Some(open) => {
+                let kind = joined[..open].trim().to_ascii_lowercase();
+                let close = joined.rfind(')').unwrap_or(joined.len());
+                let inner = &joined[open + 1..close];
+                (kind, inner.to_string())
+            }
+            None => {
+                let mut parts = tokens[1..].iter();
+                let kind = parts
+                    .next()
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                (kind, parts.cloned().collect::<Vec<_>>().join(" "))
+            }
+        };
+        let mut model = LocalModel {
+            kind,
+            params: HashMap::new(),
+        };
+        for (key, value) in split_assignments(&args) {
+            let val = self
+                .build_expr(scope, &value, line.number, None)
+                .map_err(|e| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!("model parameter '{key}': {e}"),
+                })?;
+            model.params.insert(key, val);
+        }
+        self.models
+            .last_mut()
+            .expect("model scope")
+            .insert(name, model);
+        Ok(())
+    }
+
+    fn ast_num(&self, value: f64) -> ExprVal {
+        ExprVal::constant(self.net.arena(), value)
+    }
+
+    fn ast_mul(&self, a: ExprVal, b: ExprVal) -> ExprVal {
+        a.combine(self.net.arena(), b, b'*')
+    }
+
+    fn ast_div(&self, a: ExprVal, b: ExprVal) -> ExprVal {
+        a.combine(self.net.arena(), b, b'/')
+    }
+
+    fn model_val(&self, model: &LocalModel, name: &str, default: f64) -> ExprVal {
+        model
+            .val(name)
+            .unwrap_or_else(|| ExprVal::constant(self.net.arena(), default))
+    }
+
+    fn model_val_alias(&self, model: &LocalModel, names: &[&str], default: f64) -> ExprVal {
+        names
+            .iter()
+            .find_map(|n| model.val(n))
+            .unwrap_or_else(|| ExprVal::constant(self.net.arena(), default))
+    }
+
+    fn model_num_or(&self, model: &LocalModel, name: &str, default: f64) -> f64 {
+        model.num(name).unwrap_or(default)
+    }
+
+    fn lookup_model(&self, line: usize, name: &str) -> Result<LocalModel, SpiceError> {
+        let key = name.trim().to_ascii_lowercase();
+        for map in self.models.iter().rev() {
+            if let Some(model) = map.get(&key) {
+                return Ok(model.clone());
+            }
+        }
+        Err(SpiceError::UnknownModel {
+            line,
+            name: name.to_string(),
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Values and expressions
+    // ------------------------------------------------------------------
+
+    fn eval_value(&self, scope: usize, raw: &str, line: usize) -> Result<f64, SpiceError> {
+        let numeric = self.build_expr(scope, raw, line, None)?.numeric;
+        numeric.ok_or_else(|| SpiceError::ExprParse {
+            line,
+            message: format!("expression '{raw}' is not statically numeric"),
+        })
+    }
+
+    /// Builds an expression plus its statically-known numeric value.
+    fn build_expr(
+        &self,
+        scope: usize,
+        raw: &str,
+        line: usize,
+        ports: Option<&HashMap<(NodeId, NodeId), usize>>,
+    ) -> Result<ExprVal, SpiceError> {
+        let text = raw.trim();
+        let core = if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
+            &text[1..text.len() - 1]
+        } else if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+            &text[1..text.len() - 1]
+        } else {
+            text
+        };
+        let mut parser = ExprParser {
+            arena: self.net.arena(),
+            scope: &self.scopes[scope],
+            promoted: &self.promoted,
+            ports,
+            time: None,
+            src: core.as_bytes(),
+            pos: 0,
+        };
+        parser.parse_all().map_err(|message| SpiceError::ExprParse {
+            line,
+            message: format!("'{raw}': {message}"),
+        })
+    }
+
+    /// Element value coercion: constant expressions become plain `f64`
+    /// numerics so plans keep the fast numeric path; only live symbolic
+    /// parameters stay expressions.
+    fn value_expr(
+        &self,
+        scope: usize,
+        raw: &str,
+        line: usize,
+    ) -> Result<crate::netlist::ElemValue, SpiceError> {
+        Ok(self.build_expr(scope, raw, line, None)?.into_elem())
+    }
+
+    fn expr_of(
+        &self,
+        scope: usize,
+        raw: &str,
+        line: usize,
+        ports: Option<&HashMap<(NodeId, NodeId), usize>>,
+    ) -> Result<ExprVal, SpiceError> {
+        self.build_expr(scope, raw, line, ports)
+    }
+
+    // ------------------------------------------------------------------
+    // Statement dispatch
+    // ------------------------------------------------------------------
+
+    fn process_line(&mut self, scope: usize, line: &Line<'_>) -> Result<(), SpiceError> {
+        let trimmed = line.text.trim();
+        if trimmed.starts_with('.') {
+            return self.process_directive(scope, line, trimmed);
+        }
+        self.process_element(scope, line)
+    }
+
+    fn process_directive(
+        &mut self,
+        scope: usize,
+        line: &Line<'_>,
+        trimmed: &str,
+    ) -> Result<(), SpiceError> {
+        let lower = trimmed.to_ascii_lowercase();
+        let (keyword, rest) = match lower.split_once(char::is_whitespace) {
+            Some((k, _)) => (k, trimmed[k.len()..].trim()),
+            None => (lower.as_str(), ""),
+        };
+        match keyword {
+            ".end" => Ok(()),
+            ".op" => {
+                self.analyses.push(SpiceAnalysis::Op);
+                Ok(())
+            }
+            ".ic" => {
+                self.parse_ic(scope, line.number, rest);
+                Ok(())
+            }
+            ".dc" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 4 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".dc needs `src start stop step`".into(),
+                    });
+                }
+                let start = parse_engineering(&tokens[1]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".dc start '{}' is not numeric", tokens[1]),
+                })?;
+                let stop = parse_engineering(&tokens[2]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".dc stop '{}' is not numeric", tokens[2]),
+                })?;
+                let step = parse_engineering(&tokens[3]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".dc step '{}' is not numeric", tokens[3]),
+                })?;
+                self.analyses.push(SpiceAnalysis::Dc {
+                    source: tokens[0].to_ascii_lowercase(),
+                    start,
+                    stop,
+                    step,
+                });
+                Ok(())
+            }
+            ".ac" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 4 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".ac needs `dec|oct|lin n fstart fstop`".into(),
+                    });
+                }
+                let sweep = match tokens[0].to_ascii_lowercase().as_str() {
+                    "dec" => SpiceSweep::Dec,
+                    "oct" => SpiceSweep::Oct,
+                    "lin" => SpiceSweep::Lin,
+                    other => {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".ac sweep kind '{other}' must be dec, oct or lin"),
+                        })
+                    }
+                };
+                let n_points = tokens[1].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                    line: line.number,
+                    message: format!(".ac point count '{}' is not an integer", tokens[1]),
+                })?;
+                let f_start =
+                    parse_engineering(&tokens[2]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".ac fstart '{}' is not numeric", tokens[2]),
+                    })?;
+                let f_stop =
+                    parse_engineering(&tokens[3]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".ac fstop '{}' is not numeric", tokens[3]),
+                    })?;
+                self.analyses.push(SpiceAnalysis::Ac {
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                });
+                Ok(())
+            }
+            ".tran" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 2 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".tran needs `tstep tstop`".into(),
+                    });
+                }
+                let t_step =
+                    parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".tran tstep '{}' is not numeric", tokens[0]),
+                    })?;
+                let t_stop =
+                    parse_engineering(&tokens[1]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".tran tstop '{}' is not numeric", tokens[1]),
+                    })?;
+                let mut t_start = 0.0;
+                let mut uic = false;
+                for token in &tokens[2..] {
+                    let lower = token.to_ascii_lowercase();
+                    if lower == "uic" {
+                        uic = true;
+                    } else if let Some(v) = parse_engineering(token) {
+                        t_start = v;
+                    }
+                }
+                self.analyses.push(SpiceAnalysis::Tran {
+                    t_step,
+                    t_stop,
+                    t_start,
+                    uic,
+                });
+                Ok(())
+            }
+            ".param" | ".model" | ".subckt" | ".ends" => Ok(()),
+            ".include" | ".lib" | ".inc" => Err(SpiceError::UnsupportedElement {
+                line: line.number,
+                name: keyword.to_string(),
+            }),
+            // Benign simulator directives that do not affect the netlist.
+            ".options" | ".option" | ".temp" | ".nodeset" | ".save" | ".print" | ".plot"
+            | ".probe" | ".four" | ".meas" | ".measure" | ".width" | ".global" | ".title" => Ok(()),
+            other => Err(SpiceError::UnsupportedElement {
+                line: line.number,
+                name: other.to_string(),
+            }),
+        }
+    }
+
+    fn parse_ic(&mut self, scope: usize, line: usize, rest: &str) {
+        // `V(node)=value` entries. Decoding on the raw text keeps node names
+        // with dots / colons intact.
+        let lower = rest.to_ascii_lowercase();
+        let bytes = rest.as_bytes();
+        let mut cursor = 0usize;
+        while let Some(pos) = lower[cursor..].find("v(") {
+            let start = cursor + pos + 2;
+            let Some(close) = lower[start..].find(')') else {
+                break;
+            };
+            let node_name = rest[start..start + close].trim().to_string();
+            let mut after = start + close + 1;
+            while after < bytes.len() && bytes[after] == b' ' {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == b'=' {
+                after += 1;
+                let value_end = rest[after..]
+                    .find(|c: char| c.is_whitespace())
+                    .map(|k| after + k)
+                    .unwrap_or(rest.len());
+                let raw_value = rest[after..value_end].trim();
+                if let Some(value) = self.eval_value(scope, raw_value, line).ok() {
+                    let node = self.node(scope, &node_name);
+                    self.initial_conditions.push((node, value));
+                }
+                cursor = value_end;
+            } else {
+                cursor = after.max(start);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Elements
+    // ------------------------------------------------------------------
+
+    fn process_element(&mut self, scope: usize, line: &Line<'_>) -> Result<(), SpiceError> {
+        let tokens = tokenize(&line.text);
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let name = tokens[0].to_ascii_lowercase();
+        let designator = name.chars().next().unwrap_or('?');
+        match designator {
+            'r' => self.elem_resistor(scope, line.number, &name, &tokens),
+            'c' => self.elem_capacitor(scope, line.number, &name, &tokens),
+            'l' => self.elem_inductor(scope, line.number, &name, &tokens),
+            'v' | 'i' => self.elem_source(scope, line.number, &name, &tokens),
+            'g' => self.elem_vccs(scope, line.number, &name, &tokens),
+            'e' => self.elem_vcvs(scope, line.number, &name, &tokens),
+            'f' => self.elem_cccs(scope, line.number, &name, &tokens),
+            'h' => self.elem_ccvs(scope, line.number, &name, &tokens),
+            'b' => self.elem_behavioral(scope, line.number, &tokens),
+            'd' => self.elem_diode(scope, line.number, &tokens),
+            'm' => self.elem_mosfet(scope, line.number, &tokens),
+            'q' => self.elem_bjt(scope, line.number, &tokens),
+            'x' => self.elem_subckt(scope, line.number, &tokens, 0),
+            other => Err(SpiceError::UnsupportedElement {
+                line: line.number,
+                name: format!("{other} ({})", tokens[0]),
+            }),
+        }
+    }
+
+    fn require_nodes(
+        &mut self,
+        scope: usize,
+        line: usize,
+        tokens: &[String],
+        count: usize,
+    ) -> Result<Vec<NodeId>, SpiceError> {
+        if tokens.len() < 1 + count {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!("'{}' needs {count} nodes", tokens[0]),
+            });
+        }
+        Ok(tokens[1..=count]
+            .iter()
+            .map(|t| self.node(scope, t))
+            .collect())
+    }
+
+    fn register_element(&mut self, scope: usize, name: &str, index: usize) {
+        self.scopes[scope]
+            .elements
+            .insert(name.to_ascii_lowercase(), index);
+    }
+
+    fn elem_resistor(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let raw = tokens.get(3).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a resistance", tokens[0]),
+        })?;
+        let expr = self.value_expr(scope, raw, line)?;
+        let index = self.net.add_resistor(nodes[0], nodes[1], expr);
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    fn elem_capacitor(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let raw = tokens.get(3).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a capacitance or Q={{expr}}", tokens[0]),
+        })?;
+        let lower = raw.to_ascii_lowercase();
+        let index = if lower.starts_with("q=") {
+            let p = nodes[0];
+            let n = nodes[1];
+            let mut port_map: HashMap<(NodeId, NodeId), usize> = HashMap::new();
+            port_map.insert((p, n), 0);
+            port_map.insert((n, p), 0);
+            let q = self.expr_of(scope, &raw[2..], line, Some(&port_map))?;
+            self.net.add_nonlinear_charge(p, n, &[(p, n)], q.expr)
+        } else if lower.starts_with("c=") {
+            let expr = self.value_expr(scope, &raw[2..], line)?;
+            self.net.add_capacitor(nodes[0], nodes[1], expr)
+        } else {
+            let expr = self.value_expr(scope, raw, line)?;
+            self.net.add_capacitor(nodes[0], nodes[1], expr)
+        };
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    fn elem_inductor(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let raw = tokens.get(3).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs an inductance", tokens[0]),
+        })?;
+        let expr = self.value_expr(scope, raw, line)?;
+        let index = self.net.add_inductor(nodes[0], nodes[1], expr);
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn elem_source(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let is_voltage = name.starts_with('v');
+        let mut dc: Option<f64> = None;
+        let mut waveform: Option<Waveform> = None;
+        let mut i = 3usize;
+        while i < tokens.len() {
+            let lower = tokens[i].to_ascii_lowercase();
+            if lower == "dc" {
+                i += 1;
+                if i < tokens.len() {
+                    dc = Some(self.eval_value(scope, &tokens[i], line)?);
+                    i += 1;
+                }
+                continue;
+            }
+            if lower == "ac" {
+                // AC magnitude / phase only affect the normalized AC analysis,
+                // which always excites the selected source with unit amplitude.
+                i += 1;
+                while i < tokens.len() {
+                    let t = tokens[i].to_ascii_lowercase();
+                    if t == "dc" || waveform_keyword(t.trim_start()).is_some() {
+                        break;
+                    }
+                    if t.contains('=') {
+                        break;
+                    }
+                    if parse_engineering(&tokens[i]).is_none() {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if waveform_keyword(lower.trim_start()).is_some() {
+                let (kind, args) = self.collect_waveform(tokens, &mut i, line)?;
+                waveform = Some(self.build_waveform(scope, kind, &args, line)?);
+                continue;
+            }
+            if let Some((_, value)) = lower.split_once('=') {
+                // Attribute-style values (`value=...`) set the DC level.
+                if !value.is_empty() {
+                    let raw = value.to_string();
+                    dc = Some(self.eval_value(scope, &raw, line)?);
+                }
+                i += 1;
+                continue;
+            }
+            dc = Some(self.eval_value(scope, &tokens[i], line)?);
+            i += 1;
+        }
+        let index = match (waveform, is_voltage) {
+            (Some(waveform), true) => self.net.add_vsrc_waveform(nodes[0], nodes[1], waveform),
+            (Some(waveform), false) => self.net.add_isrc_waveform(nodes[0], nodes[1], waveform),
+            (None, true) => {
+                let value = dc.unwrap_or(0.0);
+                self.net.add_vsrc(nodes[0], nodes[1], value)
+            }
+            (None, false) => {
+                let value = dc.unwrap_or(0.0);
+                self.net.add_isrc(nodes[0], nodes[1], value)
+            }
+        };
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    /// Collects a parenthesised waveform token group (`PULSE(...)`, `SIN(...)`).
+    fn collect_waveform(
+        &self,
+        tokens: &[String],
+        index: &mut usize,
+        line: usize,
+    ) -> Result<(String, Vec<String>), SpiceError> {
+        let mut text = tokens[*index].clone();
+        let mut depth = paren_depth(&text);
+        if depth <= 0 && *index + 1 < tokens.len() {
+            // `PULSE (0 1 ...)` with a gap between the keyword and `(`.
+            *index += 1;
+            text.push(' ');
+            text.push_str(&tokens[*index]);
+            depth = paren_depth(&text);
+        }
+        *index += 1;
+        while depth > 0 && *index < tokens.len() {
+            text.push(' ');
+            text.push_str(&tokens[*index]);
+            depth = paren_depth(&text);
+            *index += 1;
+        }
+        if depth != 0 {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!("unbalanced parentheses in '{text}'"),
+            });
+        }
+        let open = text.find('(').unwrap_or(text.len());
+        let kind = text[..open].trim().to_ascii_lowercase();
+        let close = text.rfind(')').unwrap_or(text.len());
+        let inner = if open < close {
+            &text[open + 1..close]
+        } else {
+            ""
+        };
+        let mut args = Vec::new();
+        for piece in inner.split(|c: char| c.is_whitespace() || c == ',') {
+            let piece = piece.trim();
+            if !piece.is_empty() {
+                args.push(piece.to_string());
+            }
+        }
+        Ok((kind, args))
+    }
+
+    fn build_waveform(
+        &mut self,
+        scope: usize,
+        kind: String,
+        args: &[String],
+        line: usize,
+    ) -> Result<Waveform, SpiceError> {
+        let numeric = |this: &Self, index: usize, default: f64| -> Result<f64, SpiceError> {
+            match args.get(index) {
+                Some(raw) => this.eval_value(scope, raw, line),
+                None => Ok(default),
+            }
+        };
+        match kind.as_str() {
+            "pulse" => {
+                let v1 = numeric(self, 0, 0.0)?;
+                let v2 = numeric(self, 1, 1.0)?;
+                let t_delay = numeric(self, 2, 0.0)?;
+                let t_rise = numeric(self, 3, 0.0)?;
+                let t_fall = numeric(self, 4, 0.0)?;
+                let t_width = numeric(self, 5, 1e30)?;
+                let period = numeric(self, 6, 0.0)?;
+                Ok(Waveform::Pulse {
+                    v1,
+                    v2,
+                    t_delay,
+                    t_rise,
+                    t_fall,
+                    t_width,
+                    period,
+                })
+            }
+            "sin" => {
+                let v_offset = numeric(self, 0, 0.0)?;
+                let v_amp = numeric(self, 1, 1.0)?;
+                let freq_hz = numeric(self, 2, 1.0)?;
+                let t_delay = numeric(self, 3, 0.0)?;
+                let damping = numeric(self, 4, 0.0)?;
+                let phase_deg = numeric(self, 5, 0.0)?;
+                Ok(Waveform::Sine {
+                    v_offset,
+                    v_amp,
+                    freq_hz,
+                    t_delay,
+                    damping,
+                    phase_deg,
+                })
+            }
+            "pwl" => {
+                let mut points = Vec::with_capacity(args.len() / 2);
+                let mut k = 0usize;
+                while k + 1 < args.len() {
+                    let t = self.eval_value(scope, &args[k], line)?;
+                    let v = self.eval_value(scope, &args[k + 1], line)?;
+                    points.push((t, v));
+                    k += 2;
+                }
+                points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                Ok(Waveform::Pwl(points))
+            }
+            "exp" => {
+                let v1 = numeric(self, 0, 0.0)?;
+                let v2 = numeric(self, 1, 1.0)?;
+                let td1 = numeric(self, 2, 0.0)?;
+                let tau1 = numeric(self, 3, 1e-9)?.max(1e-30);
+                let td2 = numeric(self, 4, f64::INFINITY)?;
+                let tau2 = numeric(self, 5, 1e-9)?.max(1e-30);
+                // Smooth, overflow-safe lowering:
+                //   w(t; td, tau) = 1 - exp(-softplus((t - td)/tau))
+                // with softplus(x) = ln(1 + capped_exp(x)) >= 0, so `w` is
+                // exactly 0 below the delay, rises as 1 - exp(...) after it,
+                // and stays C-infinity.
+                let time = self.net.time_symbol();
+                let time_expr = self.net.arena().intern_sym(RegionKind::Base, time);
+                let arena = self.net.arena();
+                let rk = RegionKind::Base;
+                let real = |v: f64| number_expr(arena, v);
+                let build_weight = |td: f64, tau: f64| -> ExprId {
+                    let arg = arena.mul(
+                        rk,
+                        &[arena.add(rk, &[time_expr, real(-td)]), real(1.0 / tau)],
+                    );
+                    let cap = capped_exp(arena, arg);
+                    let sp =
+                        arena.intern_fun(rk, FunKind::Log, &[arena.add(rk, &[ExprId::ONE, cap])]);
+                    let e = arena.intern_fun(rk, FunKind::Exp, &[arena.mul(rk, &[real(-1.0), sp])]);
+                    arena.sub(rk, ExprId::ONE, e)
+                };
+                let w1 = build_weight(td1, tau1);
+                let td2_eff = if td2.is_finite() { td2 } else { 1e30 };
+                let w2 = build_weight(td2_eff, tau2);
+                let delta = real(v2 - v1);
+                let value = arena.add(
+                    rk,
+                    &[
+                        real(v1),
+                        arena.mul(rk, &[delta, w1]),
+                        arena.mul(rk, &[real(-1.0), arena.mul(rk, &[delta, w2])]),
+                    ],
+                );
+                Ok(Waveform::Expr {
+                    expr: value,
+                    time_sym: time,
+                })
+            }
+            other => Err(SpiceError::UnsupportedElement {
+                line,
+                name: format!("{other}()"),
+            }),
+        }
+    }
+
+    fn elem_vccs(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 4)?;
+        let raw = tokens.get(5).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a transconductance", tokens[0]),
+        })?;
+        let expr = self.value_expr(scope, raw, line)?;
+        let index = self
+            .net
+            .add_vccs(nodes[0], nodes[1], nodes[2], nodes[3], expr);
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    fn elem_vcvs(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 4)?;
+        let raw = tokens.get(5).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a voltage gain", tokens[0]),
+        })?;
+        let expr = self.value_expr(scope, raw, line)?;
+        let index = self
+            .net
+            .add_vcvs(nodes[0], nodes[1], nodes[2], nodes[3], expr);
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    fn sense_element(&self, scope: usize, line: usize, raw: &str) -> Result<usize, SpiceError> {
+        let key = raw.to_ascii_lowercase();
+        for level in (0..=scope).rev() {
+            if let Some(&index) = self.scopes[level].elements.get(&key) {
+                return Ok(index);
+            }
+        }
+        Err(SpiceError::Syntax {
+            line,
+            message: format!("current-controlled source references unknown element '{raw}'"),
+        })
+    }
+
+    fn elem_cccs(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let sense = tokens.get(3).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a controlling source name", tokens[0]),
+        })?;
+        let sense_index = self.sense_element(scope, line, sense)?;
+        let raw = tokens.get(4).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a current gain", tokens[0]),
+        })?;
+        let expr = self.value_expr(scope, raw, line)?;
+        let index = self
+            .net
+            .add_cccs(nodes[0], nodes[1], sense_index, expr)
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    fn elem_ccvs(
+        &mut self,
+        scope: usize,
+        line: usize,
+        name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let sense = tokens.get(3).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a controlling source name", tokens[0]),
+        })?;
+        let sense_index = self.sense_element(scope, line, sense)?;
+        let raw = tokens.get(4).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a transresistance", tokens[0]),
+        })?;
+        let expr = self.value_expr(scope, raw, line)?;
+        let index = self
+            .net
+            .add_ccvs(nodes[0], nodes[1], sense_index, expr)
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
+        self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    fn elem_behavioral(
+        &mut self,
+        scope: usize,
+        line: usize,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let mut i = 3usize;
+        while i < tokens.len() {
+            let token = &tokens[i];
+            let lower = token.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("i=") {
+                let raw = &token[2..];
+                let raw = if rest.is_empty() && i + 1 < tokens.len() {
+                    i += 1;
+                    &tokens[i]
+                } else {
+                    raw
+                };
+                // Pre-resolve every V(...) probe so the expression parser can
+                // map them onto the device's control ports.
+                let mut ports: Vec<(NodeId, NodeId)> = Vec::new();
+                let mut port_map: HashMap<(NodeId, NodeId), usize> = HashMap::new();
+                for (cp, cn) in scan_voltage_probes(raw) {
+                    let pair = (self.node(scope, &cp), self.node(scope, &cn));
+                    if !port_map.contains_key(&pair) {
+                        port_map.insert(pair, ports.len());
+                        ports.push(pair);
+                    }
+                }
+                let expr = self.build_expr(scope, raw, line, Some(&port_map))?.expr;
+                self.net
+                    .add_nonlinear_current(nodes[0], nodes[1], &ports, expr);
+                return Ok(());
+            }
+            if lower.starts_with("v=") {
+                return Err(SpiceError::UnsupportedElement {
+                    line,
+                    name: "behavioral voltage source (B...V=)".into(),
+                });
+            }
+            i += 1;
+        }
+        Err(SpiceError::Syntax {
+            line,
+            message: "B source needs an I={expression} body".into(),
+        })
+    }
+
+    fn elem_diode(
+        &mut self,
+        scope: usize,
+        line: usize,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 2)?;
+        let model_token = tokens.get(3).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: "diode needs a model name".into(),
+        })?;
+        let model = self.lookup_model(line, model_token)?;
+        if model.kind != "d" {
+            return Err(SpiceError::UnknownModel {
+                line,
+                name: format!("{} (not a diode model)", model_token),
+            });
+        }
+        let mut area = 1.0f64;
+        for token in &tokens[4..] {
+            if let Some((key, value)) = token.split_once('=') {
+                if key.eq_ignore_ascii_case("area") {
+                    area = parse_engineering(value).unwrap_or(1.0);
+                }
+            } else if let Some(v) = parse_engineering(token) {
+                area = v;
+            }
+        }
+        let area_expr = self.ast_num(area);
+        let is = self.ast_mul(self.model_val(&model, "is", 1e-14), area_expr);
+        let vt = self.ast_num(self.v_thermal);
+        let nvt = self.ast_mul(self.model_val(&model, "n", 1.0), vt);
+        let cjo = self.ast_mul(self.model_val(&model, "cjo", 0.0), area_expr);
+        let cjo_num = self.model_num_or(&model, "cjo", 0.0) * area;
+        let vj = self.model_val(&model, "vj", 1.0);
+        let mj = self.model_val(&model, "m", 0.5);
+        let fc = self.model_val(&model, "fc", 0.5);
+        let tt = self.model_val(&model, "tt", 0.0);
+        let tt_num = self.model_num_or(&model, "tt", 0.0) * area;
+        let rs = self.model_num_or(&model, "rs", 0.0);
+        let (p, q) = (nodes[0], nodes[1]);
+        let emit = |this: &mut Self, p: NodeId, q: NodeId| -> Result<(), SpiceError> {
+            if cjo_num != 0.0 || tt_num != 0.0 {
+                this.net
+                    .add_diode_with_cap(
+                        p,
+                        q,
+                        is.into_elem(),
+                        nvt.into_elem(),
+                        cjo.into_elem(),
+                        vj.into_elem(),
+                        mj.into_elem(),
+                        fc.into_elem(),
+                        tt.into_elem(),
+                    )
+                    .map(|_| ())
+            } else {
+                this.net
+                    .add_diode(p, q, is.into_elem(), nvt.into_elem())
+                    .map(|_| ())
+            }
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })
+        };
+        if rs > 0.0 && rs.is_finite() {
+            let mid = self.internal_node(scope, &tokens[0]);
+            self.net.add_resistor(p, mid, rs);
+            emit(self, mid, q)?;
+        } else {
+            emit(self, p, q)?;
+        }
+        Ok(())
+    }
+
+    fn elem_mosfet(
+        &mut self,
+        scope: usize,
+        line: usize,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        // `M d g s [b] model [w=... l=... m=...]`
+        let mut nodes = Vec::new();
+        let mut i = 1usize;
+        while i < tokens.len() && nodes.len() < 4 {
+            if tokens[i].contains('=') {
+                break;
+            }
+            if nodes.len() == 3 && self.is_model_name(&tokens[i]) {
+                break;
+            }
+            nodes.push(self.node(scope, &tokens[i]));
+            i += 1;
+        }
+        if nodes.len() < 3 {
+            return Err(SpiceError::Syntax {
+                line,
+                message: "MOSFET needs at least drain, gate and source".into(),
+            });
+        }
+        if i >= tokens.len() {
+            return Err(SpiceError::Syntax {
+                line,
+                message: "MOSFET needs a model name".into(),
+            });
+        }
+        let model_token = tokens[i].clone();
+        i += 1;
+        let model = self.lookup_model(line, &model_token)?;
+        let pmos = match model.kind.as_str() {
+            "nmos" => false,
+            "pmos" => true,
+            _ => {
+                return Err(SpiceError::UnknownModel {
+                    line,
+                    name: format!("{} (not a MOSFET model)", model_token),
+                })
+            }
+        };
+        let (d, g, s) = (nodes[0], nodes[1], nodes[2]);
+        let b = if nodes.len() >= 4 { nodes[3] } else { s };
+        let mut w: Option<ExprVal> = model.val("w");
+        let mut l: Option<ExprVal> = model.val("l");
+        let mut mult: Option<ExprVal> = model.val("m");
+        let mut w_num = model.num("w");
+        let mut l_num = model.num("l");
+        let mut m_num = model.num("m").unwrap_or(1.0);
+        for token in &tokens[i..] {
+            if let Some((key, value)) = token.split_once('=') {
+                let val = self.build_expr(scope, value, line, None)?;
+                match key.to_ascii_lowercase().as_str() {
+                    "w" => {
+                        w = Some(val);
+                        w_num = val.numeric;
+                    }
+                    "l" => {
+                        l = Some(val);
+                        l_num = val.numeric;
+                    }
+                    "m" => {
+                        mult = Some(val);
+                        m_num = val.numeric.unwrap_or(m_num);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let kp = self.model_val_alias(&model, &["kp", "beta"], 0.0);
+        let one = self.ast_num(1.0);
+        let mult_expr = mult.unwrap_or(one);
+        let beta = match (w, l) {
+            (Some(w), Some(l)) if l_num.map(|v| v > 0.0).unwrap_or(true) => {
+                self.ast_mul(self.ast_mul(kp, self.ast_div(w, l)), mult_expr)
+            }
+            _ => self.ast_mul(kp, mult_expr),
+        };
+        let vto = self.model_val_alias(&model, &["vto", "vth"], 0.0);
+        let lambda = self.model_val(&model, "lambda", 0.0);
+        if pmos {
+            self.net
+                .add_pmos_smooth(
+                    d,
+                    g,
+                    s,
+                    beta.into_elem(),
+                    vto.into_elem(),
+                    lambda.into_elem(),
+                    1e-3,
+                )
+                .map_err(|e| SpiceError::Syntax {
+                    line,
+                    message: e.to_string(),
+                })?;
+        } else {
+            self.net
+                .add_mosfet_smooth(
+                    d,
+                    g,
+                    s,
+                    beta.into_elem(),
+                    vto.into_elem(),
+                    lambda.into_elem(),
+                    1e-3,
+                )
+                .map_err(|e| SpiceError::Syntax {
+                    line,
+                    message: e.to_string(),
+                })?;
+        }
+        // Overlap / junction capacitances when the model declares them.
+        let w_cap = w_num.unwrap_or(1e-4).abs().max(1e-12);
+        let l_cap = l_num.unwrap_or(1e-4).abs().max(1e-12);
+        let w_expr = self.ast_num(w_cap);
+        let l_expr = self.ast_num(l_cap);
+        let cgso = self.model_val(&model, "cgso", 0.0);
+        let cgdo = self.model_val(&model, "cgdo", 0.0);
+        let cgbo = self.model_val(&model, "cgbo", 0.0);
+        if self.model_num_or(&model, "cgso", 0.0) > 0.0 {
+            let c = self.ast_mul(cgso, w_expr);
+            self.net.add_capacitor(g, s, c.into_elem());
+        }
+        if self.model_num_or(&model, "cgdo", 0.0) > 0.0 {
+            let c = self.ast_mul(cgdo, w_expr);
+            self.net.add_capacitor(g, d, c.into_elem());
+        }
+        if self.model_num_or(&model, "cgbo", 0.0) > 0.0 {
+            let c = self.ast_mul(cgbo, l_expr);
+            self.net.add_capacitor(g, b, c.into_elem());
+        }
+        let cbd = self.model_val(&model, "cbd", 0.0);
+        let cbs = self.model_val(&model, "cbs", 0.0);
+        if self.model_num_or(&model, "cbd", 0.0) > 0.0 {
+            self.net.add_capacitor(d, b, cbd.into_elem());
+        }
+        if self.model_num_or(&model, "cbs", 0.0) > 0.0 {
+            self.net.add_capacitor(s, b, cbs.into_elem());
+        }
+        let _ = m_num;
+        Ok(())
+    }
+
+    fn is_model_name(&self, token: &str) -> bool {
+        let key = token.to_ascii_lowercase();
+        self.models.iter().rev().any(|map| map.contains_key(&key))
+    }
+
+    fn elem_bjt(&mut self, scope: usize, line: usize, tokens: &[String]) -> Result<(), SpiceError> {
+        // `Q c b e [s] model`
+        let mut nodes = Vec::new();
+        let mut i = 1usize;
+        while i < tokens.len() && nodes.len() < 4 {
+            if tokens[i].contains('=') {
+                break;
+            }
+            if nodes.len() == 3 && self.is_model_name(&tokens[i]) {
+                break;
+            }
+            nodes.push(self.node(scope, &tokens[i]));
+            i += 1;
+        }
+        if nodes.len() < 3 || i >= tokens.len() {
+            return Err(SpiceError::Syntax {
+                line,
+                message: "BJT needs collector, base, emitter and a model".into(),
+            });
+        }
+        let model_token = tokens[i].clone();
+        let model = self.lookup_model(line, &model_token)?;
+        let pnp = match model.kind.as_str() {
+            "npn" => false,
+            "pnp" => true,
+            _ => {
+                return Err(SpiceError::UnknownModel {
+                    line,
+                    name: format!("{} (not a BJT model)", model_token),
+                })
+            }
+        };
+        let (mut c, b, mut e) = (nodes[0], nodes[1], nodes[2]);
+        if pnp {
+            std::mem::swap(&mut c, &mut e);
+        }
+        let is = self.model_val(&model, "is", 1e-16);
+        let bf = self.model_val(&model, "bf", 100.0);
+        let br = self.model_val(&model, "br", 1.0);
+        let vt = self.ast_mul(
+            self.model_val(&model, "nf", 1.0),
+            self.ast_num(self.v_thermal),
+        );
+        let cje = self.model_val(&model, "cje", 0.0);
+        let vje = self.model_val(&model, "vje", 0.75);
+        let mje = self.model_val(&model, "mje", 0.33);
+        let cjc = self.model_val(&model, "cjc", 0.0);
+        let vjc = self.model_val(&model, "vjc", 0.75);
+        let mjc = self.model_val(&model, "mjc", 0.33);
+        let tf = self.model_val(&model, "tf", 0.0);
+        let tr = self.model_val(&model, "tr", 0.0);
+        let has_charge = [("cje", &cje), ("cjc", &cjc), ("tf", &tf), ("tr", &tr)]
+            .iter()
+            .any(|(_, v)| v.numeric.map(|n| n != 0.0).unwrap_or(true));
+        if has_charge {
+            self.net
+                .add_bjt_with_cap(
+                    c,
+                    b,
+                    e,
+                    is.into_elem(),
+                    bf.into_elem(),
+                    br.into_elem(),
+                    vt.into_elem(),
+                    cje.into_elem(),
+                    vje.into_elem(),
+                    mje.into_elem(),
+                    cjc.into_elem(),
+                    vjc.into_elem(),
+                    mjc.into_elem(),
+                    tf.into_elem(),
+                    tr.into_elem(),
+                    crate::netlist::ElemValue::Numeric(0.5),
+                )
+                .map_err(|err| SpiceError::Syntax {
+                    line,
+                    message: err.to_string(),
+                })?;
+        } else {
+            self.net
+                .add_bjt_ebers_moll(
+                    c,
+                    b,
+                    e,
+                    is.into_elem(),
+                    bf.into_elem(),
+                    br.into_elem(),
+                    vt.into_elem(),
+                )
+                .map_err(|err| SpiceError::Syntax {
+                    line,
+                    message: err.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn elem_subckt(
+        &mut self,
+        scope: usize,
+        line: usize,
+        tokens: &[String],
+        depth: usize,
+    ) -> Result<(), SpiceError> {
+        if depth >= self.config.max_subckt_depth {
+            return Err(SpiceError::DepthExceeded { line, depth });
+        }
+        // Find where the port list ends: the first `k=v` / `params:` token.
+        let mut cut = tokens.len();
+        let mut i = 1usize;
+        while i < tokens.len() {
+            let lower = tokens[i].to_ascii_lowercase();
+            if lower == "params:" || tokens[i].contains('=') {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        if cut < 2 {
+            return Err(SpiceError::Syntax {
+                line,
+                message: "X element needs at least a subcircuit name".into(),
+            });
+        }
+        let subckt_name = tokens[cut - 1].to_ascii_lowercase();
+        let port_tokens = &tokens[1..cut - 1];
+        let mut port_ids = Vec::with_capacity(port_tokens.len());
+        for token in port_tokens {
+            port_ids.push(self.node(scope, token));
+        }
+        let overrides = split_assignments(&tokens[cut..].join(" "));
+        self.instantiate(
+            scope,
+            line,
+            &subckt_name,
+            &port_ids,
+            &overrides,
+            &tokens[0],
+            depth,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate(
+        &mut self,
+        parent: usize,
+        line: usize,
+        subckt_name: &str,
+        ports: &[NodeId],
+        overrides: &[(String, String)],
+        xname: &str,
+        depth: usize,
+    ) -> Result<(), SpiceError> {
+        let def =
+            self.subckts
+                .get(subckt_name)
+                .cloned()
+                .ok_or_else(|| SpiceError::UnknownSubckt {
+                    line,
+                    name: subckt_name.to_string(),
+                })?;
+        if def.ports.len() != ports.len() {
+            return Err(SpiceError::SubcktPortMismatch {
+                line,
+                name: subckt_name.to_string(),
+                expected: def.ports.len(),
+                got: ports.len(),
+            });
+        }
+        if self.active.iter().any(|n| n == subckt_name) {
+            return Err(SpiceError::SubcktCycle {
+                line,
+                name: subckt_name.to_string(),
+            });
+        }
+        if depth >= self.config.max_subckt_depth {
+            return Err(SpiceError::DepthExceeded {
+                line,
+                depth: depth + 1,
+            });
+        }
+        let parent_prefix = self.scopes[parent].prefix.clone();
+        let prefix = if parent_prefix.is_empty() {
+            xname.to_ascii_lowercase()
+        } else {
+            format!("{parent_prefix}:{}", xname.to_ascii_lowercase())
+        };
+        let mut child = Scope {
+            prefix,
+            params: self.scopes[parent].params.clone(),
+            ..Scope::default()
+        };
+        for (index, port) in def.ports.iter().enumerate() {
+            child.nodes.insert(port.clone(), ports[index]);
+        }
+        self.scopes.push(child);
+        let child_index = self.scopes.len() - 1;
+        self.models.push(HashMap::new());
+        self.active.push(subckt_name.to_string());
+        let result = (|| -> Result<(), SpiceError> {
+            // Formal default parameters, then instance overrides, then body
+            // `.param` statements (all evaluated in the child scope).
+            for (name, value) in &def.defaults {
+                self.bind_param(child_index, name, value, line)?;
+            }
+            for (name, value) in overrides {
+                let numeric = self.eval_value(parent, value, line)?;
+                let live = self.promoted.get(&name.to_ascii_lowercase()).copied();
+                self.scopes[child_index].params.insert(
+                    name.to_ascii_lowercase(),
+                    Binding {
+                        live,
+                        value: numeric,
+                    },
+                );
+                if let Some(sym) = live {
+                    self.defaults.insert(sym.0, numeric);
+                }
+            }
+            for body_line in &def.body {
+                let lower = body_line.text.trim_start().to_ascii_lowercase();
+                if lower.starts_with(".param") {
+                    let rest = body_line.text.trim_start()[".param".len()..].trim();
+                    self.process_params(child_index, body_line.number, rest)?;
+                }
+            }
+            for body_line in &def.body {
+                let lower = body_line.text.trim_start().to_ascii_lowercase();
+                if lower.starts_with(".param") {
+                    continue;
+                }
+                if lower.starts_with(".model") {
+                    self.process_model(child_index, body_line)?;
+                    continue;
+                }
+                if lower.starts_with(".subckt") || lower.starts_with(".ends") {
+                    continue;
+                }
+                if lower.starts_with(".ic") {
+                    let rest = body_line.text.trim_start()[".ic".len()..].trim();
+                    self.parse_ic(child_index, body_line.number, rest);
+                    continue;
+                }
+                let tokens = tokenize(&body_line.text);
+                if tokens.is_empty() {
+                    continue;
+                }
+                if tokens[0].to_ascii_lowercase().starts_with('x') {
+                    self.elem_subckt(child_index, body_line.number, &tokens, depth + 1)?;
+                } else {
+                    self.process_element(child_index, body_line)?;
+                }
+            }
+            Ok(())
+        })();
+        self.active.pop();
+        self.models.pop();
+        self.scopes.pop();
+        result
+    }
+}
+
+// ----------------------------------------------------------------------
+// Expression parser
+// ----------------------------------------------------------------------
+
+const ADD_BP: u8 = 10;
+const MUL_BP: u8 = 20;
+const UNARY_BP: u8 = 30;
+const POW_BP: u8 = 40;
+
+/// An expression together with its statically-known value and whether it
+/// depends on a live (differentiable) parameter.
+#[derive(Clone, Copy, Debug)]
+struct ExprVal {
+    expr: ExprId,
+    numeric: Option<f64>,
+    live: bool,
+    /// Set when the expression is exactly one live parameter symbol, so the
+    /// netlist keeps `ElemValue::Sym` (the differentiable sizing fast path).
+    sym: Option<SymbolId>,
+}
+
+impl ExprVal {
+    fn constant(arena: &Arena, value: f64) -> Self {
+        Self {
+            expr: number_expr(arena, value),
+            numeric: Some(value),
+            live: false,
+            sym: None,
+        }
+    }
+
+    fn live(expr: ExprId, numeric: Option<f64>) -> Self {
+        Self {
+            expr,
+            numeric,
+            live: true,
+            sym: None,
+        }
+    }
+
+    fn symbolic(sym: SymbolId, expr: ExprId, numeric: Option<f64>) -> Self {
+        Self {
+            expr,
+            numeric,
+            live: true,
+            sym: Some(sym),
+        }
+    }
+
+    /// Coerces the value to a netlist element value.
+    fn into_elem(self) -> crate::netlist::ElemValue {
+        if !self.live {
+            if let Some(value) = self.numeric {
+                return crate::netlist::ElemValue::Numeric(value);
+            }
+        }
+        if let Some(sym) = self.sym {
+            return crate::netlist::ElemValue::Sym(sym);
+        }
+        crate::netlist::ElemValue::Expr(self.expr)
+    }
+
+    fn combine(self, arena: &Arena, other: ExprVal, op: u8) -> Self {
+        let rk = RegionKind::Base;
+        let numeric = self.numeric.zip(other.numeric).map(|(x, y)| match op {
+            b'+' => x + y,
+            b'-' => x - y,
+            b'*' => x * y,
+            b'/' => x / y,
+            b'^' => x.powf(y),
+            _ => f64::NAN,
+        });
+        let expr = match op {
+            b'+' => arena.add(rk, &[self.expr, other.expr]),
+            b'-' => arena.sub(rk, self.expr, other.expr),
+            b'*' => arena.mul(rk, &[self.expr, other.expr]),
+            b'/' => {
+                let inv = arena.int(rk, -1);
+                arena.mul(rk, &[self.expr, arena.pow(rk, other.expr, inv)])
+            }
+            b'^' => arena.pow(rk, self.expr, other.expr),
+            _ => self.expr,
+        };
+        Self {
+            expr,
+            numeric,
+            live: self.live || other.live,
+            sym: None,
+        }
+    }
+
+    fn neg(self, arena: &Arena) -> Self {
+        let rk = RegionKind::Base;
+        Self {
+            expr: arena.mul(rk, &[arena.int(rk, -1), self.expr]),
+            numeric: self.numeric.map(|v| -v),
+            live: self.live,
+            sym: None,
+        }
+    }
+}
+
+struct ExprParser<'a> {
+    arena: &'a Arena,
+    scope: &'a Scope,
+    promoted: &'a HashMap<String, SymbolId>,
+    ports: Option<&'a HashMap<(NodeId, NodeId), usize>>,
+    time: Option<SymbolId>,
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl ExprParser<'_> {
+    fn parse_all(&mut self) -> Result<ExprVal, String> {
+        let value = self.parse_bp(0)?;
+        self.skip_ws();
+        if self.pos < self.src.len() {
+            return Err(format!(
+                "unexpected '{}' at offset {}",
+                self.src[self.pos] as char, self.pos
+            ));
+        }
+        Ok(value)
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn parse_bp(&mut self, min_bp: u8) -> Result<ExprVal, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            let Some(op) = self.peek() else { break };
+            let (bp, right) = match op {
+                b'+' | b'-' => (ADD_BP, false),
+                b'*' | b'/' => (MUL_BP, false),
+                b'^' => (POW_BP, true),
+                _ => break,
+            };
+            if bp < min_bp {
+                break;
+            }
+            self.pos += 1;
+            let rhs = self.parse_bp(if right { bp } else { bp + 1 })?;
+            lhs = lhs.combine(self.arena, rhs, op);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<ExprVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_bp(UNARY_BP)
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                Ok(self.parse_bp(UNARY_BP)?.neg(self.arena))
+            }
+            _ => self.parse_atom(),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<ExprVal, String> {
+        self.skip_ws();
+        let Some(byte) = self.peek() else {
+            return Err("unexpected end of expression".into());
+        };
+        if byte == b'(' {
+            self.pos += 1;
+            let value = self.parse_bp(0)?;
+            self.skip_ws();
+            if self.peek() != Some(b')') {
+                return Err("missing ')'".into());
+            }
+            self.pos += 1;
+            return Ok(value);
+        }
+        if byte.is_ascii_digit() || byte == b'.' {
+            return self.parse_number();
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            return self.parse_identifier();
+        }
+        Err(format!("unexpected '{}'", byte as char))
+    }
+
+    fn parse_number(&mut self) -> Result<ExprVal, String> {
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'.' || b == b'+' || b == b'-' {
+                if (b == b'+' || b == b'-')
+                    && self.pos > start
+                    && !(self.src[self.pos - 1] == b'e' || self.src[self.pos - 1] == b'E')
+                {
+                    break;
+                }
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let token = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
+        let value = parse_engineering(token).ok_or_else(|| format!("'{token}' is not a number"))?;
+        Ok(ExprVal::constant(self.arena, value))
+    }
+
+    fn parse_identifier(&mut self) -> Result<ExprVal, String> {
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b':' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let name = std::str::from_utf8(&self.src[start..self.pos])
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.skip_ws();
+        if self.peek() == Some(b'(') {
+            return self.parse_call(&name);
+        }
+        if name == "t" || name == "time" {
+            if let Some(time) = self.time {
+                return Ok(ExprVal::live(
+                    self.arena.intern_sym(RegionKind::Base, time),
+                    None,
+                ));
+            }
+        }
+        if name == "pi" {
+            return Ok(ExprVal::constant(self.arena, std::f64::consts::PI));
+        }
+        if name == "e" {
+            return Ok(ExprVal::constant(self.arena, std::f64::consts::E));
+        }
+        if let Some(binding) = self.scope.params.get(&name) {
+            return Ok(match binding.live {
+                Some(sym) => ExprVal::symbolic(
+                    sym,
+                    self.arena.intern_sym(RegionKind::Base, sym),
+                    binding.value.is_finite().then_some(binding.value),
+                ),
+                None => ExprVal::constant(self.arena, binding.value),
+            });
+        }
+        if let Some(&sym) = self.promoted.get(&name) {
+            return Ok(ExprVal::symbolic(
+                sym,
+                self.arena.intern_sym(RegionKind::Base, sym),
+                self.scope
+                    .params
+                    .get(&name)
+                    .map(|b| b.value)
+                    .filter(|v| v.is_finite()),
+            ));
+        }
+        Err(format!("unknown parameter '{name}'"))
+    }
+
+    fn parse_call(&mut self, name: &str) -> Result<ExprVal, String> {
+        // caller leaves `pos` on '('
+        self.pos += 1;
+        if name == "v" {
+            let ports = self
+                .ports
+                .ok_or_else(|| "V(...) is only valid inside a device expression".to_string())?;
+            let first = self.parse_raw_name()?;
+            self.skip_ws();
+            let second = if self.peek() == Some(b',') {
+                self.pos += 1;
+                self.parse_raw_name()?
+            } else {
+                "0".to_string()
+            };
+            self.skip_ws();
+            if self.peek() != Some(b')') {
+                return Err("missing ')' after V(...)".into());
+            }
+            self.pos += 1;
+            let node = |this: &Self, raw: &str| -> NodeId {
+                if raw == "0" || raw.eq_ignore_ascii_case("gnd") {
+                    GND
+                } else {
+                    this.scope
+                        .nodes
+                        .get(&raw.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(GND)
+                }
+            };
+            let a = node(self, &first);
+            let b = node(self, &second);
+            let (index, sign) = if let Some(&index) = ports.get(&(a, b)) {
+                (index, 1.0)
+            } else if let Some(&index) = ports.get(&(b, a)) {
+                (index, -1.0)
+            } else {
+                return Err(format!("V({first},{second}) was not resolved"));
+            };
+            let sym = self.arena.symbol(&format!("__zym_dc_port_{index}"));
+            let expr = self.arena.intern_sym(RegionKind::Base, sym);
+            let expr = if sign < 0.0 {
+                self.arena.mul(
+                    RegionKind::Base,
+                    &[self.arena.int(RegionKind::Base, -1), expr],
+                )
+            } else {
+                expr
+            };
+            return Ok(ExprVal::live(expr, None));
+        }
+        let arg = self.parse_bp(0)?;
+        self.skip_ws();
+        let second = if self.peek() == Some(b',') {
+            self.pos += 1;
+            Some(self.parse_bp(0)?)
+        } else {
+            None
+        };
+        self.skip_ws();
+        if self.peek() != Some(b')') {
+            return Err(format!("missing ')' after {name}(...)"));
+        }
+        self.pos += 1;
+        let rk = RegionKind::Base;
+        let mut live = arg.live || second.map(|s| s.live).unwrap_or(false);
+        let numeric = match (name, second) {
+            ("pow", Some(y)) => arg.numeric.zip(y.numeric).map(|(x, y)| x.powf(y)),
+            _ => arg.numeric.and_then(|x| {
+                Some(match name {
+                    "exp" => x.exp(),
+                    "ln" | "log" => x.ln(),
+                    "log10" | "lg" => x.log10(),
+                    "sqrt" => x.sqrt(),
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "tan" => x.tan(),
+                    "sinh" => x.sinh(),
+                    "cosh" => x.cosh(),
+                    "tanh" => x.tanh(),
+                    "asin" => x.asin(),
+                    "atan" => x.atan(),
+                    "abs" => x.abs(),
+                    _ => return None,
+                })
+            }),
+        };
+        let expr = match (name, second) {
+            ("exp", _) => self.arena.intern_fun(rk, FunKind::Exp, &[arg.expr]),
+            ("ln" | "log", _) => self.arena.intern_fun(rk, FunKind::Log, &[arg.expr]),
+            ("log10" | "lg", _) => {
+                let ln = self.arena.intern_fun(rk, FunKind::Log, &[arg.expr]);
+                let ten = number_expr(self.arena, 10.0);
+                self.arena
+                    .mul(rk, &[ln, self.arena.pow(rk, ten, self.arena.int(rk, -1))])
+            }
+            ("sqrt", _) => self.arena.intern_fun(rk, FunKind::Sqrt, &[arg.expr]),
+            ("sin", _) => self.arena.intern_fun(rk, FunKind::Sin, &[arg.expr]),
+            ("cos", _) => self.arena.intern_fun(rk, FunKind::Cos, &[arg.expr]),
+            ("tan", _) => self.arena.intern_fun(rk, FunKind::Tan, &[arg.expr]),
+            ("sinh", _) => self.arena.intern_fun(rk, FunKind::Sinh, &[arg.expr]),
+            ("cosh", _) => self.arena.intern_fun(rk, FunKind::Cosh, &[arg.expr]),
+            ("tanh", _) => self.arena.intern_fun(rk, FunKind::Tanh, &[arg.expr]),
+            ("asin", _) => self.arena.intern_fun(rk, FunKind::Asin, &[arg.expr]),
+            ("atan", _) => self.arena.intern_fun(rk, FunKind::Atan, &[arg.expr]),
+            ("abs", _) => self.arena.intern_fun(rk, FunKind::Abs, &[arg.expr]),
+            ("pow", Some(y)) => self.arena.pow(rk, arg.expr, y.expr),
+            _ => return Err(format!("unknown function '{name}'")),
+        };
+        if ![
+            "exp", "ln", "log", "log10", "lg", "sqrt", "sin", "cos", "tan", "sinh", "cosh", "tanh",
+            "asin", "atan", "abs", "pow",
+        ]
+        .contains(&name)
+        {
+            live = true;
+        }
+        Ok(ExprVal {
+            expr,
+            numeric,
+            live,
+            sym: None,
+        })
+    }
+
+    fn parse_raw_name(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err("expected a node name".into());
+        }
+        Ok(std::str::from_utf8(&self.src[start..self.pos])
+            .unwrap_or("")
+            .to_string())
+    }
+}
+
+/// Extracts `V(a)` / `V(a,b)` probe node names from a behavioral source body.
+fn scan_voltage_probes(text: &str) -> Vec<(String, String)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'v' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j] != b')' {
+                    j += 1;
+                }
+                let inner = &text[start..j.min(text.len())];
+                let mut parts = inner.split(',').map(|s| s.trim().to_string());
+                let a = parts.next().unwrap_or_default();
+                let b = parts.next().unwrap_or_else(|| "0".to_string());
+                if !a.is_empty() {
+                    out.push((a, b));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Overflow-safe `exp` (linear continuation above `x = 40`), matching the
+/// device builder so charge and current share one CSE node.
+fn capped_exp(arena: &Arena, x: ExprId) -> ExprId {
+    let rk = RegionKind::Base;
+    let forty = number_expr(arena, 40.0);
+    let delta = 1e-4;
+    let z = arena.sub(rk, x, forty);
+    let root = arena.intern_fun(
+        rk,
+        FunKind::Sqrt,
+        &[arena.add(
+            rk,
+            &[arena.mul(rk, &[z, z]), number_expr(arena, delta * delta)],
+        )],
+    );
+    let half = number_expr(arena, 0.5);
+    let xc = arena.mul(rk, &[half, arena.sub(rk, arena.add(rk, &[x, forty]), root)]);
+    let pos = arena.sub(rk, x, xc);
+    let e = arena.intern_fun(rk, FunKind::Exp, &[xc]);
+    arena.mul(rk, &[e, arena.add(rk, &[ExprId::ONE, pos])])
+}
+
+/// Constant expression with an exact rational fast path.
+fn number_expr(arena: &Arena, value: f64) -> ExprId {
+    if value.is_finite() {
+        if let Some((num, den)) = crate::netlist::rationalize_f64(value) {
+            if num.abs() <= i64::MAX as i128 && den > 0 && den <= i64::MAX as i128 {
+                let approx = num as f64 / den as f64;
+                if (approx - value).abs() <= value.abs().max(1e-300) * 1e-15 {
+                    return arena.rat(RegionKind::Base, num as i64, den as i64);
+                }
+            }
+        }
+    }
+    arena.intern_ext(
+        RegionKind::Base,
+        zym_core::ExtNode::with_aux_u64(zym_core::ExtKind::Float, 0, value.to_bits()),
+        &[],
+    )
+}
+
+fn paren_depth(text: &str) -> i32 {
+    let mut depth = 0i32;
+    for ch in text.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+fn waveform_keyword(lower: &str) -> Option<&'static str> {
+    let open = lower.find('(');
+    let head = open.map(|i| &lower[..i]).unwrap_or(lower).trim();
+    match head {
+        "pulse" => Some("pulse"),
+        "sin" => Some("sin"),
+        "exp" => Some("exp"),
+        "pwl" => Some("pwl"),
+        _ => None,
+    }
+}
