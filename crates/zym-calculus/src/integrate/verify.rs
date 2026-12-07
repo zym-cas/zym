@@ -692,7 +692,7 @@ pub(crate) fn numeric_certify(
     false
 }
 
-fn eval_f64(arena: &Arena, expr: ExprId, var: SymbolId, x: f64) -> Option<f64> {
+pub(crate) fn eval_f64(arena: &Arena, expr: ExprId, var: SymbolId, x: f64) -> Option<f64> {
     eval_f64_depth(arena, expr, var, x, 0)
 }
 
@@ -877,7 +877,8 @@ pub(crate) fn zero_expr(arena: &Arena, expr: ExprId, var: Option<SymbolId>) -> b
     if expr == ExprId::ZERO {
         return true;
     }
-    let mut e = zym_rules::simplify_fast(arena, expr);
+    let mut e = util::combine_powers(arena, expr);
+    e = zym_rules::simplify_fast(arena, e);
     if e == ExprId::ZERO {
         return true;
     }

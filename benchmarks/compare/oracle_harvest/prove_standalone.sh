@@ -243,9 +243,10 @@ docs/perf/batch-c7-differentiable-circuit-2026-12.md
 EOF
 )
 IN_SCOPE_RE='^(benchmarks/compare/oracle_harvest/|crates/zym/tests/corpus_runner\.rs$|crates/zym/tests/corpus_data/)'
-# Batches O1/O2 fix the engine root causes behind the removed xfails, so their
-# engine and regression-test paths are explicitly part of this task's scope.
-BATCH_O1_RE='^(crates/zym-calculus/(src/(limit|series|ratq|sum)\.rs|src/integrate/definite/(mod|periodic)\.rs|tests/batch_o1\.rs)|crates/zym-rules/(src/(algebra|solve|api)\.rs|src/trig/(fu|trigsimp)\.rs|tests/(algebra_tower|rational_algebra|rules_and_fu|solve_o2)\.rs)|benches/(arena_intern|p0_arena_intern)\.rs)$'
+# Batches O1/O2/O3 fix the engine root causes behind the removed xfails, so
+# their engine and regression-test paths are explicitly part of this task's
+# scope.
+BATCH_O1_RE='^(crates/zym-calculus/(src/(limit|series|ratq|sum|util)\.rs|src/integrate/(mod|rational|verify)\.rs|src/integrate/definite/(mod|periodic|beta_gamma)\.rs|tests/batch_o1\.rs)|crates/zym/tests/batch_o3\.rs|crates/zym-core/src/mp/transcendental\.rs|crates/zym-rules/(src/(algebra|solve|api)\.rs|src/trig/(fu|trigsimp)\.rs|tests/(algebra_tower|rational_algebra|rules_and_fu|solve_o2)\.rs)|benches/(arena_intern|p0_arena_intern)\.rs)$'
 IN_SCOPE_COUNT=0
 BATCH_O1_COUNT=0
 FLAGGED_COUNT=0
@@ -256,7 +257,7 @@ while IFS= read -r -d '' entry; do
         printf 'IN-SCOPE      %s\n' "$path"
         IN_SCOPE_COUNT=$((IN_SCOPE_COUNT + 1))
     elif printf '%s\n' "$path" | grep -qE "$BATCH_O1_RE"; then
-        printf 'IN-SCOPE      %s (Batch O1/O2 engine)\n' "$path"
+        printf 'IN-SCOPE      %s (Batch O1/O2/O3 engine)\n' "$path"
         BATCH_O1_COUNT=$((BATCH_O1_COUNT + 1))
     elif printf '%s\n' "$PRE_EXISTING_WIP" | grep -qxF -- "$path"; then
         printf 'FLAG          %s (outside corpus roots; pre-existing Batch 7C adjoint WIP)\n' "$path"
@@ -269,7 +270,7 @@ while IFS= read -r -d '' entry; do
 done < <(git status --porcelain=v1 -z -uall)
 
 if [ "$UNCLASSIFIED_COUNT" -eq 0 ]; then
-    pass "corpus-task changes confined to the allowed roots ($IN_SCOPE_COUNT corpus path(s), $BATCH_O1_COUNT Batch O1/O2 engine path(s)); $FLAGGED_COUNT outside path(s) flagged as pre-existing Batch 7C adjoint WIP"
+    pass "corpus-task changes confined to the allowed roots ($IN_SCOPE_COUNT corpus path(s), $BATCH_O1_COUNT Batch O1/O2/O3 engine path(s)); $FLAGGED_COUNT outside path(s) flagged as pre-existing Batch 7C adjoint WIP"
 else
     fail "$UNCLASSIFIED_COUNT out-of-scope path(s) cannot be attributed to the pre-existing WIP"
 fi

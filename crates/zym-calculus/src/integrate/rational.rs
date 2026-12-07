@@ -3,8 +3,9 @@
 //! Pipeline: exact division, square-free factorisation, Hermite reduction,
 //! real quadratic forms and Rothstein–Trager residues. Irreducible quartic
 //! denominators with no real root are factored over a real quadratic field
-//! (`x^4 + 1 = (x^2 + sqrt(2)x + 1)(x^2 - sqrt(2)x + 1)`), so the closed form
-//! uses only real `log`/`atan` terms.
+//! (`x^4 + 1 = (x^2 + sqrt(2)x + 1)(x^2 - sqrt(2)x + 1)`), and palindromic
+//! quartics are split over `Q(sqrt(B^2 - 4C + 8))` via `u = x + 1/x`, so the
+//! closed form uses only real `log`/`atan` terms.
 
 use zym_core::{Arena, BigArena, Coeff8, ExprId, FunKind, RegionKind, SymbolId};
 
@@ -276,7 +277,21 @@ fn integrate_prime_power(arena: &Arena, a: &Dense, p: &Dense, var_expr: ExprId) 
                 Some(arena.add(k, &[log_term, arena.mul(k, &[coef, l2])]))
             }
         }
-        _ => rothstein_trager(arena, a, p, var_expr),
+        _ => {
+            if let Some(v) = integrate_palindromic_quartic(arena, a, p, var_expr) {
+                let var = zym_core::SymbolId(arena.node(var_expr).payload);
+                let target = util::div(
+                    arena,
+                    RegionKind::Base,
+                    dpoly::dense_to_expr(arena, RegionKind::Base, a, var_expr),
+                    dpoly::dense_to_expr(arena, RegionKind::Base, p, var_expr),
+                );
+                if verify::numeric_certify(arena, target, v, var) {
+                    return Some(v);
+                }
+            }
+            rothstein_trager(arena, a, p, var_expr)
+        }
     }
 }
 
@@ -714,6 +729,301 @@ fn dense_to_qf(poly: &Dense) -> Vec<Qf> {
             b: Coeff8::ZERO,
         })
         .collect()
+}
+
+fn qf_poly_mul(a: &[Qf], b: &[Qf], ctx: &QfCtx<'_>) -> Vec<Qf> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![
+        Qf {
+            a: Coeff8::ZERO,
+            b: Coeff8::ZERO
+        };
+        a.len() + b.len() - 1
+    ];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] = ctx.add(out[i + j], ctx.mul(x, y));
+        }
+    }
+    qf_trim(out, ctx)
+}
+
+fn qf_to_expr(arena: &Arena, v: Qf, sqrt_d: ExprId) -> ExprId {
+    let k = RegionKind::Base;
+    let a = arena.intern_int(k, v.a);
+    if v.b.is_zero(&arena.base_big) {
+        return a;
+    }
+    let b = arena.intern_int(k, v.b);
+    arena.add(k, &[a, arena.mul(k, &[b, sqrt_d])])
+}
+
+fn qf_to_f64(v: Qf, field: Coeff8, big: &BigArena) -> Option<f64> {
+    let (an, ad) = util::coeff_rat(big, v.a)?;
+    let (bn, bd) = util::coeff_rat(big, v.b)?;
+    let (dn, dd) = util::coeff_rat(big, field)?;
+    let root = (dn as f64 / dd as f64).sqrt();
+    Some(an as f64 / ad as f64 + (bn as f64 / bd as f64) * root)
+}
+
+/// Integrates `(u x + v)/(x^2 + p x + q)` over `Q(sqrt(field))`, returning
+/// the real log/atan form.
+fn integrate_qf_quadratic(
+    arena: &Arena,
+    p: &[Qf],
+    q: &[Qf],
+    ctx: &QfCtx<'_>,
+    sqrt_field: ExprId,
+    var_expr: ExprId,
+) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    if q.len() != 3 || p.len() > 2 {
+        return None;
+    }
+    let big = ctx.big;
+    let zero = Qf {
+        a: Coeff8::ZERO,
+        b: Coeff8::ZERO,
+    };
+    let u = p.get(1).copied().unwrap_or(zero);
+    let v = p.first().copied().unwrap_or(zero);
+    let pcoef = q[1];
+    let q0 = q[0];
+    let four = Qf {
+        a: Coeff8::from_i128(4, big),
+        b: Coeff8::ZERO,
+    };
+    let delta = ctx.sub(ctx.mul(pcoef, pcoef), ctx.mul(four, q0));
+    if ctx.is_zero(delta) {
+        return None;
+    }
+    // Real quadratic factor: sign from the high-precision coefficient values.
+    let delta_f = qf_to_f64(delta, ctx.d, big)?;
+    if delta_f.abs() < 1e-12 {
+        return None;
+    }
+    let p_expr = qf_to_expr(arena, pcoef, sqrt_field);
+    let q0_expr = qf_to_expr(arena, q0, sqrt_field);
+    let x2 = arena.pow(k, var_expr, arena.int(k, 2));
+    let quad = arena.add(k, &[x2, arena.mul(k, &[p_expr, var_expr]), q0_expr]);
+    let log_coeff = ctx.mul(
+        u,
+        Qf {
+            a: Coeff8::ONE.div(Coeff8::from_i128(2, big), big)?,
+            b: Coeff8::ZERO,
+        },
+    );
+    let log_term = arena.mul(
+        k,
+        &[
+            qf_to_expr(arena, log_coeff, sqrt_field),
+            arena.fun(k, FunKind::Log, &[quad]),
+        ],
+    );
+    let two_x = arena.mul(k, &[arena.int(k, 2), var_expr]);
+    let lin = arena.add(k, &[two_x, p_expr]);
+    let rest = ctx.sub(
+        v,
+        ctx.mul(
+            ctx.mul(u, pcoef),
+            Qf {
+                a: Coeff8::ONE.div(Coeff8::from_i128(2, big), big)?,
+                b: Coeff8::ZERO,
+            },
+        ),
+    );
+    let res = if delta_f < 0.0 {
+        let neg_delta = qf_to_expr(arena, ctx.sub(zero, delta), sqrt_field);
+        let root = arena.fun(k, FunKind::Sqrt, &[neg_delta]);
+        let arg = util::div(arena, k, lin, root);
+        let at = arena.fun(k, FunKind::Atan, &[arg]);
+        let coef = util::div(
+            arena,
+            k,
+            arena.mul(k, &[arena.int(k, 2), qf_to_expr(arena, rest, sqrt_field)]),
+            root,
+        );
+        arena.mul(k, &[coef, at])
+    } else {
+        let delta_expr = qf_to_expr(arena, delta, sqrt_field);
+        let root = arena.fun(k, FunKind::Sqrt, &[delta_expr]);
+        let num = arena.sub(k, lin, root);
+        let den = arena.add(k, &[lin, root]);
+        let ratio = util::div(arena, k, num, den);
+        let lg = arena.fun(k, FunKind::Log, &[ratio]);
+        util::div(
+            arena,
+            k,
+            arena.mul(k, &[qf_to_expr(arena, rest, sqrt_field), lg]),
+            root,
+        )
+    };
+    Some(arena.add(k, &[log_term, res]))
+}
+
+/// Real integration of a palindromic quartic
+/// `x^4 + B x^3 + C x^2 + B x + 1` via `u = x + 1/x`:
+/// `(x^2 - u1 x + 1)(x^2 - u2 x + 1)` with
+/// `u1,u2 = (-B +/- sqrt(B^2 - 4C + 8))/2`, then CRT partial fractions over
+/// `Q(sqrt(B^2 - 4C + 8))`.
+fn integrate_palindromic_quartic(
+    arena: &Arena,
+    a_poly: &Dense,
+    d_poly: &Dense,
+    var_expr: ExprId,
+) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    let big = &arena.base_big;
+    if d_poly.len() != 5 || a_poly.len() > 5 {
+        return None;
+    }
+    let a4 = d_poly[4];
+    let inv4 = Coeff8::ONE.div(a4, big)?;
+    let b = d_poly[3].mul(inv4, big);
+    let c2 = d_poly[2].mul(inv4, big);
+    let b1 = d_poly[1].mul(inv4, big);
+    let c0 = d_poly[0].mul(inv4, big);
+    if !b.content_eq(b1, big) || !c0.content_eq(Coeff8::ONE, big) {
+        return None;
+    }
+    // disc = B^2 - 4(C-2)
+    let disc = b.mul(b, big).sub(
+        Coeff8::from_i128(4, big).mul(c2.sub(Coeff8::from_i128(2, big), big), big),
+        big,
+    );
+    if disc.is_zero(big) {
+        return None;
+    }
+    let (dn, _dd) = util::coeff_rat(big, disc)?;
+    if dn <= 0 {
+        return None;
+    }
+    let sqrt_field = arena.fun(k, FunKind::Sqrt, &[arena.intern_int(k, disc)]);
+    let ctx = QfCtx { big, d: disc };
+    let half = Coeff8::ONE.div(Coeff8::from_i128(2, big), big)?;
+    let neg_half_b = Qf {
+        a: b.neg(big).mul(half, big),
+        b: Coeff8::ZERO,
+    };
+    let u1 = Qf {
+        a: neg_half_b.a,
+        b: half,
+    };
+    let u2 = Qf {
+        a: neg_half_b.a,
+        b: half.neg(big),
+    };
+    let one = Qf {
+        a: Coeff8::ONE,
+        b: Coeff8::ZERO,
+    };
+    let q1 = vec![
+        one,
+        ctx.sub(
+            Qf {
+                a: Coeff8::ZERO,
+                b: Coeff8::ZERO,
+            },
+            u1,
+        ),
+        one,
+    ];
+    let q2 = vec![
+        one,
+        ctx.sub(
+            Qf {
+                a: Coeff8::ZERO,
+                b: Coeff8::ZERO,
+            },
+            u2,
+        ),
+        one,
+    ];
+    // Numerical sanity: q1*q2 must reproduce the monic quartic.
+    let prod = qf_poly_mul(&q1, &q2, &ctx);
+    let target = [Coeff8::ONE, b, c2, b, Coeff8::ONE];
+    if prod.len() != 5 {
+        return None;
+    }
+    for (idx, &want) in target.iter().enumerate() {
+        let d = ctx.sub(
+            prod[idx],
+            Qf {
+                a: want,
+                b: Coeff8::ZERO,
+            },
+        );
+        if !ctx.is_zero(d) {
+            return None;
+        }
+    }
+    let a_qf = dense_to_qf(a_poly);
+    // Exact 4x4 solve for A = P1 q2 + P2 q1 over Q(sqrt(disc)).
+    // Columns are (a1, b1, a2, b2) for P1 = a1 x + b1, P2 = a2 x + b2.
+    let zero = Qf {
+        a: Coeff8::ZERO,
+        b: Coeff8::ZERO,
+    };
+    let xq2 = [zero, q2[0], q2[1], q2[2]];
+    let q2c = [q2[0], q2[1], q2[2], zero];
+    let xq1 = [zero, q1[0], q1[1], q1[2]];
+    let q1c = [q1[0], q1[1], q1[2], zero];
+    let columns = [xq2, q2c, xq1, q1c];
+    let mut m = [[zero; 4]; 4];
+    for row in 0..4 {
+        for col in 0..4 {
+            m[row][col] = columns[col][row];
+        }
+    }
+    let mut rhs = [zero; 4];
+    for (row, slot) in rhs.iter_mut().enumerate() {
+        *slot = a_qf.get(row).copied().unwrap_or(zero);
+    }
+    for col in 0..4 {
+        let Some(pivot) = (col..4).find(|&r| !ctx.is_zero(m[r][col])) else {
+            return None;
+        };
+        if pivot != col {
+            m.swap(pivot, col);
+            rhs.swap(pivot, col);
+        }
+        let inv = ctx.inv(m[col][col])?;
+        for j in col..4 {
+            m[col][j] = ctx.mul(m[col][j], inv);
+        }
+        rhs[col] = ctx.mul(rhs[col], inv);
+        for r in 0..4 {
+            if r == col || ctx.is_zero(m[r][col]) {
+                continue;
+            }
+            let factor = m[r][col];
+            for j in col..4 {
+                let sub = ctx.mul(factor, m[col][j]);
+                m[r][j] = ctx.sub(m[r][j], sub);
+            }
+            let sub = ctx.mul(factor, rhs[col]);
+            rhs[r] = ctx.sub(rhs[r], sub);
+        }
+    }
+    // Verify the solution on every coefficient of the quartic.
+    for row in 0..4 {
+        let mut acc = zero;
+        for col in 0..4 {
+            acc = ctx.add(acc, ctx.mul(columns[col][row], rhs[col]));
+        }
+        if !ctx.is_zero(ctx.sub(acc, a_qf.get(row).copied().unwrap_or(zero))) {
+            return None;
+        }
+    }
+    let p1 = qf_trim(vec![rhs[1], rhs[0]], &ctx);
+    let p2 = qf_trim(vec![rhs[3], rhs[2]], &ctx);
+    let first = integrate_qf_quadratic(arena, &p1, &q1, &ctx, sqrt_field, var_expr);
+    let second = integrate_qf_quadratic(arena, &p2, &q2, &ctx, sqrt_field, var_expr);
+    let first = first?;
+    let second = second?;
+    Some(arena.add(k, &[first, second]))
 }
 
 /// Conjugate-pair contribution of a quadratic Rothstein–Trager factor.
