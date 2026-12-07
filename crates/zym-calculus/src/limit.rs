@@ -1,6 +1,8 @@
-//! Directional and two-sided limits: direct extended-real evaluation, exact
-//! series leading terms (including logarithmic terms), Gruntz mrv rewriting at
-//! infinity, and a bounded L'Hôpital fallback.
+//! Directional and two-sided limits: direct extended-real evaluation and
+//! exact-constant folding, O(|DAG|) continuous-function composition, the
+//! bounded-oscillation squeeze, exact series leading terms (including
+//! logarithmic terms), Gruntz mrv rewriting at infinity, and a bounded
+//! L'Hôpital fallback.
 //!
 //! Every undetermined case returns `None` internally, which the public
 //! [`limit`] turns into an inert `ExtKind::Limit` node. A sign is never
@@ -125,24 +127,12 @@ pub fn limit(arena: &Arena, expr: ExprId, var: SymbolId, point: ExprId, dir: Dir
     let local_var = local.symbols.intern(arena.symbols.name(var));
     match limit_local(&local, local_expr, local_var, local_point, dir, 0) {
         Some(v) => arena
-            .copy_expr_from(&local, normalise_e(&local, v), RegionKind::Base)
+            .copy_expr_from(&local, util::fold_exact_values(&local, v), RegionKind::Base)
             .unwrap_or_else(|| {
                 crate::inert::inert_limit(arena, RegionKind::Base, expr, var, point, dir)
             }),
         None => crate::inert::inert_limit(arena, RegionKind::Base, expr, var, point, dir),
     }
-}
-
-/// `exp(1)` is the canonical scalar for `e`; normalise it so callers see the
-/// constant leaf.
-fn normalise_e(arena: &Arena, v: ExprId) -> ExprId {
-    if arena.fun_kind(v) == Some(FunKind::Exp) {
-        let ch = arena.children_of(v);
-        if ch.len() == 1 && ch[0] == ExprId::ONE {
-            return arena.const_in_region(RegionKind::Base, ConstId::E);
-        }
-    }
-    v
 }
 
 fn limit_local(
@@ -165,15 +155,67 @@ fn limit_local(
     if util::is_nan(arena, point) || !util::free_of(arena, point, var) {
         return None;
     }
+    // Additive splitting: when every summand has a finite limit, the limit of
+    // the sum is their sum. A divergent child aborts the split so genuine
+    // infinity cancellation still reaches the series/mrv engines.
+    if arena.op(expr) == Op::Add {
+        let children = arena.children_of(expr);
+        let mut vals: Vec<ExprId> = Vec::with_capacity(children.len());
+        let mut all = true;
+        for &c in children {
+            match limit_local(arena, c, var, point, dir, depth + 1) {
+                Some(v) if util::infinity_sign(arena, v).is_none() && !util::is_nan(arena, v) => {
+                    vals.push(v)
+                }
+                _ => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            return Some(zym_rules::simplify_fast(
+                arena,
+                arena.add(RegionKind::Base, &vals),
+            ));
+        }
+    }
+    // Multiplicative splitting: when every factor has a finite limit the
+    // product limit is the product. An infinite or undecided factor aborts so
+    // indeterminate products still reach the series engines.
+    if arena.op(expr) == Op::Mul {
+        let factors = arena.children_of(expr);
+        let mut vals: Vec<ExprId> = Vec::with_capacity(factors.len());
+        let mut all = true;
+        for &f in factors {
+            match limit_local(arena, f, var, point, dir, depth + 1) {
+                Some(v) if util::infinity_sign(arena, v).is_none() && !util::is_nan(arena, v) => {
+                    vals.push(v)
+                }
+                _ => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            return Some(zym_rules::simplify_fast(
+                arena,
+                arena.mul(RegionKind::Base, &vals),
+            ));
+        }
+    }
     // Continuity fast path: a limit of `exp(f)` is `exp(limit(f))`, with the
-    // two extended-real boundaries. This solves `(1 + 1/x)^x` once the power
-    // rewrite exposes `exp(x*log(1 + 1/x))` without ever expanding exp itself.
+    // two extended-real boundaries. The elementary unary functions are
+    // continuous on their real domains, so `asin(sin(x)/x) -> asin(1)` is
+    // resolved without expanding a composite series.
     if arena.op(expr) == Op::Fun {
         let args = arena.children_of(expr);
         if args.len() == 1 {
             if let Some(kind) = arena.fun_kind(expr) {
                 let arg = args[0];
                 if let Some(inner) = limit_local(arena, arg, var, point, dir, depth + 1) {
+                    let inner = util::fold_exact_values(arena, inner);
                     match kind {
                         FunKind::Exp => {
                             return match util::infinity_sign(arena, inner) {
@@ -190,8 +232,33 @@ fn limit_local(
                                 if dir == Direction::Right {
                                     return Some(inf(arena, -1));
                                 }
-                            } else if arena.ask(inner, zym_core::Predicate::Positive).is_true() {
+                            } else if sign_of(arena, inner) == Some(1) {
                                 return Some(arena.fun(RegionKind::Base, FunKind::Log, &[inner]));
+                            }
+                        }
+                        FunKind::Sin
+                        | FunKind::Cos
+                        | FunKind::Atan
+                        | FunKind::Sinh
+                        | FunKind::Cosh
+                        | FunKind::Tanh
+                        | FunKind::Asin
+                        | FunKind::Sqrt => {
+                            let finite = util::infinity_sign(arena, inner).is_none()
+                                && !util::is_nan(arena, inner);
+                            let in_domain = match kind {
+                                FunKind::Sqrt => {
+                                    util::is_numeric_zero(arena, inner)
+                                        || arena
+                                            .ask(inner, zym_core::Predicate::NonNegative)
+                                            .is_true()
+                                }
+                                FunKind::Asin => util::rational(arena, inner)
+                                    .is_some_and(|(n, d)| d > 0 && -d <= n && n <= d),
+                                _ => true,
+                            };
+                            if finite && in_domain {
+                                return Some(arena.fun(RegionKind::Base, kind, &[inner]));
                             }
                         }
                         _ => {}
@@ -719,6 +786,26 @@ fn limit_finite(
     // denominator factor vanishes at the point: the series engine resolves
     // that removable singularity exactly.
     let substituted = util::subs_symbol(arena, RegionKind::Base, expr, var, point);
+    // A substitution that eliminated the variable and evaluates without a
+    // pole is the continuous value; this covers `atan(-1)`, `log(sqrt(2)/2)`
+    // and the algebraic endpoints of rational antiderivatives without asking
+    // the series engine to expand a constant.
+    if util::free_of(arena, substituted, var)
+        && !util::is_nan(arena, substituted)
+        && util::infinity_sign(arena, substituted).is_none()
+    {
+        let (_, den) = util::split_fraction(arena, expr);
+        let den_at = util::fold_exact_values(
+            arena,
+            util::subs_symbol(arena, RegionKind::Base, den, var, point),
+        );
+        if !util::is_numeric_zero(arena, den_at)
+            && !util::is_nan(arena, den_at)
+            && crate::integrate::verify::eval_f64(arena, substituted, var, 0.0).is_some()
+        {
+            return Some(util::fold_exact_values(arena, substituted));
+        }
+    }
     let direct = fold_val(arena, substituted, var, Val::Fin(point), side);
     if let Some(v) = direct.into_expr(arena) {
         let suspicious =
@@ -740,7 +827,16 @@ fn limit_finite(
         let Ok((terms, _, log_sym)) = res else {
             continue;
         };
-        let Some(&(e, c)) = terms.first() else {
+        let mut chosen: Option<(Coeff8, ExprId)> = None;
+        for &(e, c) in &terms {
+            let c = util::fold_exact_values(arena, c);
+            if util::is_numeric_zero(arena, c) {
+                continue;
+            }
+            chosen = Some((e, c));
+            break;
+        }
+        let Some((e, c)) = chosen else {
             return Some(ExprId::ZERO);
         };
         return apply_leading_term(arena, var, c, e, log_sym, false, depth);
@@ -786,6 +882,488 @@ fn rational_leading_limit(
     }
 }
 
+/// True when `expr` contains no explicit imaginary constant; enough for the
+/// bounded-oscillation squeeze, where only real arguments give `[-1, 1]`.
+fn is_real_valued(arena: &Arena, expr: ExprId) -> bool {
+    // O(1) rejection: an explicit complex leaf anywhere in the subtree.
+    if arena.meta(expr).feat_mask & zym_core::FeatFlags::HAS_COMPLEX != 0 {
+        return false;
+    }
+    let mut stack = vec![expr];
+    let mut seen: FxHashMap<ExprId, ()> = FxHashMap::default();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id, ()).is_some() {
+            continue;
+        }
+        if arena.const_id(id) == Some(ConstId::I) {
+            return false;
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    true
+}
+
+/// `sin`, `cos`, `atan`, `tanh` (and non-negative powers of them) are bounded
+/// on the real line.
+fn bounded_factor(arena: &Arena, f: ExprId, var: SymbolId) -> bool {
+    if let Some(kind) = arena.fun_kind(f) {
+        let ch = arena.children_of(f);
+        return ch.len() == 1
+            && matches!(
+                kind,
+                FunKind::Sin | FunKind::Cos | FunKind::Atan | FunKind::Tanh
+            )
+            && is_real_valued(arena, ch[0]);
+    }
+    if arena.op(f) == Op::Pow {
+        let ch = arena.children_of(f);
+        if ch.len() == 2 {
+            if let Some((n, d)) = util::rational(arena, ch[1]) {
+                if n > 0 && d > 0 {
+                    return bounded_factor(arena, ch[0], var);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `bounded(x) * rest(x)` with `rest -> 0` has limit zero.
+fn bounded_times_zero(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    depth: usize,
+) -> Option<ExprId> {
+    if arena.op(expr) != Op::Mul {
+        return None;
+    }
+    // `feat_mask` is maintained per node, so the whole-DAG probe is O(1):
+    // no bounded oscillation atom means no squeeze.
+    let mask = arena.meta(expr).feat_mask;
+    let bounded_mask = zym_core::FeatFlags::HAS_SIN
+        | zym_core::FeatFlags::HAS_COS
+        | zym_core::FeatFlags::HAS_ATAN
+        | zym_core::FeatFlags::HAS_TANH;
+    if mask & bounded_mask == 0 {
+        return None;
+    }
+    let factors = arena.children_of(expr);
+    if factors.len() < 2 {
+        return None;
+    }
+    let mut rest: Vec<ExprId> = Vec::with_capacity(factors.len());
+    let mut has_bounded = false;
+    for &f in factors {
+        if bounded_factor(arena, f, var) {
+            has_bounded = true;
+        } else {
+            rest.push(f);
+        }
+    }
+    if !has_bounded || rest.is_empty() {
+        return None;
+    }
+    let rest = arena.mul(RegionKind::Base, &rest);
+    let v = limit_local(arena, rest, var, point, Direction::Right, depth + 1)?;
+    if util::is_numeric_zero(arena, v) {
+        Some(ExprId::ZERO)
+    } else {
+        None
+    }
+}
+
+/// `log(A + b exp(u)) = u + log(A exp(-u) + b)` when `u -> +oo`.
+fn rewrite_log_exp_dominant(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> ExprId {
+    let k = RegionKind::Base;
+    let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let mut kids: Vec<ExprId> = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for &c in children {
+            let nc = memo.get(&c).copied().unwrap_or(c);
+            changed |= nc != c;
+            kids.push(nc);
+        }
+        let node = if changed {
+            zym_rules::rebuild_node(arena, k, id, &kids)
+        } else {
+            id
+        };
+        let out = if arena.fun_kind(node) == Some(FunKind::Log) && kids.len() == 1 {
+            dominant_log_rewrite(arena, kids[0], var, depth).unwrap_or(node)
+        } else {
+            node
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+fn dominant_log_rewrite(arena: &Arena, arg: ExprId, var: SymbolId, depth: usize) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    if arena.op(arg) != Op::Add {
+        return None;
+    }
+    let mut exp_term: Option<(ExprId, (i128, i128))> = None; // (u, b)
+    let mut others: Vec<ExprId> = Vec::new();
+    for &t in arena.children_of(arg) {
+        let (mut coeff, mut exp_arg) = ((1i128, 1i128), None);
+        let factors: Vec<ExprId> = if arena.op(t) == Op::Mul {
+            arena.children_of(t).to_vec()
+        } else {
+            vec![t]
+        };
+        for f in factors {
+            if arena.fun_kind(f) == Some(FunKind::Exp) {
+                let ch = arena.children_of(f);
+                if ch.len() != 1 || exp_arg.is_some() {
+                    return None;
+                }
+                exp_arg = Some(ch[0]);
+                continue;
+            }
+            coeff = util::rat_mul_pair(coeff, util::rational(arena, f)?)?;
+        }
+        match exp_arg {
+            Some(u) if !util::free_of(arena, u, var) => {
+                if exp_term.is_some() || coeff.0 <= 0 {
+                    return None;
+                }
+                exp_term = Some((u, coeff));
+            }
+            _ => {
+                if !util::free_of(arena, t, var) {
+                    return None;
+                }
+                others.push(t);
+            }
+        }
+    }
+    let (u, b) = exp_term?;
+    let inf = arena.const_in_region(k, ConstId::Infinity);
+    let lu = limit_local(arena, u, var, inf, Direction::Right, depth + 1)?;
+    if util::infinity_sign(arena, lu) != Some(1) {
+        return None;
+    }
+    let neg_u = arena.neg(k, u);
+    let exp_neg = arena.fun(k, FunKind::Exp, &[neg_u]);
+    let b_expr = util::build_rat(arena, k, b.0, b.1);
+    let inner = if others.is_empty() {
+        b_expr
+    } else {
+        let a = arena.add(k, &others);
+        let scaled = arena.mul(k, &[a, exp_neg]);
+        arena.add(k, &[scaled, b_expr])
+    };
+    let log = arena.fun(k, FunKind::Log, &[inner]);
+    Some(arena.add(k, &[u, log]))
+}
+
+/// `log(c_d x^d + ...) = d log(x) + log(c_d) + log(1 + lower/(c_d x^d))`
+/// for a polynomial argument with positive leading coefficient.
+fn rewrite_log_shift(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
+    let k = RegionKind::Base;
+    let big = &arena.base_big;
+    let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let mut kids: Vec<ExprId> = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for &c in children {
+            let nc = memo.get(&c).copied().unwrap_or(c);
+            changed |= nc != c;
+            kids.push(nc);
+        }
+        let node = if changed {
+            zym_rules::rebuild_node(arena, k, id, &kids)
+        } else {
+            id
+        };
+        let out = if arena.fun_kind(node) == Some(FunKind::Log) && kids.len() == 1 {
+            log_shift_one(arena, kids[0], var, big).unwrap_or(node)
+        } else {
+            node
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+fn log_shift_one(
+    arena: &Arena,
+    arg: ExprId,
+    var: SymbolId,
+    big: &zym_core::BigArena,
+) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    let dense = crate::dpoly::expr_to_dense(arena, arg, var)?;
+    let d = dense.len().checked_sub(1)?;
+    if d == 0 {
+        return None;
+    }
+    let (ln, ld) = util::coeff_rat(big, *dense.last()?)?;
+    if ln <= 0 || ld <= 0 {
+        return None;
+    }
+    if dense[..d].iter().all(|c| c.is_zero(big)) {
+        return None;
+    }
+    let x = arena.intern_sym(k, var);
+    let mut v_terms: Vec<ExprId> = vec![ExprId::ONE];
+    for (i, &c) in dense.iter().enumerate().take(d) {
+        if c.is_zero(big) {
+            continue;
+        }
+        let (cn, cd) = util::coeff_rat(big, c)?;
+        // c / lead = (cn ld) / (cd ln)
+        let ratio = util::build_rat(arena, k, cn.checked_mul(ld)?, cd.checked_mul(ln)?);
+        let power = arena.pow(k, x, arena.int(k, i as i64 - d as i64));
+        v_terms.push(arena.mul(k, &[ratio, power]));
+    }
+    let v = arena.add(k, &v_terms);
+    let mut terms: Vec<ExprId> = Vec::with_capacity(3);
+    if d > 0 {
+        let log_x = arena.fun(k, FunKind::Log, &[x]);
+        terms.push(arena.mul(k, &[arena.int(k, d as i64), log_x]));
+    }
+    if (ln, ld) != (1, 1) {
+        terms.push(arena.fun(k, FunKind::Log, &[util::build_rat(arena, k, ln, ld)]));
+    }
+    terms.push(arena.fun(k, FunKind::Log, &[v]));
+    Some(arena.add(k, &terms))
+}
+
+fn rat_sign(x: (i128, i128)) -> Option<i8> {
+    if x.1 == 0 {
+        return None;
+    }
+    let v = x.0.checked_mul(x.1.signum())?;
+    Some(if v > 0 {
+        1
+    } else if v < 0 {
+        -1
+    } else {
+        0
+    })
+}
+
+/// Parses `1 + c x^(-k)` with rational `c` and `k > 0`.
+fn parse_delta_arg(
+    arena: &Arena,
+    arg: ExprId,
+    var: SymbolId,
+) -> Option<((i128, i128), (i128, i128))> {
+    if arena.op(arg) != Op::Add || arena.children_of(arg).len() != 2 {
+        return None;
+    }
+    let mut one_seen = false;
+    let mut rest = ExprId::ZERO;
+    for &c in arena.children_of(arg) {
+        if util::is_numeric_one(arena, c) {
+            one_seen = true;
+        } else {
+            rest = c;
+        }
+    }
+    if !one_seen {
+        return None;
+    }
+    let mut coeff = (1i128, 1i128);
+    let mut power: Option<(i128, i128)> = None;
+    let factors: Vec<ExprId> = if arena.op(rest) == Op::Mul {
+        arena.children_of(rest).to_vec()
+    } else {
+        vec![rest]
+    };
+    let var_expr = arena.intern_sym(RegionKind::Base, var);
+    for f in factors {
+        if util::free_of(arena, f, var) {
+            coeff = util::rat_mul_pair(coeff, util::rational(arena, f)?)?;
+            continue;
+        }
+        if arena.op(f) == Op::Pow {
+            let ch = arena.children_of(f);
+            if ch.len() == 2 && ch[0] == var_expr {
+                let e = util::rational(arena, ch[1])?;
+                if e.0 < 0 && power.is_none() {
+                    power = Some((-e.0, e.1));
+                    continue;
+                }
+            }
+        }
+        return None;
+    }
+    let k = power?;
+    if coeff.0 == 0 {
+        return None;
+    }
+    Some((coeff, k))
+}
+
+struct LogMono {
+    coeff: (i128, i128),
+    x: (i128, i128),
+    lx: (i128, i128),
+    /// `(c, k, d)` for `log(1 + c x^-k)^d`.
+    deltas: Vec<((i128, i128), (i128, i128), (i128, i128))>,
+}
+
+fn parse_log_mono(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<LogMono> {
+    let k = RegionKind::Base;
+    let var_expr = arena.intern_sym(k, var);
+    let mut mono = LogMono {
+        coeff: (1, 1),
+        x: (0, 1),
+        lx: (0, 1),
+        deltas: Vec::new(),
+    };
+    let factors: Vec<ExprId> = if arena.op(expr) == Op::Mul {
+        arena.children_of(expr).to_vec()
+    } else {
+        vec![expr]
+    };
+    for f in factors {
+        if util::free_of(arena, f, var) {
+            mono.coeff = util::rat_mul_pair(mono.coeff, util::rational(arena, f)?)?;
+            continue;
+        }
+        if f == var_expr {
+            mono.x = util::rat_add_pair(mono.x, (1, 1))?;
+            continue;
+        }
+        if arena.op(f) == Op::Pow {
+            let ch = arena.children_of(f);
+            if ch.len() != 2 {
+                return None;
+            }
+            let e = util::rational(arena, ch[1])?;
+            if ch[0] == var_expr {
+                mono.x = util::rat_add_pair(mono.x, e)?;
+                continue;
+            }
+            if let Some(c) = util::rational(arena, ch[0]) {
+                mono.coeff = util::rat_mul_pair(mono.coeff, util::rat_pow_pair(c, e)?)?;
+                continue;
+            }
+            if arena.fun_kind(ch[0]) == Some(FunKind::Log) {
+                let inner = arena.children_of(ch[0]);
+                if inner.len() != 1 {
+                    return None;
+                }
+                if inner[0] == var_expr {
+                    mono.lx = util::rat_add_pair(mono.lx, e)?;
+                } else {
+                    let (c, kk) = parse_delta_arg(arena, inner[0], var)?;
+                    mono.deltas.push((c, kk, e));
+                }
+                continue;
+            }
+            return None;
+        }
+        if arena.fun_kind(f) == Some(FunKind::Log) {
+            let inner = arena.children_of(f);
+            if inner.len() != 1 {
+                return None;
+            }
+            if inner[0] == var_expr {
+                mono.lx = util::rat_add_pair(mono.lx, (1, 1))?;
+            } else {
+                let (c, kk) = parse_delta_arg(arena, inner[0], var)?;
+                mono.deltas.push((c, kk, (1, 1)));
+            }
+            continue;
+        }
+        return None;
+    }
+    Some(mono)
+}
+
+/// Leading growth of a sum of monomials in `x`, `log(x)` and
+/// `log(1 + c x^-k)`. Each delta contributes its leading `c x^-k`, so the
+/// classification is exact whenever the net power of `x` is non-zero, or when
+/// the only remaining growth is a power of `log(x)`.
+fn log_monomial_limit(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    let big = &arena.base_big;
+    let terms: Vec<ExprId> = if arena.op(expr) == Op::Add {
+        arena.children_of(expr).to_vec()
+    } else {
+        vec![expr]
+    };
+    let mut finite = Coeff8::ZERO;
+    let mut inf_sign: Option<i8> = None;
+    for term in terms {
+        let mono = parse_log_mono(arena, term, var)?;
+        let mut xexp = mono.x;
+        let mut pref = mono.coeff;
+        for &(c, kk, d) in &mono.deltas {
+            let cd = util::rat_pow_pair(c, d)?;
+            pref = util::rat_mul_pair(pref, cd)?;
+            let kd = util::rat_mul_pair(kk, d)?;
+            xexp = util::rat_add_pair(xexp, (-kd.0, kd.1))?;
+        }
+        match rat_sign(xexp)? {
+            -1 => continue,
+            1 => {
+                let s = rat_sign(pref)?;
+                if s == 0 {
+                    continue;
+                }
+                match inf_sign {
+                    None => inf_sign = Some(s),
+                    Some(prev) if prev == s => {}
+                    _ => return None,
+                }
+            }
+            _ => match rat_sign(mono.lx)? {
+                -1 => continue,
+                1 => {
+                    let s = rat_sign(pref)?;
+                    if s == 0 {
+                        continue;
+                    }
+                    match inf_sign {
+                        None => inf_sign = Some(s),
+                        Some(prev) if prev == s => {}
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    let c = util::coeff_from_rat(big, pref.0, pref.1)?;
+                    finite = finite.add(c, big);
+                }
+            },
+        }
+    }
+    Some(match inf_sign {
+        Some(s) => inf(arena, s),
+        None => arena.intern_int(k, finite),
+    })
+}
+
 fn limit_at_infinity(
     arena: &Arena,
     expr: ExprId,
@@ -811,6 +1389,30 @@ fn limit_at_infinity(
     // entering the series or Gruntz machinery.
     if let Some(value) = rational_limit_at_infinity(arena, expr, var, pval) {
         return Some(value);
+    }
+    // Bounded oscillation times a vanishing factor: `sin(x)/x -> 0` without
+    // any series or Gruntz expansion.
+    let at = match pval {
+        Val::PosInf => inf(arena, 1),
+        Val::NegInf => inf(arena, -1),
+        _ => return None,
+    };
+    if let Some(value) = bounded_times_zero(arena, expr, var, at, depth) {
+        return Some(value);
+    }
+    if pval == Val::PosInf {
+        // `log(A + b exp(u)) = u + log(A exp(-u) + b)` with `u -> +oo`, so a
+        // canceling `x - log(1 + exp(x))` reduces to `-log(1 + exp(-x))`.
+        let rewritten = rewrite_log_exp_dominant(arena, expr, var, depth);
+        if rewritten != expr {
+            return limit_local(arena, rewritten, var, at, Direction::Right, depth + 1);
+        }
+        // Push polynomial logarithms to `log(x)` plus a vanishing correction,
+        // which exposes the leading powers of `x` and `log(x)`.
+        let rewritten = rewrite_log_shift(arena, expr, var);
+        if rewritten != expr {
+            return limit_local(arena, rewritten, var, at, Direction::Right, depth + 1);
+        }
     }
     // Variable powers through `exp(g*log f)`; the dominant exponential term
     // of a sum inside the logarithm is factored out by the same rewrite used
@@ -839,6 +1441,11 @@ fn limit_at_infinity(
     } else {
         expr
     };
+    if pval == Val::PosInf {
+        if let Some(v) = log_monomial_limit(arena, expr, var) {
+            return Some(v);
+        }
+    }
     // Negative infinity maps to positive infinity by `x -> -x`.
     if pval == Val::NegInf {
         let var_expr = arena.intern_sym(RegionKind::Base, var);
@@ -874,7 +1481,16 @@ fn limit_at_infinity(
         let Ok((terms, _, log_sym)) = res else {
             continue;
         };
-        let Some(&(e, c)) = terms.first() else {
+        let mut chosen: Option<(Coeff8, ExprId)> = None;
+        for &(e, c) in &terms {
+            let c = util::fold_exact_values(arena, c);
+            if util::is_numeric_zero(arena, c) {
+                continue;
+            }
+            chosen = Some((e, c));
+            break;
+        }
+        let Some((e, c)) = chosen else {
             return Some(ExprId::ZERO);
         };
         return apply_leading_term(arena, var, c, e, log_sym, true, depth);
@@ -1360,7 +1976,7 @@ fn apply_leading_term(
             let p = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
             return limit_local(arena, q, var, p, Direction::Right, depth + 1);
         }
-        return Some(q);
+        return Some(util::fold_exact_values(arena, q));
     }
     if m < 0 {
         return Some(ExprId::ZERO);
@@ -1396,8 +2012,49 @@ fn sign_of(arena: &Arena, expr: ExprId) -> Option<i8> {
     if let Some(s) = util::infinity_sign(arena, expr) {
         return Some(s);
     }
-    if matches!(arena.fun_kind(expr), Some(FunKind::Exp)) {
-        return Some(1);
+    match arena.const_id(expr) {
+        Some(ConstId::E) | Some(ConstId::Pi) => return Some(1),
+        _ => {}
+    }
+    match arena.fun_kind(expr) {
+        Some(FunKind::Exp) | Some(FunKind::Cosh) => return Some(1),
+        Some(FunKind::Sqrt) => {
+            let ch = arena.children_of(expr);
+            if ch.len() == 1 {
+                return match sign_of(arena, ch[0])? {
+                    1 => Some(1),
+                    0 => Some(0),
+                    _ => None,
+                };
+            }
+        }
+        _ => {}
+    }
+    if arena.op(expr) == Op::Mul {
+        let mut sign = 1i8;
+        for &f in arena.children_of(expr) {
+            let s = sign_of(arena, f)?;
+            if s == 0 {
+                return Some(0);
+            }
+            sign *= s;
+        }
+        return Some(sign);
+    }
+    if arena.op(expr) == Op::Pow {
+        let ch = arena.children_of(expr);
+        if ch.len() == 2 {
+            if let (Some(base), Some((n, d))) =
+                (sign_of(arena, ch[0]), util::rational(arena, ch[1]))
+            {
+                if base > 0 {
+                    return Some(1);
+                }
+                if d == 1 {
+                    return Some(if n % 2 == 0 { 1 } else { base });
+                }
+            }
+        }
     }
     if arena.ask(expr, zym_core::Predicate::Positive).is_true() {
         return Some(1);

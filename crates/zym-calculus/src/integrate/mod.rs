@@ -33,7 +33,7 @@ mod special_values;
 mod substitute;
 mod table;
 mod trig;
-mod verify;
+pub(crate) mod verify;
 
 pub(crate) const MAX_DEPTH: usize = 10;
 /// Bounded integration-by-parts recursion (LIATE).
@@ -202,6 +202,15 @@ pub(crate) fn integrate_local(
             let mut factors = consts;
             factors.push(f);
             return Some(arena.mul(RegionKind::Base, &factors));
+        }
+    }
+    // Equal-base rational powers in a product: `x^(7/3)/x = x^(4/3)` before
+    // the table sees the quotient (also lets IBP recurse into the reduced
+    // integrand instead of bailing out on an opaque product).
+    if arena.meta(expr).feat_mask & zym_core::FeatFlags::HAS_POW != 0 {
+        let combined = util::combine_powers(arena, expr);
+        if combined != expr {
+            return integrate_local(arena, combined, var, depth + 1);
         }
     }
     // Elementary table.

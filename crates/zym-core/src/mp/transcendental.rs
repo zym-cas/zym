@@ -716,20 +716,115 @@ fn stirling_ln_gamma(z: &BigFloat, work: u32, bern: &[BigFloat]) -> BigFloat {
     out
 }
 
+/// Exact even Bernoulli numbers `B_2 .. B_62` as `(numerator, denominator)`.
+/// Parsing these at the working precision is much cheaper than rebuilding the
+/// O(n^2) recurrence on every gamma evaluation; the recurrence remains as a
+/// fallback if a literal ever fails to parse.
+const BERNOULLI_EVEN_STR: [(&str, &str); 31] = [
+    ("1", "6"),
+    ("-1", "30"),
+    ("1", "42"),
+    ("-1", "30"),
+    ("5", "66"),
+    ("-691", "2730"),
+    ("7", "6"),
+    ("-3617", "510"),
+    ("43867", "798"),
+    ("-174611", "330"),
+    ("854513", "138"),
+    ("-236364091", "2730"),
+    ("8553103", "6"),
+    ("-23749461029", "870"),
+    ("8615841276005", "14322"),
+    ("-7709321041217", "510"),
+    ("2577687858367", "6"),
+    ("-26315271553053477373", "1919190"),
+    ("2929993913841559", "6"),
+    ("-261082718496449122051", "13530"),
+    ("1520097643918070802691", "1806"),
+    ("-27833269579301024235023", "690"),
+    ("596451111593912163277961", "282"),
+    ("-5609403368997817686249127547", "46410"),
+    ("495057205241079648212477525", "66"),
+    ("-801165718135489957347924991853", "1590"),
+    ("29149963634884862421418123812691", "798"),
+    ("-2479392929313226753685415739663229", "870"),
+    ("84483613348880041862046775994036021", "354"),
+    ("-1215233140483755572040304994079820246041491", "56786730"),
+    ("12300585434086858541953039857403386151", "6"),
+];
+
+thread_local! {
+    /// Bernoulli table cache keyed by the working precision. The 64-row table
+    /// is the O(n^2) part of a gamma evaluation; the Stirling shift dominates
+    /// the rest, so both are tuned together.
+    static BERNOULLI_CACHE: std::cell::RefCell<Vec<(u32, std::rc::Rc<Vec<BigFloat>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn bernoulli_cached(work: u32) -> std::rc::Rc<Vec<BigFloat>> {
+    BERNOULLI_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some((_, table)) = entries.iter().find(|(p, _)| *p == work) {
+            return table.clone();
+        }
+        let mut table = vec![BigFloat::zero(work); 64];
+        let mut ok = true;
+        for (idx, (num, den)) in BERNOULLI_EVEN_STR.iter().enumerate() {
+            let (Ok(n), Ok(d)) = (
+                BigFloat::parse_decimal(num, work),
+                BigFloat::parse_decimal(den, work),
+            ) else {
+                ok = false;
+                break;
+            };
+            table[2 * (idx + 1)] = n.div(&d, work);
+        }
+        let table = std::rc::Rc::new(if ok {
+            table
+        } else {
+            bernoulli_numbers(64, work)
+        });
+        if entries.len() >= 4 {
+            entries.remove(0);
+        }
+        entries.push((work, table.clone()));
+        table
+    })
+}
+
 /// `Gamma(x)` for real `x > 0`.
+///
+/// Stirling + parameter shift with a 64-entry Bernoulli table. The shift
+/// threshold is chosen so the first omitted asymptotic term is below the
+/// working precision: `z ~ prec * ln(2) / (2 pi)`.
 pub fn gamma_positive(x: &BigFloat, prec: u32) -> Option<BigFloat> {
     if !x.is_finite() || !x.is_positive() {
         return None;
     }
     let work = prec.saturating_add(64);
-    let bern = bernoulli_numbers(32, work);
+    let bern = bernoulli_cached(work);
     let mut z = x.clone();
-    let mut correction = BigFloat::zero(work);
-    let threshold = BigFloat::from_i64(60, work);
+    // 64 Bernoulli numbers make the 31-term Stirling sum accurate down to
+    // z ~ 16 for 40 dps. Add two units of margin for higher precisions.
+    let need =
+        ((prec as f64) * std::f64::consts::LN_2 / (2.0 * std::f64::consts::PI)).ceil() as i64 + 2;
+    let threshold = BigFloat::from_i64(need.max(16), work);
+    // Gamma(z+n)/Gamma(z) = z (z+1) ... (z+n-1): one product + one ln is much
+    // cheaper than one ln per shift step, and the accumulated rounding is far
+    // below the working precision for the bounded shift count.
+    let mut shift = BigFloat::one(work);
+    let mut shifted = false;
     while z.cmp(&threshold) == Ordering::Less {
-        correction = correction.add(&ln(&z, work), work);
+        shift = shift.mul(&z, work);
         z = z.add(&BigFloat::one(work), work);
+        shifted = true;
     }
+    let correction = if shifted {
+        ln(&shift, work)
+    } else {
+        BigFloat::zero(work)
+    };
     let lg = stirling_ln_gamma(&z, work, &bern);
     Some(exp(&lg.sub(&correction, work), prec))
 }

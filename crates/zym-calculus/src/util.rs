@@ -709,9 +709,572 @@ fn normalize_one_product(arena: &Arena, kind: RegionKind, product: ExprId) -> Ex
     // cancel under the canonical `Add`.
     let total = zym_rules::expand(arena, arena.add(kind, &exponents));
     if !is_numeric_zero(arena, total) {
-        rest.push(arena.fun(kind, zym_core::FunKind::Exp, &[total]));
+        if let Some(v) = exp_rational_power(arena, kind, total) {
+            rest.push(v);
+        } else {
+            rest.push(arena.fun(kind, zym_core::FunKind::Exp, &[total]));
+        }
     }
     arena.mul(kind, &rest)
+}
+
+fn integer_nth_root(x: i128, q: u32) -> Option<i128> {
+    if x < 0 || q == 0 {
+        return None;
+    }
+    if q == 1 || x < 2 {
+        return Some(x);
+    }
+    let mut hi = 1i128;
+    while hi.checked_pow(q).is_some_and(|v| v <= x) {
+        hi = hi.checked_mul(2)?;
+        if hi > (1i128 << 62) {
+            break;
+        }
+    }
+    let mut lo = 0i128;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match mid.checked_pow(q) {
+            Some(v) if v <= x => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    if lo.checked_pow(q) == Some(x) {
+        Some(lo)
+    } else if hi.checked_pow(q) == Some(x) {
+        Some(hi)
+    } else {
+        None
+    }
+}
+
+/// Folds `exp(q log r)` for rational `q` and positive rational `r` into the
+/// exact power `r^q` (at least when that power is rational again). Shift
+/// ratios such as `2^(k+1)/2^k = 2` cross Gosper's `(a, b, c)` reduction as
+/// numeric constants only after this rewrite.
+fn exp_rational_power(arena: &Arena, kind: RegionKind, total: ExprId) -> Option<ExprId> {
+    let mut q = (0i128, 1i128);
+    let mut base: Option<ExprId> = None;
+    let terms: Vec<ExprId> = if arena.op(total) == Op::Add {
+        arena.children_of(total).to_vec()
+    } else {
+        vec![total]
+    };
+    for term in terms {
+        let mut coef = (1i128, 1i128);
+        let mut log_arg: Option<ExprId> = None;
+        let factors: Vec<ExprId> = if arena.op(term) == Op::Mul {
+            arena.children_of(term).to_vec()
+        } else {
+            vec![term]
+        };
+        for f in factors {
+            if arena.fun_kind(f) == Some(zym_core::FunKind::Log) {
+                let ch = arena.children_of(f);
+                if ch.len() != 1 || log_arg.is_some() {
+                    return None;
+                }
+                log_arg = Some(ch[0]);
+                continue;
+            }
+            let r = rational(arena, f)?;
+            coef.0 = coef.0.checked_mul(r.0)?;
+            coef.1 = coef.1.checked_mul(r.1)?;
+        }
+        let arg = log_arg?;
+        let (rn, rd) = rational(arena, arg)?;
+        if rn <= 0 || rd <= 0 {
+            return None;
+        }
+        match base {
+            None => base = Some(arg),
+            Some(existing) if existing == arg => {}
+            _ => return None,
+        }
+        q.0 =
+            q.0.checked_mul(coef.1)?
+                .checked_add(coef.0.checked_mul(q.1)?)?;
+        q.1 = q.1.checked_mul(coef.1)?;
+    }
+    let base = base?;
+    if q.1 == 0 {
+        return None;
+    }
+    if q.0 == 0 {
+        return Some(ExprId::ONE);
+    }
+    let (rn, rd) = rational(arena, base)?;
+    if rn <= 0 || rd <= 0 {
+        return None;
+    }
+    rational_power_expr(arena, kind, (rn, rd), q)
+}
+
+/// Rational product of two `(num, den)` pairs.
+pub(crate) fn rat_mul_pair(x: (i128, i128), y: (i128, i128)) -> Option<(i128, i128)> {
+    let n = x.0.checked_mul(y.0)?;
+    let d = x.1.checked_mul(y.1)?;
+    if d == 0 {
+        return None;
+    }
+    Some(if d < 0 { (-n, -d) } else { (n, d) })
+}
+
+/// Rational sum of two `(num, den)` pairs.
+pub(crate) fn rat_add_pair(x: (i128, i128), y: (i128, i128)) -> Option<(i128, i128)> {
+    if x.1 == 0 || y.1 == 0 {
+        return None;
+    }
+    let n = x.0.checked_mul(y.1)?.checked_add(y.0.checked_mul(x.1)?)?;
+    let d = x.1.checked_mul(y.1)?;
+    Some(if d < 0 { (-n, -d) } else { (n, d) })
+}
+
+/// Exact rational power of two `(num, den)` pairs.
+pub(crate) fn rat_pow_pair(base: (i128, i128), exp: (i128, i128)) -> Option<(i128, i128)> {
+    let (bn, bd) = base;
+    let (pn, pd) = exp;
+    if bd <= 0 || pd <= 0 {
+        return None;
+    }
+    if pn % pd == 0 {
+        let e = pn / pd;
+        let p = u32::try_from(e.unsigned_abs()).ok()?;
+        let n = bn.checked_pow(p)?;
+        let d = bd.checked_pow(p)?;
+        if d == 0 || (e < 0 && n == 0) {
+            return None;
+        }
+        return Some(if e < 0 { (d, n) } else { (n, d) });
+    }
+    let q = u32::try_from(pd).ok()?;
+    let root_n = integer_nth_root(bn, q)?;
+    let root_d = integer_nth_root(bd, q)?;
+    if root_n.checked_pow(q)? != bn || root_d.checked_pow(q)? != bd {
+        return None;
+    }
+    if pn >= 0 {
+        let p = u32::try_from(pn).ok()?;
+        Some((root_n.checked_pow(p)?, root_d.checked_pow(p)?))
+    } else {
+        let p = u32::try_from(-pn).ok()?;
+        let n = root_d.checked_pow(p)?;
+        let d = root_n.checked_pow(p)?;
+        if d == 0 {
+            return None;
+        }
+        Some((n, d))
+    }
+}
+
+/// Exact `base^exp` in `Q` when the rational power is rational again.
+pub(crate) fn rational_power_expr(
+    arena: &Arena,
+    kind: RegionKind,
+    base: (i128, i128),
+    exp: (i128, i128),
+) -> Option<ExprId> {
+    let (bn, bd) = base;
+    let (pn, pd) = exp;
+    if bd <= 0 || pd <= 0 {
+        return None;
+    }
+    if pn % pd == 0 {
+        let e = pn / pd;
+        let p = u32::try_from(e.unsigned_abs()).ok()?;
+        let n = bn.checked_pow(p)?;
+        let d = bd.checked_pow(p)?;
+        if d == 0 || (e < 0 && n == 0) {
+            return None;
+        }
+        return Some(if e < 0 {
+            build_rat(arena, kind, d, n)
+        } else {
+            build_rat(arena, kind, n, d)
+        });
+    }
+    let q = u32::try_from(pd).ok()?;
+    let root_n = integer_nth_root(bn, q)?;
+    let root_d = integer_nth_root(bd, q)?;
+    if root_n.checked_pow(q)? != bn || root_d.checked_pow(q)? != bd {
+        return None;
+    }
+    if pn >= 0 {
+        let p = u32::try_from(pn).ok()?;
+        let n = root_n.checked_pow(p)?;
+        let d = root_d.checked_pow(p)?;
+        Some(build_rat(arena, kind, n, d))
+    } else {
+        let p = u32::try_from(-pn).ok()?;
+        let n = root_d.checked_pow(p)?;
+        let d = root_n.checked_pow(p)?;
+        if d == 0 {
+            return None;
+        }
+        Some(build_rat(arena, kind, n, d))
+    }
+}
+
+/// Bottom-up combination of equal-base powers with rational exponents, so
+/// `x^(7/3)/x` becomes `x^(4/3)` before an exact zero test. This is the
+/// standard principal-branch identity; it is applied only to non-numeric
+/// bases, leaving rational-coefficient folding to the canonical builder.
+pub(crate) fn combine_powers(arena: &Arena, expr: ExprId) -> ExprId {
+    let kind = RegionKind::Base;
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let mut kids: Vec<ExprId> = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for &c in children {
+            let nc = memo.get(&c).copied().unwrap_or(c);
+            changed |= nc != c;
+            kids.push(nc);
+        }
+        let node = if changed {
+            zym_rules::rebuild_node(arena, kind, id, &kids)
+        } else {
+            id
+        };
+        let out = if arena.op(node) == Op::Mul {
+            combine_product_powers(arena, kind, &kids)
+        } else if arena.op(node) == Op::Pow && kids.len() == 2 && arena.op(kids[0]) == Op::Pow {
+            let inner = arena.children_of(kids[0]);
+            if inner.len() == 2 {
+                if let (Some(a), Some(b)) = (rational(arena, inner[1]), rational(arena, kids[1])) {
+                    let prod = rat_mul_pair(a, b);
+                    if let Some(e) = prod {
+                        if (e.0, e.1) != a && (e.0, e.1) != b {
+                            let exp = build_rat(arena, kind, e.0, e.1);
+                            Some(arena.pow(kind, inner[0], exp))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        memo.insert(id, out.unwrap_or(node));
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+fn combine_product_powers(arena: &Arena, kind: RegionKind, factors: &[ExprId]) -> Option<ExprId> {
+    // Flatten nested products.
+    let mut flat: Vec<ExprId> = Vec::new();
+    let mut work: Vec<ExprId> = factors.to_vec();
+    while let Some(f) = work.pop() {
+        if arena.op(f) == Op::Mul {
+            work.extend_from_slice(arena.children_of(f));
+        } else {
+            flat.push(f);
+        }
+    }
+    let mut groups: Vec<(ExprId, (i128, i128), usize)> = Vec::new();
+    for f in flat {
+        let (base, exp, count) = if arena.op(f) == Op::Pow {
+            let ch = arena.children_of(f);
+            if ch.len() == 2 && rational(arena, ch[0]).is_none() {
+                match rational(arena, ch[1]) {
+                    Some(e) => (ch[0], e, 1),
+                    None => (f, (1, 1), 0),
+                }
+            } else {
+                (f, (1, 1), 0)
+            }
+        } else {
+            (f, (1, 1), 0)
+        };
+        if rational(arena, base).is_none() {
+            if let Some(slot) = groups.iter_mut().find(|(b, _, _)| *b == base) {
+                slot.1 = rat_add_pair(slot.1, exp)?;
+                slot.2 += count.max(1);
+                continue;
+            }
+        }
+        groups.push((base, exp, count));
+    }
+    if !groups.iter().any(|(_, _, count)| *count > 1) {
+        return None;
+    }
+    let mut out: Vec<ExprId> = Vec::with_capacity(groups.len());
+    for (base, exp, _) in groups {
+        if exp.0 == 0 {
+            continue;
+        }
+        if exp == (1, 1) {
+            out.push(base);
+        } else {
+            out.push(arena.pow(kind, base, build_rat(arena, kind, exp.0, exp.1)));
+        }
+    }
+    Some(arena.mul(kind, &out))
+}
+
+fn pi_over(arena: &Arena, kind: RegionKind, den: i128) -> ExprId {
+    let pi = arena.const_in_region(kind, zym_core::ConstId::Pi);
+    let inv = build_rat(arena, kind, 1, den);
+    arena.mul(kind, &[pi, inv])
+}
+
+/// Bottom-up exact folding of constant leaves that the generic canonicalizer
+/// keeps symbolic: `exp(1) -> e`, `log(1) -> 0`, `sqrt(4) -> 2`,
+/// `4^(1/2) -> 2`, `asin(1) -> pi/2`, and the zero/one values of the
+/// elementary functions. `O(|DAG|)`, no rewriting beyond the node itself.
+pub(crate) fn fold_exact_values(arena: &Arena, expr: ExprId) -> ExprId {
+    let kind = RegionKind::Base;
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let mut kids: Vec<ExprId> = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for &c in children {
+            let nc = memo.get(&c).copied().unwrap_or(c);
+            changed |= nc != c;
+            kids.push(nc);
+        }
+        let node = if changed {
+            zym_rules::rebuild_node(arena, kind, id, &kids)
+        } else {
+            id
+        };
+        let out = fold_exact_node(arena, kind, node, &kids).unwrap_or(node);
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+/// Splits `q*pi` (or plain `pi`) into the rational `q`.
+fn pi_multiple(arena: &Arena, arg: ExprId) -> Option<(i128, i128)> {
+    if arena.const_id(arg) == Some(zym_core::ConstId::Pi) {
+        return Some((1, 1));
+    }
+    if arena.op(arg) != Op::Mul {
+        return None;
+    }
+    let mut q: Option<(i128, i128)> = None;
+    let mut pi_seen = false;
+    for &f in arena.children_of(arg) {
+        if arena.const_id(f) == Some(zym_core::ConstId::Pi) {
+            if pi_seen {
+                return None;
+            }
+            pi_seen = true;
+            continue;
+        }
+        let r = rational(arena, f)?;
+        q = Some(match q {
+            None => r,
+            Some(prev) => rat_mul_pair(prev, r)?,
+        });
+    }
+    if !pi_seen {
+        return None;
+    }
+    q.or(Some((1, 1)))
+}
+
+fn trig_special_angle(
+    arena: &Arena,
+    kind: RegionKind,
+    fk: zym_core::FunKind,
+    q: (i128, i128),
+) -> Option<ExprId> {
+    // Reduce modulo 2 pi into [0, 2).
+    let two = (2i128.checked_mul(q.1)?, q.1);
+    let mut num = q.0 % two.0;
+    if num < 0 {
+        num += two.0;
+    }
+    if num < 0 || num >= two.0 {
+        return None;
+    }
+    // sin on [0, 2): use symmetry around pi/2 and pi.
+    let sin_small = |num: i128, den: i128| -> Option<ExprId> {
+        let half = den / 2;
+        if num == 0 {
+            return Some(ExprId::ZERO);
+        }
+        if num == half {
+            return Some(ExprId::ONE);
+        }
+        let (mirror, sign) = if num > half {
+            (den - num, 1i8)
+        } else {
+            (num, 1i8)
+        };
+        let val = if mirror * 6 == den {
+            build_rat(arena, kind, 1, 2)
+        } else if mirror * 4 == den {
+            let s = arena.fun(kind, zym_core::FunKind::Sqrt, &[arena.int(kind, 2)]);
+            arena.mul(kind, &[s, build_rat(arena, kind, 1, 2)])
+        } else if mirror * 3 == den {
+            let s = arena.fun(kind, zym_core::FunKind::Sqrt, &[arena.int(kind, 3)]);
+            arena.mul(kind, &[s, build_rat(arena, kind, 1, 2)])
+        } else if mirror == 0 {
+            ExprId::ZERO
+        } else {
+            return None;
+        };
+        Some(if sign < 0 { arena.neg(kind, val) } else { val })
+    };
+    // sin(q) for q in [0,2).
+    let sin_q = |num: i128, den: i128| -> Option<ExprId> {
+        if num <= den {
+            sin_small(num, den)
+        } else {
+            let v = sin_small(num - den, den)?;
+            Some(arena.neg(kind, v))
+        }
+    };
+    match fk {
+        zym_core::FunKind::Sin => sin_q(num, q.1),
+        zym_core::FunKind::Cos => {
+            // cos(q) = sin(q + 1/2), with an exact common denominator.
+            let d2 = q.1.checked_mul(2)?;
+            let n2 = num.checked_mul(2)?.checked_add(q.1)? % (2 * d2);
+            sin_q(n2, d2)
+        }
+        zym_core::FunKind::Tan => {
+            let s = sin_q(num, q.1)?;
+            let d2 = q.1.checked_mul(2)?;
+            let n2 = num.checked_mul(2)?.checked_add(q.1)? % (2 * d2);
+            let c = sin_q(n2, d2)?;
+            if is_numeric_zero(arena, c) {
+                return None;
+            }
+            Some(div(arena, kind, s, c))
+        }
+        _ => None,
+    }
+}
+
+fn fold_exact_node(
+    arena: &Arena,
+    kind: RegionKind,
+    node: ExprId,
+    kids: &[ExprId],
+) -> Option<ExprId> {
+    if arena.op(node) == Op::Pow && kids.len() == 2 {
+        let base = rational(arena, kids[0])?;
+        let exp = rational(arena, kids[1])?;
+        return rational_power_expr(arena, kind, base, exp);
+    }
+    let fk = arena.fun_kind(node)?;
+    let arg = kids.first().copied();
+    let zero_arg = arg.is_some_and(|a| is_numeric_zero(arena, a));
+    let one_arg = arg.is_some_and(|a| is_numeric_one(arena, a));
+    match fk {
+        zym_core::FunKind::Exp => {
+            if zero_arg {
+                Some(ExprId::ONE)
+            } else if one_arg {
+                Some(arena.const_in_region(kind, zym_core::ConstId::E))
+            } else {
+                None
+            }
+        }
+        zym_core::FunKind::Log => {
+            if one_arg {
+                Some(ExprId::ZERO)
+            } else if arg.is_some_and(|a| arena.const_id(a) == Some(zym_core::ConstId::E)) {
+                Some(ExprId::ONE)
+            } else {
+                None
+            }
+        }
+        zym_core::FunKind::Sqrt => {
+            let r = rational(arena, arg?)?;
+            if r.0 < 0 {
+                return None;
+            }
+            rational_power_expr(arena, kind, r, (1, 2))
+        }
+        zym_core::FunKind::Sin
+        | zym_core::FunKind::Cos
+        | zym_core::FunKind::Tan
+        | zym_core::FunKind::Sinh
+        | zym_core::FunKind::Tanh
+        | zym_core::FunKind::Asin
+        | zym_core::FunKind::Atan => {
+            if zero_arg {
+                return Some(match fk {
+                    zym_core::FunKind::Cos | zym_core::FunKind::Cosh => ExprId::ONE,
+                    _ => ExprId::ZERO,
+                });
+            }
+            if matches!(
+                fk,
+                zym_core::FunKind::Sin | zym_core::FunKind::Cos | zym_core::FunKind::Tan
+            ) {
+                if let Some(q) = pi_multiple(arena, arg?) {
+                    if let Some(v) = trig_special_angle(arena, kind, fk, q) {
+                        return Some(v);
+                    }
+                }
+                return None;
+            }
+            let r = rational(arena, arg?)?;
+            match fk {
+                zym_core::FunKind::Asin => {
+                    if r == (1, 1) {
+                        Some(pi_over(arena, kind, 2))
+                    } else if r == (-1, 1) {
+                        Some(arena.neg(kind, pi_over(arena, kind, 2)))
+                    } else {
+                        None
+                    }
+                }
+                zym_core::FunKind::Atan => {
+                    if r == (1, 1) {
+                        Some(pi_over(arena, kind, 4))
+                    } else if r == (-1, 1) {
+                        Some(arena.neg(kind, pi_over(arena, kind, 4)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        zym_core::FunKind::Cosh => {
+            if zero_arg {
+                Some(ExprId::ONE)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Dense coefficients in `var` when `expr` is a polynomial whose coefficients

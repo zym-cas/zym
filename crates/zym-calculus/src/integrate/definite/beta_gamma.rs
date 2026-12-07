@@ -345,6 +345,123 @@ fn type1_beta(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<ExprId> {
     Some(sv::div(arena, sv::mul(arena, &[scale, deriv]), cpow))
 }
 
+/// `1 - x^c` with rational `c > 0`.
+fn one_minus_power_rat(arena: &Arena, e: ExprId, var: SymbolId) -> Option<(i128, i128)> {
+    if arena.op(e) != Op::Add {
+        return None;
+    }
+    let mut c = None;
+    let mut constant = false;
+    for &f in arena.children_of(e) {
+        if super::is_one_expr(arena, f) {
+            constant = true;
+            continue;
+        }
+        let (coeff, power) = var_term_rat(arena, f, var)?;
+        let (n, d) = util::rational(arena, coeff)?;
+        if n == -1 && d == 1 && c.is_none() {
+            c = Some(power);
+        } else {
+            return None;
+        }
+    }
+    if constant {
+        c
+    } else {
+        None
+    }
+}
+
+/// Splits a term into `(coefficient, x^b)` with rational `b`.
+fn var_term_rat(arena: &Arena, term: ExprId, var: SymbolId) -> Option<(ExprId, (i128, i128))> {
+    let mut coeff = ExprId::ONE;
+    let mut b: Option<(i128, i128)> = None;
+    for f in factors_of(arena, term) {
+        let (base, exp) = base_exp(arena, f);
+        if super::is_sym(arena, base, var) {
+            if b.is_some() {
+                return None;
+            }
+            b = Some(util::rational(arena, exp)?);
+            continue;
+        }
+        if !util::free_of(arena, f, var) {
+            return None;
+        }
+        coeff = arena.mul(RegionKind::Base, &[coeff, f]);
+    }
+    Some((coeff, b?))
+}
+
+/// `int_0^1 x^a (1 - x^b)^c dx = (1/b) B((a+1)/b, c+1)` with rational
+/// `a > -1`, `c > -1`, `b > 0` (Euler Beta; no logarithm factors).
+fn type1_beta_rational(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    let mut p = (1i128, 1i128); // a + 1
+    let mut q = (1i128, 1i128); // c + 1
+    let mut b: Option<(i128, i128)> = None;
+    let mut coeff = (1i128, 1i128);
+    let mut p_seen = false;
+    let mut q_seen = false;
+    for f in factors_of(arena, expr) {
+        if let Some((_, _)) = log_power(arena, f) {
+            return None;
+        }
+        let (base, exp0) = base_exp(arena, f);
+        // `(sqrt(w))^e = w^(e/2)` on the positive real integration range.
+        let (base, exp) = if arena.fun_kind(base) == Some(FunKind::Sqrt) {
+            let ch = arena.children_of(base);
+            if ch.len() != 1 {
+                return None;
+            }
+            let e = util::rat_mul_pair(util::rational(arena, exp0)?, (1, 2))?;
+            (ch[0], util::build_rat(arena, k, e.0, e.1))
+        } else {
+            (base, exp0)
+        };
+        if super::is_sym(arena, base, var) {
+            if p_seen {
+                return None;
+            }
+            p_seen = true;
+            p = util::rat_add_pair(p, util::rational(arena, exp)?)?;
+            continue;
+        }
+        if let Some(br) = one_minus_power_rat(arena, base, var) {
+            if q_seen {
+                return None;
+            }
+            q_seen = true;
+            b = Some(br);
+            q = util::rat_add_pair(q, util::rational(arena, exp)?)?;
+            continue;
+        }
+        coeff = util::rat_mul_pair(coeff, util::rational(arena, f)?)?;
+    }
+    let b = b?;
+    if b.0 <= 0 || b.1 <= 0 {
+        return None;
+    }
+    if p.0 <= 0 || q.0 <= 0 || p.1 <= 0 || q.1 <= 0 {
+        return None;
+    }
+    let alpha = util::div(
+        arena,
+        k,
+        util::build_rat(arena, k, p.0, p.1),
+        util::build_rat(arena, k, b.0, b.1),
+    );
+    let beta = util::build_rat(arena, k, q.0, q.1);
+    let value = beta_expr(arena, alpha, beta);
+    let scale = util::div(
+        arena,
+        k,
+        util::build_rat(arena, k, coeff.0, coeff.1),
+        util::build_rat(arena, k, b.0, b.1),
+    );
+    Some(sv::mul(arena, &[scale, value]))
+}
+
 pub(crate) fn try_beta_gamma(
     arena: &Arena,
     expr: ExprId,
@@ -361,7 +478,10 @@ pub(crate) fn try_beta_gamma(
         return trig_beta(arena, expr, var);
     }
     if super::is_one_expr(arena, hi) {
-        return type1_beta(arena, expr, var);
+        if let Some(v) = type1_beta(arena, expr, var) {
+            return Some(v);
+        }
+        return type1_beta_rational(arena, expr, var);
     }
     if is_pos_inf(arena, hi) {
         if let Some(v) = gamma_kernel(arena, expr, var) {
