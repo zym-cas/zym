@@ -787,3 +787,28 @@ fn negative_powers_are_never_skipped_by_the_bypass() {
     );
     assert_eq!(rebuilt, expand(&arena, expected));
 }
+
+#[test]
+fn cancel_reduces_a_perfect_square_over_one_of_its_roots() {
+    let arena = Arena::new(8);
+    let x = x(&arena);
+    let lin = add(&arena, &[x, int(&arena, 1)]);
+    let num = add(
+        &arena,
+        &[
+            powi(&arena, x, 2),
+            mul(&arena, &[int(&arena, 2), x]),
+            int(&arena, 1),
+        ],
+    );
+    let expr = mul(&arena, &[num, inv(&arena, lin)]);
+    let out = cancel(&arena, expr);
+    // The trial-division loop strips both powers of (x+1) from the numerator
+    // and must restore the single power that the denominator actually had;
+    // the old inverse rebuild returned 1/(x+1) instead of x+1.
+    assert_eq!(
+        is_zero_symbolic(&arena, arena.sub(b(), out, lin)),
+        Some(true)
+    );
+    assert_eq!(arena.scratch_node_count(), 0, "cancel leaked scratch");
+}

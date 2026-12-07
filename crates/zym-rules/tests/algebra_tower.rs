@@ -559,3 +559,43 @@ fn factor_expr_apart_and_inequalities_do_not_grow_base_big() {
         "solve_inequality appended BigVals"
     );
 }
+
+#[test]
+fn solve_rational_equation_factors_the_numerator_and_excludes_denominator_zeros() {
+    let arena = Arena::new(8);
+    let x = x(&arena);
+    let var = arena.symbol("x");
+    // 2*x/(x+2) - 1 = (x-2)/(x+2): the numerator gives x = 2, and the
+    // denominator zero x = -2 is not a root anyway.
+    let inv = arena.pow(
+        b(),
+        arena.add(b(), &[x, arena.int(b(), 2)]),
+        arena.int(b(), -1),
+    );
+    let expr = arena.sub(
+        b(),
+        arena.mul(b(), &[arena.int(b(), 2), x, inv]),
+        arena.int(b(), 1),
+    );
+    let roots = solve_expr(&arena, expr, var);
+    assert_eq!(roots.len(), 1, "roots {roots:?}");
+    let residual = zym_rules::subs(&arena, expr, &[(var, roots[0])]);
+    assert!(
+        cancel(&arena, residual) == ExprId::ZERO,
+        "residual {residual:?}"
+    );
+
+    // x + 1/x - 1 = (x^2 - x + 1)/x: two complex roots, no x = 0 artifact.
+    let expr = arena.add(
+        b(),
+        &[x, arena.pow(b(), x, arena.int(b(), -1)), arena.int(b(), -1)],
+    );
+    let roots = solve_expr(&arena, expr, var);
+    assert_eq!(roots.len(), 2, "roots {roots:?}");
+    for root in roots {
+        let residual = zym_rules::subs(&arena, expr, &[(var, root)]);
+        let residual = cancel(&arena, residual);
+        assert!(residual == ExprId::ZERO, "residual {residual:?}");
+    }
+    assert_eq!(arena.scratch_node_count(), 0, "solve leaked scratch");
+}

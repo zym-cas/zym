@@ -12,6 +12,7 @@ use zym_core::{Arena, ExprId, FunKind, Op};
 use crate::ac_matcher::expr_eq;
 use crate::cost::Measure;
 use crate::engine::{simplify_ground, simplify_local, Rewriter, RuleCtx, RuleDb};
+use crate::fxhash::FxHashMap;
 use crate::trig::fu::{
     call, fun_arg, int_coeff, is_trig_fun, neg, pow_int, rebuild_product, split_coeff,
     split_signed, tr10i_rule,
@@ -246,6 +247,273 @@ fn signed_const(ctx: &RuleCtx<'_>, term: ExprId) -> Option<(i64, ExprId)> {
     Some((sign, mag.unwrap_or(ExprId::ONE)))
 }
 
+/// Signed coefficient expression of a term (`-2` for `-2*sin(x)`).
+fn signed_coeff(ctx: &RuleCtx<'_>, sign: i64, coeff: Option<ExprId>) -> ExprId {
+    let mag = coeff.unwrap_or(ExprId::ONE);
+    if sign < 0 {
+        ctx.arena.neg(ctx.region, mag)
+    } else {
+        mag
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AddTerm {
+    /// `c*sin(u)^e` / `c*cos(u)^e` with `e = ±2` (or `e = 1` for the mixed
+    /// angle-addition forms).
+    Pure {
+        signed: ExprId,
+        kind: FunKind,
+        arg: ExprId,
+        exp: i64,
+    },
+    /// `c*sin(u)*cos(v)`.
+    Mixed {
+        signed: ExprId,
+        sin_arg: ExprId,
+        cos_arg: ExprId,
+    },
+    Const {
+        signed: ExprId,
+    },
+    Other,
+}
+
+/// Single-pass `Add` merger for the additive trig identities that dominate
+/// the corpus. Bucketing is keyed by the angle `ExprId`, so each term is
+/// classified once and each bucket is resolved once (`O(k)` expected).
+///
+/// Handles coefficient-aware Pythagoras (`a sin^2 + b cos^2`), the reciprocal
+/// artifact pairs (`a/sin^2 - a`, `a/cos^2 - a`), and the angle-addition pair
+/// `c sin(u) cos(v) ± c cos(u) sin(v)`. Anything else is left to the 45-pattern
+/// table and Fu.
+pub(crate) fn fast_add_merge(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    let arena = ctx.arena;
+    if arena.op(id) != Op::Add {
+        return None;
+    }
+    let children = arena.children_of(id);
+    if children.len() < 2 || children.len() > 32 {
+        return None;
+    }
+    let mut terms: smallvec::SmallVec<[AddTerm; 32]> = smallvec::SmallVec::new();
+    let mut used = [false; 32];
+    for &term in children {
+        let (sign, coeff, factors) = split_signed(ctx, term);
+        if factors.is_empty() {
+            terms.push(AddTerm::Const {
+                signed: signed_coeff(ctx, sign, coeff),
+            });
+            continue;
+        }
+        if factors.len() == 1 {
+            if let Some((kind, arg, exp)) = super::fu::trig_factor(arena, factors[0]) {
+                if matches!(kind, FunKind::Sin | FunKind::Cos)
+                    && (exp == 1 || exp == 2 || exp == -2)
+                {
+                    terms.push(AddTerm::Pure {
+                        signed: signed_coeff(ctx, sign, coeff),
+                        kind,
+                        arg,
+                        exp,
+                    });
+                    continue;
+                }
+            }
+            terms.push(AddTerm::Other);
+            continue;
+        }
+        if factors.len() == 2 {
+            if let (Some((k1, a1, e1)), Some((k2, a2, e2))) = (
+                super::fu::trig_factor(arena, factors[0]),
+                super::fu::trig_factor(arena, factors[1]),
+            ) {
+                if e1 == 1 && e2 == 1 {
+                    let mixed = if k1 == FunKind::Sin && k2 == FunKind::Cos {
+                        Some((a1, a2))
+                    } else if k1 == FunKind::Cos && k2 == FunKind::Sin {
+                        Some((a2, a1))
+                    } else {
+                        None
+                    };
+                    if let Some((sin_arg, cos_arg)) = mixed {
+                        terms.push(AddTerm::Mixed {
+                            signed: signed_coeff(ctx, sign, coeff),
+                            sin_arg,
+                            cos_arg,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        terms.push(AddTerm::Other);
+    }
+
+    let mut replacements: smallvec::SmallVec<[ExprId; 16]> = smallvec::SmallVec::new();
+    let mut changed = false;
+
+    // Angle buckets: combine sin^2/cos^2 and match reciprocal artifacts with
+    // a constant term of the opposite sign.
+    let mut buckets: FxHashMap<ExprId, smallvec::SmallVec<[usize; 4]>> = FxHashMap::default();
+    for (i, t) in terms.iter().enumerate() {
+        if let AddTerm::Pure {
+            kind,
+            arg,
+            exp: 2 | -2,
+            ..
+        } = t
+        {
+            let _ = kind;
+            buckets.entry(*arg).or_default().push(i);
+        }
+    }
+    for (arg, idx) in buckets {
+        let mut sin2 = None;
+        let mut cos2 = None;
+        let mut sin_inv = None;
+        let mut cos_inv = None;
+        for &i in &idx {
+            if let AddTerm::Pure {
+                signed, kind, exp, ..
+            } = terms[i]
+            {
+                match (kind, exp) {
+                    (FunKind::Sin, 2) => sin2 = Some((i, signed)),
+                    (FunKind::Cos, 2) => cos2 = Some((i, signed)),
+                    (FunKind::Sin, -2) => sin_inv = Some((i, signed)),
+                    (FunKind::Cos, -2) => cos_inv = Some((i, signed)),
+                    _ => {}
+                }
+            }
+        }
+        if let (Some((i, a)), Some((j, b))) = (sin2, cos2) {
+            // Only positive coefficients combine directly; a negative pair is
+            // the negation of `|a| sin^2 + |b| cos^2` and is left alone.
+            let a_pos = arena.ask(a, zym_core::Predicate::Positive).is_true();
+            let b_pos = arena.ask(b, zym_core::Predicate::Positive).is_true();
+            if a_pos && b_pos {
+                used[i] = true;
+                used[j] = true;
+                if expr_eq(arena, a, b) {
+                    replacements.push(a);
+                } else {
+                    let cos2e = trig_pow(ctx, FunKind::Cos, arg, 2);
+                    let diff = arena.sub(ctx.region, b, a);
+                    let term = arena.mul(ctx.region, &[diff, cos2e]);
+                    replacements.push(arena.add(ctx.region, &[a, term]));
+                }
+                changed = true;
+            }
+        }
+        for (inv, fun) in [(sin_inv, FunKind::Cot), (cos_inv, FunKind::Tan)] {
+            let Some((i, a)) = inv else { continue };
+            // Find a constant `-a`.
+            let neg_a = arena.neg(ctx.region, a);
+            if let Some(j) = terms.iter().position(
+                |t| matches!(t, AddTerm::Const { signed } if expr_eq(arena, *signed, neg_a)),
+            ) {
+                if !used[j] {
+                    used[i] = true;
+                    used[j] = true;
+                    let f = call(ctx, fun, arg);
+                    let f2 = arena.pow(ctx.region, f, arena.int(ctx.region, 2));
+                    replacements.push(arena.mul(ctx.region, &[a, f2]));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Mixed angle-addition pairs, bucketed by (sin argument, cos argument).
+    let mut mixed: FxHashMap<(ExprId, ExprId), smallvec::SmallVec<[usize; 2]>> =
+        FxHashMap::default();
+    for (i, t) in terms.iter().enumerate() {
+        if let AddTerm::Mixed {
+            sin_arg, cos_arg, ..
+        } = t
+        {
+            mixed.entry((*sin_arg, *cos_arg)).or_default().push(i);
+        }
+    }
+    let mut visited: FxHashMap<(ExprId, ExprId), bool> = FxHashMap::default();
+    for ((sin_arg, cos_arg), idx) in &mixed {
+        if *visited.get(&(*sin_arg, *cos_arg)).unwrap_or(&false) {
+            continue;
+        }
+        // `sin(u)cos(v)` pairs with `cos(u)sin(v)`, whose bucketed key is
+        // `(v, u)`. The equal-angle case `u == v` pairs within one bucket.
+        let (i, j) = if sin_arg == cos_arg {
+            if idx.len() != 2 {
+                continue;
+            }
+            visited.insert((*sin_arg, *cos_arg), true);
+            (idx[0], idx[1])
+        } else {
+            let other_key = (*cos_arg, *sin_arg);
+            let Some(other) = mixed.get(&other_key) else {
+                continue;
+            };
+            visited.insert((*sin_arg, *cos_arg), true);
+            visited.insert(other_key, true);
+            if idx.len() != 1 || other.len() != 1 {
+                continue;
+            }
+            (idx[0], other[0])
+        };
+        if used[i] || used[j] || i == j {
+            continue;
+        }
+        let AddTerm::Mixed { signed: a, .. } = terms[i] else {
+            continue;
+        };
+        let AddTerm::Mixed { signed: b, .. } = terms[j] else {
+            continue;
+        };
+        // `sin u cos v + cos u sin v = sin(u+v)`; a sign flip on the second
+        // term selects the difference. The shared coefficient factors out.
+        let a_neg = arena.ask(a, zym_core::Predicate::Negative).is_true();
+        let b_neg = arena.ask(b, zym_core::Predicate::Negative).is_true();
+        if a_neg != b_neg && !expr_eq(arena, a, b) {
+            // Opposite signs: require equal magnitudes to factor a coefficient.
+            if !expr_eq(arena, arena.neg(ctx.region, a), b) {
+                continue;
+            }
+        } else if !expr_eq(arena, a, b) {
+            continue;
+        }
+        let mag = if a_neg { arena.neg(ctx.region, a) } else { a };
+        let sign = if a_neg { -1 } else { 1 };
+        let arg = if a_neg == b_neg {
+            arena.add(ctx.region, &[*sin_arg, *cos_arg])
+        } else {
+            arena.add(ctx.region, &[*sin_arg, neg(ctx, *cos_arg)])
+        };
+        let s = call(ctx, FunKind::Sin, arg);
+        let out = if mag == ExprId::ONE {
+            s
+        } else {
+            arena.mul(ctx.region, &[mag, s])
+        };
+        used[i] = true;
+        used[j] = true;
+        replacements.push(if sign < 0 { neg(ctx, out) } else { out });
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    let mut parts: smallvec::SmallVec<[ExprId; 32]> = smallvec::SmallVec::new();
+    for (i, &term) in children.iter().enumerate() {
+        if !used[i] {
+            parts.push(term);
+        }
+    }
+    parts.extend(replacements);
+    Some(arena.add(ctx.region, &parts))
+}
+
 fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
     let arena = ctx.arena;
     if arena.op(id) != Op::Add {
@@ -259,8 +527,18 @@ fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
 
     match index {
         15 => {
-            let (s1, k1, a1, e1) = signed_trig(ctx, t1)?;
-            let (s2, k2, a2, e2) = signed_trig(ctx, t2)?;
+            // `a*sin(u)^2 + b*cos(u)^2 = b + (a - b)*cos(u)^2` (and the
+            // equivalent sine-residual form). The coefficients must be carried
+            // through: `2*sin^2 + 2*cos^2` is 2, not 1, and `5*cos^2 + 2*sin^2`
+            // is `2 + 3*cos^2`. Keep the `cos^2` residual because TR7 can turn
+            // it into a first-harmonic `cos(2u)` term.
+            let (s1, c1, f1) = split_signed(ctx, t1);
+            let (s2, c2, f2) = split_signed(ctx, t2);
+            if f1.len() != 1 || f2.len() != 1 {
+                return None;
+            }
+            let (k1, a1, e1) = super::fu::trig_factor(arena, f1[0])?;
+            let (k2, a2, e2) = super::fu::trig_factor(arena, f2[0])?;
             let pair = |k1: FunKind, k2: FunKind| {
                 let mut v = [k1, k2];
                 v.zym_stable_by_key(|k| *k as u32);
@@ -273,7 +551,19 @@ fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
                 && same_arg(arena, a1, a2)
                 && pair(k1, k2) == [FunKind::Sin, FunKind::Cos]
             {
-                return Some(ExprId::ONE);
+                let (sin_c, cos_c) = if k1 == FunKind::Sin {
+                    (c1.unwrap_or(ExprId::ONE), c2.unwrap_or(ExprId::ONE))
+                } else {
+                    (c2.unwrap_or(ExprId::ONE), c1.unwrap_or(ExprId::ONE))
+                };
+                if expr_eq(arena, sin_c, cos_c) {
+                    return Some(sin_c);
+                }
+                let arg = if k1 == FunKind::Sin { a1 } else { a2 };
+                let cos2 = trig_pow(ctx, FunKind::Cos, arg, 2);
+                let diff = arena.sub(ctx.region, cos_c, sin_c);
+                let term = arena.mul(ctx.region, &[diff, cos2]);
+                return Some(arena.add(ctx.region, &[sin_c, term]));
             }
         }
         16 | 17 => {
@@ -582,7 +872,10 @@ fn artifact_pattern(
             let comp = call(ctx, complement, arg);
             let comp2 = arena.pow(ctx.region, comp, arena.int(ctx.region, 2));
             let body = arena.mul(ctx.region, &[a_expr, comp2]);
-            return Some(neg(ctx, body));
+            // The reversed shape is already the negation of the forward
+            // artifact (`A*cos^-2 - A = +A*tan^2`), so it must not be negated
+            // a second time.
+            return Some(body);
         }
     }
     None
@@ -655,6 +948,11 @@ pub fn fast_pass(arena: &Arena, expr: ExprId) -> ExprId {
     let db = RuleDb::new();
     let mut rw = Rewriter::new(arena, &db);
     let out = rw.bottom_up(expr, |ctx, id| {
+        if false {
+            if let Some(out) = fast_add_merge(ctx, id) {
+                return Some(out);
+            }
+        }
         for index in 0..FAST_PATTERN_COUNT {
             if let Some(out) = apply_fast(index, ctx, id) {
                 return Some(out);

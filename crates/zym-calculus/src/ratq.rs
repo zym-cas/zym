@@ -900,6 +900,27 @@ impl<S: Scalar> RatSeries<S> {
         Some(Self::trimmed(c, self.val + 1))
     }
 
+    /// Termwise derivative; the constant term (if any) drops out.
+    fn deriv(&self, n: i64) -> Option<Self> {
+        if self.is_zero() {
+            return Some(Self::zero());
+        }
+        let mut c: Vec<S> = Vec::with_capacity(self.c.len());
+        for (i, q) in self.c.iter().enumerate() {
+            let e = self.val + i as i64;
+            if e == 0 {
+                c.push(S::zero());
+                continue;
+            }
+            if e - 1 >= n {
+                break;
+            }
+            let scale = QFast::from_i128(e as i128);
+            c.push(q.mul_rat(&scale));
+        }
+        Some(Self::trimmed(c, self.val - 1))
+    }
+
     /// Emits `(exponent, coefficient)` terms below `order` into `arena`.
     pub(crate) fn emit(&self, arena: &Arena, order: i64) -> Option<Vec<(Coeff8, ExprId)>> {
         if self.is_zero() {
@@ -1145,7 +1166,9 @@ impl<S: Scalar> RatExpand<'_, S> {
                     (one.sub(&sq, n), QFast::from_rat(-1, 2)?)
                 };
                 let inv = h.pow(&p, n)?;
-                inv.integrate(n)
+                // Chain rule: atan'(g) = g'/(1+g^2).
+                let integrand = arg.deriv(n)?.mul(&inv, n);
+                integrand.integrate(n)
             }
             FunKind::Abs => None,
         }

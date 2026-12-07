@@ -91,9 +91,27 @@ fn summation_local(
     if let Some(v) = sum_polynomial(arena, expr, var, lo, hi) {
         return Some(zym_rules::simplify_fast(arena, v));
     }
+    // Proper rational functions with a fully split linear denominator sum to
+    // an exact rational by telescoping; evaluate the finite prefix directly
+    // instead of asking Gosper (and then `limit`) to cross an `oo/oo`.
+    if let Some(v) = sum_rational_telescoping(arena, expr, var, lo, hi) {
+        return Some(zym_rules::simplify_fast(arena, v));
+    }
     let s = gosper_local(arena, expr, var)?;
-    let hi1 = arena.add(k, &[hi, ExprId::ONE]);
-    let upper = util::subs_symbol(arena, k, s, var, hi1);
+    let upper = if crate::util::infinity_sign(arena, hi) == Some(1) {
+        // The antidifference is hypergeometric; its value at `+oo` is the
+        // limit, never a direct substitution (`(-1/2)^oo` has no meaning).
+        crate::limit::limit_value(
+            arena,
+            s,
+            var,
+            arena.const_in_region(k, zym_core::ConstId::Infinity),
+            crate::Direction::Right,
+        )?
+    } else {
+        let hi1 = arena.add(k, &[hi, ExprId::ONE]);
+        util::subs_symbol(arena, k, s, var, hi1)
+    };
     let lower = util::subs_symbol(arena, k, s, var, lo);
     Some(zym_rules::simplify_fast(arena, arena.sub(k, upper, lower)))
 }
@@ -181,6 +199,201 @@ fn sum_polynomial(
         pieces.push(arena.mul(k, &[c, delta]));
     }
     Some(arena.add(k, &pieces))
+}
+
+// ----------------------------------------------------------------------
+// Rational telescoping for an infinite upper limit
+// ----------------------------------------------------------------------
+
+/// Largest span of consecutive shifts a telescoping group may cover.
+const MAX_TELESCOPE_SPAN: i64 = 64;
+
+/// Evaluates `sum_{k=lo}^{oo} P(k)/Q(k)` for a proper rational function whose
+/// denominator splits into distinct linear factors over `Q`.
+///
+/// The partial fraction `sum_j c_j/(a_j k + b_j)` is grouped by the fractional
+/// shift `b_j/a_j mod 1`; a group whose coefficients cancel is a telescoping
+/// difference, so only a finite prefix window at `k = lo` is evaluated. This
+/// is `O(deg Q)` and never constructs `oo/oo`.
+fn sum_rational_telescoping(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    lo: ExprId,
+    hi: ExprId,
+) -> Option<ExprId> {
+    if util::infinity_sign(arena, hi) != Some(1) || !util::free_of(arena, lo, var) {
+        return None;
+    }
+    let k = RegionKind::Base;
+    let big = &arena.base_big;
+    let (num_expr, den_expr) = util::split_fraction(arena, expr);
+    let num = dpoly::expr_to_dense(arena, num_expr, var)?;
+    let den = dpoly::expr_to_dense(arena, den_expr, var)?;
+    if num.is_empty() || den.len() < 2 {
+        return None;
+    }
+    let num_deg = dpoly::degree(&num)?;
+    let den_deg = dpoly::degree(&den)?;
+    if num_deg >= den_deg {
+        return None;
+    }
+    let linear = linear_factors(arena, &den)?;
+    if linear.len() != den_deg {
+        return None;
+    }
+    // Residue of `N/L_j` at the root r_j: N(r_j) / (D/L_j)(r_j). Using the
+    // cofactor (rather than D') keeps non-monic linear factors (`2k-1`) exact.
+    let mut terms: Vec<(i64, i64, Coeff8)> = Vec::with_capacity(linear.len()); // (a, b, c)
+    for &(a, b) in &linear {
+        let factor: Dense = vec![
+            Coeff8::from_i128(b as i128, big),
+            Coeff8::from_i128(a as i128, big),
+        ];
+        let rest = dpoly::div_exact(&den, &factor, big)?;
+        let rn = -b;
+        let rd = a;
+        let n = eval_at_rational(&num, rn, rd, big)?;
+        let d = eval_at_rational(&rest, rn, rd, big)?;
+        if d.is_zero(big) {
+            return None;
+        }
+        let c = n.div(d, big)?;
+        terms.push((a, b, c));
+    }
+    // Verify the decomposition exactly: sum_j c_j * (D / L_j) == N.
+    let mut recon: Dense = vec![Coeff8::ZERO; den_deg];
+    for &(a, b, c) in &terms {
+        let factor: Dense = vec![
+            Coeff8::from_i128(b as i128, big),
+            Coeff8::from_i128(a as i128, big),
+        ];
+        let rest = dpoly::div_exact(&den, &factor, big)?;
+        let scaled = dpoly::scale(&rest, c, big);
+        recon = dpoly::add(&recon, &scaled, big);
+    }
+    let check = dpoly::sub(&recon, &num, big);
+    if !check.iter().all(|c| c.is_zero(big)) {
+        return None;
+    }
+    // Group by (a, b mod a): same fractional shift, integer offsets differ.
+    let mut groups: Vec<((i64, i64), Vec<(i64, Coeff8)>)> = Vec::new();
+    for &(a, b, c) in &terms {
+        let (a, b, c) = if a < 0 {
+            (-a, -b, c.neg(big))
+        } else {
+            (a, b, c)
+        };
+        let rem = b.rem_euclid(a);
+        let m = (b - rem) / a;
+        // 1/(a k + b) = (1/a) / (k + rem/a + m).
+        let c = c.div(Coeff8::from_i128(a as i128, big), big)?;
+        let key = (a, rem);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push((m, c)),
+            None => groups.push((key, vec![(m, c)])),
+        }
+    }
+    let mut total = ExprId::ZERO;
+    for ((a, rem), mut items) in groups {
+        items.sort_by_key(|&(m, _)| m);
+        let m_max = items.last()?.0;
+        let m_min = items.first()?.0;
+        if m_max - m_min >= MAX_TELESCOPE_SPAN {
+            return None;
+        }
+        // A_m = A_{m-1} + C_m; the group telescopes exactly when A_m_max = 0.
+        // Gaps between non-zero shifts have C = 0 but still contribute their
+        // (constant) prefix value to G(lo), so walk every integer in the span.
+        let mut prefix = Coeff8::ZERO;
+        let mut a_vals: Vec<(i64, Coeff8)> = Vec::with_capacity((m_max - m_min + 1) as usize);
+        let mut next = 0usize;
+        for m in m_min..=m_max {
+            let c = if next < items.len() && items[next].0 == m {
+                let c = items[next].1;
+                next += 1;
+                c
+            } else {
+                Coeff8::ZERO
+            };
+            prefix = prefix.add(c, big);
+            a_vals.push((m, prefix));
+        }
+        if !prefix.is_zero(big) {
+            return None;
+        }
+        let t0 = arena.rat(k, rem, a);
+        for &(m, am) in &a_vals {
+            if am.is_zero(big) {
+                continue;
+            }
+            let shift = arena.add(k, &[t0, arena.int(k, m)]);
+            let point = arena.add(k, &[lo, shift]);
+            let am_expr = arena.intern_int(k, am);
+            let denom_inv = arena.pow(k, point, arena.int(k, -1));
+            total = arena.add(k, &[total, arena.mul(k, &[am_expr, denom_inv])]);
+        }
+    }
+    Some(total)
+}
+
+/// Factors a dense polynomial into distinct linear factors over `Q`.
+fn linear_factors(arena: &Arena, den: &Dense) -> Option<Vec<(i64, i64)>> {
+    let big = &arena.base_big;
+    let ctx = MPolyCtx::new(1, Ordering::Lex);
+    let mut poly = MPoly::new(ctx.clone());
+    for (i, &c) in den.iter().enumerate() {
+        if !c.is_zero(big) {
+            poly.push_term(&ctx.pack(&[i as u64]), c);
+        }
+    }
+    poly.normalize(arena);
+    if poly.is_empty() {
+        return None;
+    }
+    let fac = zym_factor::factor_univariate_z(&poly, 0, arena);
+    if fac.unit.is_zero(big) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(fac.factors.len());
+    for (f, mult) in &fac.factors {
+        if *mult != 1 {
+            return None;
+        }
+        let dense = zym_poly::roots::dense_coeffs_in(f, 0, arena)?;
+        if dense.len() != 2 {
+            return None;
+        }
+        let b = dense[0].to_i64(big)?;
+        let mut a = dense[1].to_i64(big)?;
+        let mut b = b;
+        if a < 0 {
+            a = -a;
+            b = -b;
+        }
+        if a == 0 {
+            return None;
+        }
+        out.push((a, b));
+    }
+    Some(out)
+}
+
+/// Evaluates a dense rational-coefficient polynomial at `rn/rd`.
+fn eval_at_rational(p: &Dense, rn: i64, rd: i64, big: &BigArena) -> Option<Coeff8> {
+    if rd == 0 {
+        return None;
+    }
+    let rn_c = Coeff8::from_i128(rn as i128, big);
+    let rd_c = Coeff8::from_i128(rd as i128, big);
+    let mut acc = Coeff8::ZERO;
+    for &c in p.iter().rev() {
+        acc = acc
+            .mul(rn_c, big)
+            .add(c.mul(rd_c, big), big)
+            .div(rd_c, big)?;
+    }
+    Some(acc)
 }
 
 // ----------------------------------------------------------------------

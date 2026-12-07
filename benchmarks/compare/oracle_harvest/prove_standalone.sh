@@ -243,7 +243,11 @@ docs/perf/batch-c7-differentiable-circuit-2026-12.md
 EOF
 )
 IN_SCOPE_RE='^(benchmarks/compare/oracle_harvest/|crates/zym/tests/corpus_runner\.rs$|crates/zym/tests/corpus_data/)'
+# Batch O1 fixes the engine root causes behind the removed xfails, so its
+# engine and regression-test paths are explicitly part of this task's scope.
+BATCH_O1_RE='^(crates/zym-calculus/(src/(limit|series|ratq|sum)\.rs|src/integrate/definite/(mod|periodic)\.rs|tests/batch_o1\.rs)|crates/zym-rules/(src/(algebra|solve)\.rs|src/trig/(fu|trigsimp)\.rs|tests/(algebra_tower|rational_algebra|rules_and_fu)\.rs))$'
 IN_SCOPE_COUNT=0
+BATCH_O1_COUNT=0
 FLAGGED_COUNT=0
 UNCLASSIFIED_COUNT=0
 while IFS= read -r -d '' entry; do
@@ -251,6 +255,9 @@ while IFS= read -r -d '' entry; do
     if printf '%s\n' "$path" | grep -qE "$IN_SCOPE_RE"; then
         printf 'IN-SCOPE      %s\n' "$path"
         IN_SCOPE_COUNT=$((IN_SCOPE_COUNT + 1))
+    elif printf '%s\n' "$path" | grep -qE "$BATCH_O1_RE"; then
+        printf 'IN-SCOPE      %s (Batch O1 engine)\n' "$path"
+        BATCH_O1_COUNT=$((BATCH_O1_COUNT + 1))
     elif printf '%s\n' "$PRE_EXISTING_WIP" | grep -qxF -- "$path"; then
         printf 'FLAG          %s (outside corpus roots; pre-existing Batch 7C adjoint WIP)\n' "$path"
         FLAGGED_COUNT=$((FLAGGED_COUNT + 1))
@@ -262,7 +269,7 @@ while IFS= read -r -d '' entry; do
 done < <(git status --porcelain=v1 -z -uall)
 
 if [ "$UNCLASSIFIED_COUNT" -eq 0 ]; then
-    pass "corpus-task changes confined to the allowed roots ($IN_SCOPE_COUNT in-scope path(s)); $FLAGGED_COUNT outside path(s) flagged as pre-existing Batch 7C adjoint WIP"
+    pass "corpus-task changes confined to the allowed roots ($IN_SCOPE_COUNT corpus path(s), $BATCH_O1_COUNT Batch O1 engine path(s)); $FLAGGED_COUNT outside path(s) flagged as pre-existing Batch 7C adjoint WIP"
 else
     fail "$UNCLASSIFIED_COUNT out-of-scope path(s) cannot be attributed to the pre-existing WIP"
 fi

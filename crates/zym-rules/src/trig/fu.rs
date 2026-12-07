@@ -495,11 +495,19 @@ pub(crate) fn tr9_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
     if ch.len() != 2 {
         return None;
     }
-    let (s1, _, f1) = split_signed(ctx, ch[0]);
-    let (s2, _, f2) = split_signed(ctx, ch[1]);
+    let (s1, c1, f1) = split_signed(ctx, ch[0]);
+    let (s2, c2, f2) = split_signed(ctx, ch[1]);
     if f1.len() != 1 || f2.len() != 1 {
         return None;
     }
+    // `TR9` pairs `c*sin(a) ± c*sin(b)`: the shared numeric magnitude factors
+    // out of the sum. Different magnitudes must stay untouched, and dropping
+    // them (the historical bug) silently scaled the result by `2c`.
+    let mag = match (c1, c2) {
+        (None, None) => ExprId::ONE,
+        (Some(a), Some(b)) if expr_eq(arena, a, b) => a,
+        _ => return None,
+    };
     let (k1, a) = is_trig_fun(arena, f1[0])?;
     let (k2, b) = is_trig_fun(arena, f2[0])?;
     if k1 != k2 || !matches!(k1, FunKind::Sin | FunKind::Cos) {
@@ -534,7 +542,12 @@ pub(crate) fn tr9_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
         }
         _ => return None,
     };
-    Some(if sign_out < 0 { neg(ctx, body) } else { body })
+    let out = if mag == ExprId::ONE {
+        body
+    } else {
+        arena.mul(ctx.region, &[mag, body])
+    };
+    Some(if sign_out < 0 { neg(ctx, out) } else { out })
 }
 
 pub(crate) fn tr10_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
@@ -1237,6 +1250,8 @@ pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
     let mut rw = Rewriter::new(arena, &fudb.db);
 
     let mut rv = rw.run(&leaf(ids.tr1), expr);
+    // One-pass additive trig merge before the strategy DAG: the corpus
+    // identities are exact and cheaper than the AC backtracking in RL1/RL2.
 
     // TR4 only contains exact ground values (`sin(pi/6)`, `exp(I*pi)`,
     // `exp(log(x))`, ...), so applying it unconditionally is sound and lets
@@ -1280,6 +1295,16 @@ pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
 
     let alt2i = rw.run(&leaf(ids.tr2i), rv);
     rv = best_first(arena, &[alt2i, rv]);
+
+    // A residual `cos(u)^2` often only becomes cheaper after the half-angle
+    // expansion `(1 + cos(2u))/2` is collected into the surrounding sum (the
+    // local TR7 rewrite alone looks larger). Offer the collected candidate so
+    // `best_first` can pick it when the whole expression shrinks.
+    if has(arena, rv, TRIG_GATE) {
+        let t7 = rw.run(&leaf(ids.tr7), rv);
+        let t7_expanded = tr0(arena, t7);
+        rv = best_first(arena, &[rv, t7, t7_expanded]);
+    }
 
     arena.promote_to_base(rv)
 }

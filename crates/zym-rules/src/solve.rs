@@ -29,7 +29,7 @@ use zym_poly::roots::{
 use zym_poly::Ordering;
 
 use crate::ac_matcher::{expr_eq, free_of};
-use crate::algebra::{cancel, expand, rat_normal};
+use crate::algebra::{as_numer_denom_flat, cancel, expand, rat_normal};
 use crate::diff::{depends_on, diff, free_symbols, subs};
 use crate::engine::{expr_rational, is_closed, simplify_fast};
 use crate::trig::trigsimp::simplify;
@@ -816,6 +816,23 @@ pub fn solve_expr(arena: &Arena, eq: ExprId, var: SymbolId) -> Vec<ExprId> {
     let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel(arena, eq)))
         .unwrap_or(ExprId::ZERO);
     let target = if reduced == ExprId::ZERO { eq } else { reduced };
+    // A rational equation is solved through its numerator, with the
+    // denominator's zeros (and the original equation's domain) filtered out.
+    // Solving the distributed form `x/(x+2) - 2/(x+2)` directly produces no
+    // candidate because the variable is trapped inside both summands.
+    if arena.meta(target).feat_mask & zym_core::FeatFlags::HAS_NON_POS_INT_POW != 0 {
+        let (num, den) = as_numer_denom_flat(arena, target);
+        if den != ExprId::ONE && den != ExprId::ZERO && depends_on(arena, den, var) {
+            let num = expand(arena, num);
+            return solve_expr_inner(arena, num, var, 0)
+                .into_iter()
+                .filter(|&r| {
+                    subs(arena, den, &[(var, r)]) != ExprId::ZERO
+                        && candidate_valid(arena, eq, var, r)
+                })
+                .collect();
+        }
+    }
     solve_expr_inner(arena, target, var, 0)
         .into_iter()
         .filter(|&r| candidate_valid(arena, eq, var, r))
