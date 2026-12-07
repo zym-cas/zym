@@ -62,8 +62,15 @@ languages line up 1:1 with no aliases in either direction:
 | sparse AC plan | `SparseAcPlan` | `SparseAcPlan` | `ZymSparseAcPlan` |
 | nonlinear DC plan | `NonlinearDcPlan` | `NonlinearDcPlan` | `ZymNonlinearDcPlan` |
 | nonlinear transient plan | `NonlinearTransientPlan` | `NonlinearTransientPlan` | `ZymNonlinearTransientPlan` |
+| harmonic balance plan | `HarmonicBalancePlan` | `HarmonicBalancePlan` | `ZymHbPlan` (Batch C9 name) / `ZymHarmonicBalancePlan` (canonical-name spelling) |
 | pinned sweep session | `RealSweepSession` / `ComplexSweepSession` / `ComplexSoaSweepSession` | `SweepSession` | `ZymSweepSession` |
 | assumption scope | `AssumptionGuard` / `Context::with_assumptions` | `AssumptionGuard` | `assumePositive` / `assumeReal` / `clearAssumptions` |
+
+The Batch C9 specification names the Wasm class `ZymHbPlan`, so
+`compileHbPlan` returns `ZymHbPlan`. `compileHarmonicBalancePlan` returns the
+same class under the `Zym` + Rust-canonical-name spelling; both names are real
+`wasm_bindgen` classes generated from one API macro in `src/circuit.rs`, so
+they cannot drift apart.
 
 Within `ZymIntMatrix` the JS exports are pure `camelCase` (`getText`,
 `detText`, `hnfParts`, `snfParts`, `lllParts`) with no `snake_case` shims.
@@ -167,6 +174,9 @@ node crates/zym-wasm/tests/sag.mjs               # SAG / asymptotic
 node crates/zym-wasm/tests/adjoint.mjs           # adjoint sensitivities
 node crates/zym-wasm/tests/nonlinear_dc.mjs      # nonlinear DC
 node crates/zym-wasm/tests/transient.mjs         # nonlinear transient
+node crates/zym-wasm/tests/harmonic_balance.mjs  # harmonic balance + HB adjoint
+node crates/zym-wasm/tests/adjoint_dc_transient.mjs # DC / transient adjoints
+node crates/zym-wasm/tests/spice_and_nlcap.mjs   # SPICE decks, nonlinear capacitors
 node crates/zym-wasm/tests/optimizations.mjs     # zero-copy layouts
 node crates/zym-wasm/tests/micro_jit.mjs         # Micro-JIT kernels
 node crates/zym-wasm/tests/circuit_lite.mjs      # circuit-lite gating

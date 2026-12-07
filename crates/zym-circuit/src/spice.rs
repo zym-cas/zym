@@ -22,8 +22,11 @@
 //!   become **charge-conserving** nonlinear capacitors; a `D` model with
 //!   `CJO = TT = 0` stays a pure current device, so charge-free decks pay
 //!   nothing for the charge engine.
-//! * `PULSE` / `SIN` / `PWL` lower to [`Waveform`]s; `EXP` lowers to a smooth
+//! * `PULSE` / `SIN` / `PWL` lower to [`Waveform`]s; `EXP` — and a `SIN`
+//!   whose fields name live `.param` symbols — lower to a smooth
 //!   [`Waveform::Expr`]. `B` sources lower to fused nonlinear currents.
+//! * `.hb f0 nharm` is recorded as [`SpiceAnalysis::Hb`]; compile the deck
+//!   with [`NonlinearNetlist::compile_hb_plan`](crate::NonlinearNetlist::compile_hb_plan).
 //! * Malformed input never panics: every failure is a line-numbered
 //!   [`SpiceError`].
 
@@ -96,6 +99,10 @@ pub enum SpiceAnalysis {
         t_start: f64,
         uic: bool,
     },
+    /// `.hb f0 nharm` — periodic steady state at fundamental `f0` Hz with
+    /// `nharm` harmonics; compile with
+    /// [`NonlinearNetlist::compile_hb_plan`](crate::NonlinearNetlist::compile_hb_plan).
+    Hb { f0: f64, harmonics: usize },
 }
 
 /// A parsed and flattened SPICE deck.
@@ -111,7 +118,7 @@ pub struct SpiceCircuit {
     pub param_defaults: Vec<(String, f64)>,
     /// `.ic V(node)=value` entries.
     pub initial_conditions: Vec<(NodeId, f64)>,
-    /// Parsed `.op` / `.dc` / `.ac` / `.tran` directives.
+    /// Parsed `.op` / `.dc` / `.ac` / `.tran` / `.hb` directives.
     pub analyses: Vec<SpiceAnalysis>,
 }
 
@@ -1051,6 +1058,37 @@ impl<'a> Parser<'a> {
                 });
                 Ok(())
             }
+            ".hb" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 2 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".hb needs `f0 nharm`".into(),
+                    });
+                }
+                let f0 = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".hb f0 '{}' is not numeric", tokens[0]),
+                })?;
+                if !f0.is_finite() || f0 <= 0.0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".hb f0 '{}' must be finite and positive", tokens[0]),
+                    });
+                }
+                let harmonics = tokens[1].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                    line: line.number,
+                    message: format!(".hb nharm '{}' is not an integer", tokens[1]),
+                })?;
+                if harmonics == 0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".hb nharm must be at least 1".into(),
+                    });
+                }
+                self.analyses.push(SpiceAnalysis::Hb { f0, harmonics });
+                Ok(())
+            }
             ".param" | ".model" | ".subckt" | ".ends" => Ok(()),
             ".include" | ".lib" | ".inc" => Err(SpiceError::UnsupportedElement {
                 line: line.number,
@@ -1236,7 +1274,7 @@ impl<'a> Parser<'a> {
         let nodes = self.require_nodes(scope, line, tokens, 2)?;
         let is_voltage = name.starts_with('v');
         let mut dc: Option<f64> = None;
-        let mut waveform: Option<Waveform> = None;
+        let mut waveform: Option<(Waveform, Option<crate::netlist::ElemValue>)> = None;
         let mut i = 3usize;
         while i < tokens.len() {
             let lower = tokens[i].to_ascii_lowercase();
@@ -1285,8 +1323,18 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         let index = match (waveform, is_voltage) {
-            (Some(waveform), true) => self.net.add_vsrc_waveform(nodes[0], nodes[1], waveform),
-            (Some(waveform), false) => self.net.add_isrc_waveform(nodes[0], nodes[1], waveform),
+            (Some((waveform, None)), true) => {
+                self.net.add_vsrc_waveform(nodes[0], nodes[1], waveform)
+            }
+            (Some((waveform, None)), false) => {
+                self.net.add_isrc_waveform(nodes[0], nodes[1], waveform)
+            }
+            (Some((waveform, Some(v0))), true) => self
+                .net
+                .add_vsrc_waveform_with_dc(nodes[0], nodes[1], waveform, v0),
+            (Some((waveform, Some(i0))), false) => self
+                .net
+                .add_isrc_waveform_with_dc(nodes[0], nodes[1], waveform, i0),
             (None, true) => {
                 let value = dc.unwrap_or(0.0);
                 self.net.add_vsrc(nodes[0], nodes[1], value)
@@ -1347,13 +1395,15 @@ impl<'a> Parser<'a> {
         Ok((kind, args))
     }
 
+    /// Lowers one source waveform together with the value the element holds
+    /// at DC when that differs from the waveform's `t = 0` sample.
     fn build_waveform(
         &mut self,
         scope: usize,
         kind: String,
         args: &[String],
         line: usize,
-    ) -> Result<Waveform, SpiceError> {
+    ) -> Result<(Waveform, Option<crate::netlist::ElemValue>), SpiceError> {
         let numeric = |this: &Self, index: usize, default: f64| -> Result<f64, SpiceError> {
             match args.get(index) {
                 Some(raw) => this.eval_value(scope, raw, line),
@@ -1369,32 +1419,20 @@ impl<'a> Parser<'a> {
                 let t_fall = numeric(self, 4, 0.0)?;
                 let t_width = numeric(self, 5, 1e30)?;
                 let period = numeric(self, 6, 0.0)?;
-                Ok(Waveform::Pulse {
-                    v1,
-                    v2,
-                    t_delay,
-                    t_rise,
-                    t_fall,
-                    t_width,
-                    period,
-                })
+                Ok((
+                    Waveform::Pulse {
+                        v1,
+                        v2,
+                        t_delay,
+                        t_rise,
+                        t_fall,
+                        t_width,
+                        period,
+                    },
+                    None,
+                ))
             }
-            "sin" => {
-                let v_offset = numeric(self, 0, 0.0)?;
-                let v_amp = numeric(self, 1, 1.0)?;
-                let freq_hz = numeric(self, 2, 1.0)?;
-                let t_delay = numeric(self, 3, 0.0)?;
-                let damping = numeric(self, 4, 0.0)?;
-                let phase_deg = numeric(self, 5, 0.0)?;
-                Ok(Waveform::Sine {
-                    v_offset,
-                    v_amp,
-                    freq_hz,
-                    t_delay,
-                    damping,
-                    phase_deg,
-                })
-            }
+            "sin" => self.build_sine(scope, args, line),
             "pwl" => {
                 let mut points = Vec::with_capacity(args.len() / 2);
                 let mut k = 0usize;
@@ -1405,7 +1443,7 @@ impl<'a> Parser<'a> {
                     k += 2;
                 }
                 points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                Ok(Waveform::Pwl(points))
+                Ok((Waveform::Pwl(points), None))
             }
             "exp" => {
                 let v1 = numeric(self, 0, 0.0)?;
@@ -1447,16 +1485,142 @@ impl<'a> Parser<'a> {
                         arena.mul(rk, &[real(-1.0), arena.mul(rk, &[delta, w2])]),
                     ],
                 );
-                Ok(Waveform::Expr {
-                    expr: value,
-                    time_sym: time,
-                })
+                Ok((
+                    Waveform::Expr {
+                        expr: value,
+                        time_sym: time,
+                    },
+                    None,
+                ))
             }
             other => Err(SpiceError::UnsupportedElement {
                 line,
                 name: format!("{other}()"),
             }),
         }
+    }
+
+    /// Lowers `SIN(vo va freq [td] [theta] [phase])`.
+    ///
+    /// A deck whose fields are all static keeps the host-evaluated
+    /// [`Waveform::Sine`]. As soon as one field names a live `.param` the
+    /// source becomes one compiled [`Waveform::Expr`] over the netlist time
+    /// symbol —
+    ///
+    /// ```text
+    /// vo + va * exp(-theta * t) * sin(2*pi*freq*t + phase)
+    /// ```
+    ///
+    /// — so transient and harmonic-balance plans evaluate it per corner and
+    /// differentiate through it. `t < td` is a gate rather than a smooth
+    /// function, so a delayed SINE cannot be lowered this way.
+    fn build_sine(
+        &self,
+        scope: usize,
+        args: &[String],
+        line: usize,
+    ) -> Result<(Waveform, Option<crate::netlist::ElemValue>), SpiceError> {
+        let val = |this: &Self, index: usize, default: f64| -> Result<ExprVal, SpiceError> {
+            match args.get(index) {
+                Some(raw) => this.build_expr(scope, raw, line, None),
+                None => Ok(ExprVal::constant(this.net.arena(), default)),
+            }
+        };
+        let v_offset = val(self, 0, 0.0)?;
+        let v_amp = val(self, 1, 1.0)?;
+        let freq_hz = val(self, 2, 1.0)?;
+        let t_delay = val(self, 3, 0.0)?;
+        let damping = val(self, 4, 0.0)?;
+        let phase_deg = val(self, 5, 0.0)?;
+        let fields = [&v_offset, &v_amp, &freq_hz, &t_delay, &damping, &phase_deg];
+        if !fields.iter().any(|f| f.live) {
+            let field = |i: usize| {
+                fields[i].numeric.ok_or_else(|| SpiceError::ExprParse {
+                    line,
+                    message: format!("sin() argument {} is not statically numeric", i + 1),
+                })
+            };
+            return Ok((
+                Waveform::Sine {
+                    v_offset: field(0)?,
+                    v_amp: field(1)?,
+                    freq_hz: field(2)?,
+                    t_delay: field(3)?,
+                    damping: field(4)?,
+                    phase_deg: field(5)?,
+                },
+                None,
+            ));
+        }
+        if t_delay.live || t_delay.numeric != Some(0.0) {
+            return Err(SpiceError::UnsupportedElement {
+                line,
+                name: "sin() with t_delay and a live parameter".into(),
+            });
+        }
+        let arena = self.net.arena();
+        let rk = RegionKind::Base;
+        let time = self.net.time_symbol();
+        let t = arena.intern_sym(rk, time);
+        let real = |v: f64| number_expr(arena, v);
+        // A live field keeps its expression; a static one collapses to a number.
+        let piece = |v: &ExprVal| -> ExprId {
+            match (v.live, v.numeric) {
+                (false, Some(value)) => real(value),
+                _ => v.expr,
+            }
+        };
+        let present = |v: &ExprVal| v.live || v.numeric != Some(0.0);
+        // Phase in radians, shared by the waveform and its `t = 0` sample.
+        let phase_rad = std::f64::consts::PI / 180.0;
+        let phase_rad_value = phase_deg.numeric.map(|d| d * phase_rad);
+        let phase_expr = if phase_deg.live {
+            arena.mul(rk, &[phase_deg.expr, real(phase_rad)])
+        } else {
+            real(phase_rad_value.unwrap_or(0.0))
+        };
+        let mut angle = arena.mul(rk, &[real(std::f64::consts::TAU), piece(&freq_hz), t]);
+        if present(&phase_deg) {
+            angle = arena.add(rk, &[angle, phase_expr]);
+        }
+        let mut value = arena.intern_fun(rk, FunKind::Sin, &[angle]);
+        if v_amp.live || v_amp.numeric != Some(1.0) {
+            value = arena.mul(rk, &[piece(&v_amp), value]);
+        }
+        if present(&damping) {
+            let decay = arena.mul(rk, &[real(-1.0), piece(&damping), t]);
+            let envelope = arena.intern_fun(rk, FunKind::Exp, &[decay]);
+            value = arena.mul(rk, &[value, envelope]);
+        }
+        if present(&v_offset) {
+            value = arena.add(rk, &[piece(&v_offset), value]);
+        }
+        // The element's DC value is the waveform's `t = 0` sample
+        // `vo + va * sin(phase)`; a compound live expression falls back to
+        // the numeric default because the DC plan takes `Sym` or a number.
+        let at_zero = if present(&phase_deg) {
+            let sine = ExprVal {
+                expr: arena.intern_fun(rk, FunKind::Sin, &[phase_expr]),
+                numeric: phase_rad_value.map(f64::sin),
+                live: phase_deg.live,
+                sym: None,
+            };
+            v_offset.combine(arena, v_amp.combine(arena, sine, b'*'), b'+')
+        } else {
+            v_offset
+        };
+        let dc = match (at_zero.sym, at_zero.numeric) {
+            (Some(sym), _) => crate::netlist::ElemValue::Sym(sym),
+            (None, Some(value)) => crate::netlist::ElemValue::Numeric(value),
+            (None, None) => crate::netlist::ElemValue::Expr(at_zero.expr),
+        };
+        Ok((
+            Waveform::Expr {
+                expr: value,
+                time_sym: time,
+            },
+            Some(dc),
+        ))
     }
 
     fn elem_vccs(

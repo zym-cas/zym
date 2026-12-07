@@ -221,3 +221,8 @@ harness = false
 name = "spice_nlcap"
 path = "benches/spice_nlcap.rs"
 harness = false
+
+[[bench]]
+name = "harmonic_balance"
+path = "benches/harmonic_balance.rs"
+harness = false
