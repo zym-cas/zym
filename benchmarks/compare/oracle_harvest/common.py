@@ -182,15 +182,14 @@ PROVENANCE_LICENSES = {
     "curated": "hand-written (no third-party source)",
 }
 
-# GPL/LGPL/source-available engines are black-box oracles only.
-BLACK_BOX_ORACLES = ["flint", "giac", "ginacsympy", "msolve", "symbolica"]
+# GPL/LGPL engines are black-box oracles only.
+BLACK_BOX_ORACLES = ["flint", "giac", "ginacsympy", "msolve"]
 
 REJECTED_SUITES = {
     "flint": "GPL-3.0: black-box oracle only, no test/source extraction",
     "giac": "GPL-3.0+: black-box oracle only, no test/source extraction",
     "ginacsympy": "GiNaC GPL family: black-box oracle only",
     "msolve": "GPL-2.0: black-box oracle only",
-    "symbolica": "Source-Available License 1.0 forbids oracle use for a CAS",
     "alkahest_source": "Alkahest is Apache-2.0 but unavailable offline; no extraction run",
 }
 

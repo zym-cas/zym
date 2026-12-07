@@ -23,8 +23,8 @@ Alkahest is Apache-2.0 but unavailable offline (no extension, ``cudarc``
 missing; ``oracle_env.md`` §10), and its test tree was not read.  SimpliPy is
 MIT but its raw stress corpus is a prefix token stream (``rootn``/``inv`` are
 not Zym built-ins) and its test expressions are float-bearing; no SimpliPy
-case is emitted.  FLINT, GiAC, GiNaC, msolve and Symbolica are GPL /
-source-available: never opened, black-box oracles only.
+case is emitted.  FLINT, GiAC, GiNaC and msolve are GPL / LGPL: never opened,
+black-box oracles only.
 
 Scope filter
 ------------
@@ -304,7 +304,6 @@ UNAVAILABLE_SOURCES = [
     ("giac", "GPL-3.0+: black-box oracle only, never opened"),
     ("ginacsympy", "GiNaC GPL family: black-box oracle only, never opened"),
     ("msolve", "GPL-2.0: black-box oracle only, never opened"),
-    ("symbolica", "Source-Available License 1.0: unavailable for a CAS benchmark, never opened"),
 ]
 
 

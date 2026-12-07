@@ -18,7 +18,7 @@ Sources
   circle/hyperbola, ...) or classical polynomial choices.  The Katsura
   standard systems follow Zym's own fixture definitions in
   ``benchmarks/compare/harnesses/msolve/run`` (``g_katsura_std``); no source
-  or test file of a GPL/LGPL/source-available engine was read.
+  or test file of a GPL/LGPL engine was read.
 * ``POOL_REJECTS`` feeds constructs that are deliberately outside Zym's
   scope through the same authoring filter, so the printed skipped counter
   records *why* they were dropped instead of hiding the decision.

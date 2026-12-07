@@ -9,9 +9,9 @@ Rules demonstrated here
 -----------------------
 * ``source`` is a provenance tag.  Hand-written cases use ``curated:...``;
   imported cases must use a permissively licensed suite (``sympy:``,
-  ``symengine:``, ``simplipy:``, ``alkahest:``).  Never copy or port GPL /
-  LGPL / source-available (FLINT, GiAC, GiNaC, msolve, Symbolica) test
-  source: those engines are black-box oracles only.
+  ``symengine:``, ``simplipy:``, ``alkahest:``).  Never copy or port
+  GPL/LGPL (FLINT, GiAC, GiNaC, msolve) test source: those engines are
+  black-box oracles only.
 * ``inputs`` values are strings in Zym infix (``^`` power, ``*``/``/``),
   never Python reprs.  Matrix entries and polynomial lists are nested
   string lists.

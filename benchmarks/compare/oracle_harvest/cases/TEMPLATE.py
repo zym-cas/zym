@@ -44,7 +44,7 @@ Provenance
 * Hand-written cases: ``c.prov("curated", "cases/<file>.py", note)``.
 * Imported expression strings: only SymPy (BSD-3), SymEngine (MIT),
   SimpliPy (MIT), Alkahest (Apache-2.0).  Use ``c.prov(suite, module,
-  test)``.  Never copy GPL/LGPL/source-available test source.
+  test)``.  Never copy GPL/LGPL test source.
 """
 
 from __future__ import annotations

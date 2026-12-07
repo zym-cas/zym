@@ -13,9 +13,8 @@ Sources and licensing
   the module path relative to the SymPy package root.
 * Cases marked ``curated:`` are hand-written from standard CAS identities and
   transformations; they are original work.
-* No GPL/LGPL/source-available suite (FLINT, GiAC, GiNaC, msolve,
-  Symbolica) was read for this module.  Those engines remain black-box
-  oracles.
+* No GPL/LGPL suite (FLINT, GiAC, GiNaC, msolve) was read for this module.
+  Those engines remain black-box oracles.
 
 Scope filtering
 ---------------
