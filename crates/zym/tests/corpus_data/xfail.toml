@@ -1,0 +1,415 @@
+# Honest expected failures for the frozen corpus.
+# Each entry names a genuine Zym gap with the frozen input/expected payload
+# and the observed runner result.  reason is one of bug | unsupported_op |
+# timeout | branch_cut.  Disputed cases are never listed: the runner logs
+# and skips them by definition.
+[[case]]
+id = "integrate_definite_integrate_2c37c865f57c"
+reason = "unsupported_op"
+evidence = 'input {"expr":"1/(1+x^4)","var":"x","lo":"0","hi":"1"}; expected {"values":["0.8669729873399110375739951638828707136522"],"dps":40}; observed: numeric evaluation of `re(integral((x^4 + 1)^-1, x, 0, 1))` failed: evalf() needs an expression without free symbols (inert integral; after the 2026-12 merge it no longer times out) [source=curated:cases/calculus.py#integrate_quartic_denominator; tier=core]'
+
+[[case]]
+id = "integrate_definite_integrate_68fc31e5f10e"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"tan(x)\",\"var\":\"x\",\"lo\":\"0\",\"hi\":\"pi/4\"}; expected {\"values\":[\"0.3465735902799726547086160607290882840378\"],\"dps\":40}; observed: evaluation: numeric evaluation of `re(integral(tan(x), x, 0, 0.7853981633974483096156608458198757210493))` failed: evalf() needs an expression without free symbols [source=curated:cases/calculus.py#integrate_tangent_quarter; tier=core]"
+
+[[case]]
+id = "integrate_definite_integrate_7390f9095257"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x^(4/3)*log(x)\",\"var\":\"x\",\"lo\":\"0\",\"hi\":\"1\"}; expected {\"values\":[\"-0.183673469387755102040816326530612244898\"],\"dps\":40}; observed: evaluation: numeric evaluation of `re(integral(x^1.333333333333333333333333333333333333333*log(x), x, 0, 1))` failed: evalf() needs an expression without free symbols [source=sympy:integrals/tests/test_heurisch.py#test_heurisch_issue_26930; tier=core]"
+
+[[case]]
+id = "integrate_definite_integrate_8100039290ff"
+reason = "timeout"
+evidence = "input {\"expr\":\"(1+cos(2*x))/(3-2*cos(2*x))\",\"var\":\"x\",\"lo\":\"0\",\"hi\":\"pi\"}; expected {\"values\":[\"1.941611038725466577346865629962695957634\"],\"dps\":40}; observed: timed out after 10.0s (per-case budget 10s; the operation did not terminate); profile note: debug builds return an inert Integral (unsupported_op) before the budget expires [source=sympy:integrals/tests/test_integrals.py#test_issue_8623; tier=frontier]"
+
+[[case]]
+id = "integrate_definite_integrate_924b826c8ff9"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1/(x^5+1)\",\"var\":\"x\",\"lo\":\"2\",\"hi\":\"4\"}; expected {\"values\":[\"0.01443610888867404530189106465699693777877\"],\"dps\":40}; observed: evaluation: numeric evaluation of `re(integral((x^5 + 1)^-1, x, 2, 4))` failed: evalf() needs an expression without free symbols [source=sympy:integrals/tests/test_integrals.py#test_evalf_issue_939; tier=frontier]"
+
+[[case]]
+id = "integrate_definite_integrate_c2f6114ae696"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"sqrt(1-x^3)\",\"var\":\"x\",\"lo\":\"0\",\"hi\":\"1\"}; expected {\"values\":[\"0.8413092631952725567050114474301764812778\"],\"dps\":40}; observed: evaluation: numeric evaluation of `re(integral(sqrt(x^3*-1 + 1), x, 0, 1))` failed: evalf() needs an expression without free symbols [source=sympy:integrals/tests/test_integrals.py#test_issue_14144; tier=frontier]"
+
+[[case]]
+id = "integrate_definite_integrate_df119d2dbe88"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1/sqrt(1-x^3)\",\"var\":\"x\",\"lo\":\"0\",\"hi\":\"1\"}; expected {\"values\":[\"1.402182105325454261174931702133461028973\"],\"dps\":40}; observed: evaluation: numeric evaluation of `re(integral(sqrt(x^3*-1 + 1)^-1, x, 0, 1))` failed: evalf() needs an expression without free symbols [source=sympy:integrals/tests/test_integrals.py#test_issue_14144; tier=frontier]"
+
+[[case]]
+id = "integrate_definite_integrate_f697a8c968a1"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(2-cos(x))\",\"var\":\"x\",\"lo\":\"0\",\"hi\":\"pi\"}; expected {\"values\":[\"1.813799364234217850594078257642155732284\"],\"dps\":40}; observed: no numeric value matches expected[0] [1.813799364234217850594078257642155732284 + 0*I] within 1e-9; got [[0 + 0*I]] [source=sympy:integrals/tests/test_integrals.py#test_issue_8623; tier=core]"
+
+[[case]]
+id = "integrate_integrate_22995fe4b2e9"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x^(4/3)*log(x)\",\"var\":\"x\"}; expected {\"expr\":\"3*x^(7/3)*log(x)/7 - 9*x^(7/3)/49\"}; observed: integrate left the integral unevaluated (inert Integral node) [source=sympy:integrals/tests/test_heurisch.py#test_heurisch_issue_26930; tier=core]"
+
+[[case]]
+id = "limit_limit_0036899ab134"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"asin(sin(x)/x)\",\"var\":\"x\",\"point\":\"0\",\"dir\":\"both\"}; expected {\"expr\":\"pi/2\"}; observed: expected mismatch: got `limit(asin(sin(x)/x), x, 0)`, expected `pi/2`; limit_limit_0036899ab134 (limit.jsonl:1): probe 0: probe evaluation of `limit(asin(sin(x)/x), x, 0)` failed: numeric evaluation error: unsupported operation: limit [source=sympy:series/tests/test_limits.py#test_issue_25847; tier=core]"
+
+[[case]]
+id = "limit_limit_09359030e630"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"((1+x)^(1/x)-E)/x\",\"var\":\"x\",\"point\":\"0\",\"dir\":\"both\"}; expected {\"expr\":\"-E/2\"}; observed: expected mismatch: got `limit(((x + 1)^(1/x) - e)/x, x, 0)`, expected `-e/2`; limit_limit_09359030e630 (limit.jsonl:4): probe 0: probe evaluation of `limit(((x + 1)^(1/x) - e)/x, x, 0)` failed: numeric evaluation error: unsupported operation: limit [source=sympy:series/tests/test_limits.py#test_issue_20365; tier=frontier]"
+
+[[case]]
+id = "limit_limit_41e3939caddd"
+reason = "bug"
+evidence = "input {\"expr\":\"(exp(x)-exp(-x))/x\",\"var\":\"x\",\"point\":\"0\",\"dir\":\"both\"}; expected {\"expr\":\"2\"}; observed: expected mismatch: got `0`, expected `2`; limit_limit_41e3939caddd (limit.jsonl:15): probe 0 value mismatch: got [0.0, 0.0], expected [2.0, 0.0] (got `0`, expected `2`) [source=curated:cases/calculus.py#limit_hyperbolic_sine_over_x; tier=core]"
+
+[[case]]
+id = "limit_limit_6b1910eb8ab7"
+reason = "bug"
+evidence = "input {\"expr\":\"atan(x)+sqrt(x+1)-sqrt(x)\",\"var\":\"x\",\"point\":\"oo\",\"dir\":\"both\"}; expected {\"expr\":\"pi/2\"}; observed: expected mismatch: got `0`, expected `pi/2`; limit_limit_6b1910eb8ab7 (limit.jsonl:24): probe 0 value mismatch: got [0.0, 0.0], expected [1.5707963267948966, 0.0] (got `0`, expected `pi/2`) [source=sympy:series/tests/test_limits.py#test_atan; tier=core]"
+
+[[case]]
+id = "limit_limit_7397b1284742"
+reason = "bug"
+evidence = "input {\"expr\":\"(3^(1/x)+5^(1/x))^x\",\"var\":\"x\",\"point\":\"0\",\"dir\":\"right\"}; expected {\"expr\":\"5\"}; observed: expected mismatch: got `1`, expected `5`; limit_limit_7397b1284742 (limit.jsonl:28): probe 0 value mismatch: got [1.0, 0.0], expected [5.0, 0.0] (got `1`, expected `5`) [source=sympy:series/tests/test_gruntz.py#test_limit4; tier=frontier]"
+
+[[case]]
+id = "limit_limit_7505d32bfd73"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(-x^3*log(x)^3+(x-1)*(x+1)^2*log(x+1)^3)/(x^2*log(x)^3)\",\"var\":\"x\",\"point\":\"oo\",\"dir\":\"both\"}; expected {\"expr\":\"1\"}; observed: expected mismatch: got `limit(((x - 1)*log(x + 1)^3*(x + 1)^2 - x^3*log(x)^3)/(x^2*log(x)^3), x, oo)`, expected `1`; limit_limit_7505d32bfd73 (limit.jsonl:29): probe 0: probe evaluation of `limit(((x - 1)*log(x + 1)^3*(x + 1)^2 - x^3*log(x)^3)/(x^2*log(x)^3), x, oo)` failed: numeric evaluation error: unsupported operation: limit [source=sympy:series/tests/test_limits.py#test_issue_13416; tier=core]"
+
+[[case]]
+id = "limit_limit_a07bf99692f1"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x-log(1+exp(x))\",\"var\":\"x\",\"point\":\"oo\",\"dir\":\"both\"}; expected {\"expr\":\"0\"}; observed: expected mismatch: got `limit(x - log(exp(x) + 1), x, oo)`, expected `0`; limit_limit_a07bf99692f1 (limit.jsonl:39): probe 0: probe evaluation of `limit(x - log(exp(x) + 1), x, oo)` failed: numeric evaluation error: unsupported operation: limit [source=sympy:series/tests/test_gruntz.py#test_limit3; tier=core]"
+
+[[case]]
+id = "limit_limit_c9de0ed42c53"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"sin(x)/x\",\"var\":\"x\",\"point\":\"oo\",\"dir\":\"both\"}; expected {\"expr\":\"0\"}; observed: expected mismatch: got `limit(sin(x)/x, x, oo)`, expected `0`; limit_limit_c9de0ed42c53 (limit.jsonl:48): probe 0: probe evaluation of `limit(sin(x)/x, x, oo)` failed: numeric evaluation error: unsupported operation: limit [source=sympy:series/tests/test_limits.py#test_issue_5184; tier=core]"
+
+[[case]]
+id = "limit_limit_d8c457bb1dce"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1+(1+1/x)^x\",\"var\":\"x\",\"point\":\"oo\",\"dir\":\"both\"}; expected {\"expr\":\"1 + E\"}; observed: expected mismatch: got `limit((1/x + 1)^x + 1, x, oo)`, expected `1 + e`; limit_limit_d8c457bb1dce (limit.jsonl:51): probe 0: probe evaluation of `limit((1/x + 1)^x + 1, x, oo)` failed: numeric evaluation error: unsupported operation: limit [source=sympy:series/tests/test_limits.py#test_exponential; tier=core]"
+
+[[case]]
+id = "poly_cancel_ac725ff8b3d1"
+reason = "bug"
+evidence = "input {\"expr\":\"(x^2+2*x+1)/(x+1)\"}; expected {\"expr\":\"x + 1\"}; observed: expected mismatch: got `1/(x + 1)`, expected `x + 1`; poly_cancel_ac725ff8b3d1 (poly.jsonl:23): probe 0 value mismatch: got [0.5504257936187417, -0.08564190127687045], expected [1.773832785369065, 0.2759943557286829] (got `1/(x + 1)`, expected `x + 1`) [source=curated:cases/poly.py#cancel_perfect_square; tier=core]"
+
+[[case]]
+id = "series_series_8ed0f7991c32"
+reason = "bug"
+evidence = "input {\"expr\":\"atan(x)\",\"var\":\"x\",\"point\":\"oo\",\"order\":6}; expected {\"expr\":\"pi/2 - 1/x + 1/(3*x^3) - 1/(5*x^5)\"}; observed: probe 0 value mismatch: got [-0.07038277777884241, -0.03874565236239394], expected [2.166879443787051, 0.11074356179428248] (got `1/(3*x^3) - 1/(5*x^5)`, expected `1/(3*x^3) + pi/2 - 1/(5*x^5) - 1/x`) [source=sympy:series/tests/test_series.py#test_issue_15539; tier=core]"
+
+[[case]]
+id = "series_series_e04a5b2d41d6"
+reason = "bug"
+evidence = "input {\"expr\":\"atan(x)\",\"var\":\"x\",\"point\":\"-oo\",\"order\":6}; expected {\"expr\":\"-pi/2 - 1/x + 1/(3*x^3) - 1/(5*x^5)\"}; observed: probe 0 value mismatch: got [-0.1036136243284635, 0.043526439555585855], expected [-2.2443660523705695, 0.12197915003295454] (got `1/(3*(-x)^3) - 1/(5*(-x)^5)`, expected `1/(3*x^3) - 1/(5*x^5) - 1/x - pi/2`) [source=sympy:series/tests/test_series.py#test_issue_15539; tier=core]"
+
+[[case]]
+id = "simplify_simplify_2b67d03fb4dc"
+reason = "bug"
+evidence = "input {\"expr\":\"log(2*sin(x)^2 + 2*cos(x)^2)\"}; expected {\"expr\":\"log(2)\"}; observed: probe 0 value mismatch: got [0.0, 0.0], expected [0.6931471805599453, 0.0] (got `0`, expected `log(2)`) [source=sympy:simplify/tests/test_trigsimp.py#test_trigsimp1; tier=core]"
+
+[[case]]
+id = "simplify_simplify_56e208acb2e7"
+reason = "bug"
+evidence = "input {\"expr\":\"2*sin(x)^2 + 2*cos(x)^2\"}; expected {\"expr\":\"2\"}; observed: probe 0 value mismatch: got [1.0, 0.0], expected [2.0, 0.0] (got `1`, expected `2`) [source=sympy:simplify/tests/test_trigsimp.py#test_trigsimp1; tier=core]"
+
+[[case]]
+id = "solve_roots_472638c116ab"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(x+sqrt(2))^3-7\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-sqrt(2) + 7^(1/3)\",\"mult\":1},{\"expr\":\"-sqrt(2) - 7^(1/3)/2 + sqrt(3)*7^(1/3)*I/2\",\"mult\":1},{\"expr\":\"-sqrt(2) - 7^(1/3)/2 - sqrt(3)*7^(1/3)*I/2\",\"mult\":1}],\"unit\":\"1\"}; observed: factor multiset mismatch: got [] expected [(\"x-(-sqrt(2)-7^(1/3)/2-7^(1/3)*sqrt(3)*I/2)\", 1), (\"x-(7^(1/3)*sqrt(3)*I/2-sqrt(2)-7^(1/3)/2)\", 1), (\"x-(7^(1/3)-sqrt(2))\", 1)]; probe check: solve_roots_472638c116ab (solve.jsonl:8): probe 0: root product mismatch: got [1.0, 0.0], expected [-5.229732977133846, 2.0889079806208737] [source=sympy:polys/tests/test_polyroots.py#test_roots0; tier=core]"
+
+[[case]]
+id = "solve_roots_5f8bd1e367dc"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x^3-2*x^2+6*sqrt(2)*x^2-8*sqrt(2)*x+23*x-14+14*sqrt(2)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-2*sqrt(2) - 1\",\"mult\":1},{\"expr\":\"1 - 2*sqrt(2)\",\"mult\":1},{\"expr\":\"2 - 2*sqrt(2)\",\"mult\":1}],\"unit\":\"1\"}; observed: factor multiset mismatch: got [] expected [(\"x-(-2*sqrt(2)+1)\", 1), (\"x-(-2*sqrt(2)+2)\", 1), (\"x-(-2*sqrt(2)-1)\", 1)]; probe check: solve_roots_5f8bd1e367dc (solve.jsonl:14): probe 0: root product mismatch: got [1.0, 0.0], expected [0.682905724608399, 1.6206364865877994] [source=sympy:polys/tests/test_polyroots.py#test_roots0; tier=core]"
+
+[[case]]
+id = "solve_roots_875866081090"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x^3-y\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-y^(1/3)/2 + sqrt(3)*I*y^(1/3)/2\",\"mult\":1},{\"expr\":\"-y^(1/3)/2 - sqrt(3)*I*y^(1/3)/2\",\"mult\":1},{\"expr\":\"y^(1/3)\",\"mult\":1}],\"unit\":\"1\"}; observed: factor multiset mismatch: got [(\"x-y^(1/3)\", 1)] expected [(\"x-(-y^(1/3)/2-y^(1/3)*sqrt(3)*I/2)\", 1), (\"x-(y^(1/3)*sqrt(3)*I/2-y^(1/3)/2)\", 1), (\"x-y^(1/3)\", 1)]; probe check: solve_roots_875866081090 (solve.jsonl:18): probe 0: root product mismatch: got [-0.8137176272652101, -0.06220923039579784], expected [0.48988792990585334, -0.8235670381350629] [source=sympy:polys/tests/test_polyroots.py#test_roots_cubic; tier=core]"
+
+[[case]]
+id = "solve_solve_0c32b7f9e389"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(x^2-1)^2-a\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-sqrt(1 - sqrt(a))\",\"mult\":1},{\"expr\":\"-sqrt(sqrt(a) + 1)\",\"mult\":1},{\"expr\":\"sqrt(1 - sqrt(a))\",\"mult\":1},{\"expr\":\"sqrt(sqrt(a) + 1)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x+sqrt(-sqrt(a)+1)\", \"x+sqrt(sqrt(a)+1)\", \"x-sqrt(-sqrt(a)+1)\", \"x-sqrt(sqrt(a)+1)\"]; probe check: solve_solve_0c32b7f9e389 (solve.jsonl:43): probe 0: root product mismatch: got [1.0, 0.0], expected [0.39802853841233027, -2.2659817050970212] [source=sympy:solvers/tests/test_solvers.py#test_solve_polynomial1; tier=frontier]"
+
+[[case]]
+id = "solve_solve_12c7b174b3aa"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"atan(x)-1\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"tan(1)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-tan(1)\"]; probe check: solve_solve_12c7b174b3aa (solve.jsonl:44): probe 0: root product mismatch: got [1.0, 0.0], expected [-2.5200479821735655, 0.3051646478708834] [source=sympy:solvers/tests/test_solvers.py#test_issue_4671_4463_4467; tier=core]"
+
+[[case]]
+id = "solve_solve_23551e8fd992"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"2^x+4^x\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"I*pi/log(2)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-I*pi/log(2)\"]; probe check: solve_solve_23551e8fd992 (solve.jsonl:47): probe 0: root product mismatch: got [1.0, 0.0], expected [-1.1365838763274154, -4.159343417500957] [source=sympy:solvers/tests/test_solvers.py#test_issues_6819_6820_6821_6248_8692_25777_25779; tier=core]"
+
+[[case]]
+id = "solve_solve_42d25d24081b"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x+1/x-1\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"1/2 + sqrt(3)*I/2\",\"mult\":1},{\"expr\":\"1/2 - sqrt(3)*I/2\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(-sqrt(3)*I/2+1/2)\", \"x-(sqrt(3)*I/2+1/2)\"]; probe check: solve_solve_42d25d24081b (solve.jsonl:54): probe 0: root product mismatch: got [1.0, 0.0], expected [0.6978512575492154, 0.918079209662566] [source=sympy:solvers/tests/test_solvers.py#test_solve_polynomial_cv_2; tier=core]"
+
+[[case]]
+id = "solve_solve_449941eb6892"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"2*x/(x+2)-1\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"2\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-2\"]; probe check: solve_solve_449941eb6892 (solve.jsonl:56): probe 0: root product mismatch: got [1.0, 0.0], expected [-1.6184532098346103, 0.5522326423368813] [source=sympy:solvers/tests/test_solvers.py#test_PR1964; tier=core]"
+
+[[case]]
+id = "solve_solve_4f3b7c8c8cb7"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"-a*x+2*x*log(x)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"exp(a/2)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-exp(a/2)\"]; probe check: solve_solve_4f3b7c8c8cb7 (solve.jsonl:59): probe 0: root product mismatch: got [1.0, 0.0], expected [-3.022340487185668, -0.18615522657288197] [source=sympy:solvers/tests/test_solvers.py#test_issue_4463; tier=core]"
+
+[[case]]
+id = "solve_solve_5a60429caf0a"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"2*log(3*x+4)-3\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-4/3 + exp(3/2)/3\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(exp(3/2)/3-4/3)\"]; probe check: solve_solve_5a60429caf0a (solve.jsonl:61): probe 0: root product mismatch: got [1.0, 0.0], expected [0.5443931001025197, 0.3651658613817907] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "solve_solve_5d19e626f233"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"exp(x/y)*exp(-z/y)-2\",\"var\":\"y\"}; expected {\"roots\":[{\"expr\":\"x/log(2) - z/log(2)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"y-(x/log(2)-z/log(2))\"]; probe check: solve_solve_5d19e626f233 (solve.jsonl:62): probe 0: root product mismatch: got [1.0, 0.0], expected [2.627857589456922, -0.15351649117993393] [source=sympy:solvers/tests/test_solvers.py#test_PR1964; tier=core]"
+
+[[case]]
+id = "solve_solve_6bc3520dbdd0"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(1-x-I)^4\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"1 - I\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(-I+1)\"]; probe check: solve_solve_6bc3520dbdd0 (solve.jsonl:65): probe 0: root product mismatch: got [1.0, 0.0], expected [-1.7789705486505738, 1.255208850722407] [source=sympy:solvers/tests/test_solvers.py#test_issue_17454; tier=core]"
+
+[[case]]
+id = "solve_solve_871d57fe484a"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(a*x+b)*(exp(x)-3)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-b/a\",\"mult\":1},{\"expr\":\"log(3)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"b/a+x\", \"x-log(3)\"]; probe check: solve_solve_871d57fe484a (solve.jsonl:69): probe 0: root product mismatch: got [1.0, 0.0], expected [-1.0696310443452917, 0.1917862432929212] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "solve_solve_899cee93afa0"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"sqrt(x)+x^(1/3)+x^(1/4)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"0\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x\"]; probe check: solve_solve_899cee93afa0 (solve.jsonl:70): probe 0: root product mismatch: got [1.0, 0.0], expected [-0.012949292492222764, 0.3733288097570781] [source=sympy:solvers/tests/test_solvers.py#test_solve_polynomial_cv_1a; tier=core]"
+
+[[case]]
+id = "solve_solve_8dd60ab345e2"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"sinh(x)+tanh(x)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"0\",\"mult\":1},{\"expr\":\"I*pi\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x\", \"x-I*pi\"]; probe check: solve_solve_8dd60ab345e2 (solve.jsonl:71): probe 0: root product mismatch: got [1.0, 0.0], expected [2.5244039490411754, 2.2484722149942216] [source=sympy:solvers/tests/test_solvers.py#test_rewrite_trig; tier=core]"
+
+[[case]]
+id = "solve_solve_9c8c45ab72dd"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"3-(sinh(a*x)+cosh(a*x))\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"log(3)/a\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-log(3)/a\"]; probe check: solve_solve_9c8c45ab72dd (solve.jsonl:72): probe 0: root product mismatch: got [1.0, 0.0], expected [0.5992238048854979, 2.0226174736070677] [source=sympy:solvers/tests/test_solvers.py#test_issue_4671_4463_4467; tier=core]"
+
+[[case]]
+id = "solve_solve_a48c05e084a7"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"sqrt(x)+sqrt(sqrt(x))-4\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"49/2 - 9*sqrt(17)/2\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(-9*sqrt(17)/2+49/2)\"]; probe check: solve_solve_a48c05e084a7 (solve.jsonl:74): probe 0: root product mismatch: got [1.0, 0.0], expected [-5.194882397346147, 0.7020576100702509] [source=sympy:solvers/tests/test_solvers.py#test_PR1964; tier=frontier]"
+
+[[case]]
+id = "solve_solve_aae2998f3e60"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x*(x^(1/3)-3)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"0\",\"mult\":1},{\"expr\":\"27\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x\", \"x-27\"]; probe check: solve_solve_aae2998f3e60 (solve.jsonl:76): probe 0: root product mismatch: got [1.0, 0.0], expected [-14.426046072377712, -13.973489414777728] [source=sympy:solvers/tests/test_solvers.py#test_solve_polynomial_cv_1b; tier=core]"
+
+[[case]]
+id = "solve_solve_ac385b338829"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x+sqrt(x)-2\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"1\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-1\"]; probe check: solve_solve_ac385b338829 (solve.jsonl:77): probe 0: root product mismatch: got [1.0, 0.0], expected [0.477964691292204, 0.6355059558633251] [source=sympy:solvers/tests/test_solvers.py#test_issue_4793; tier=core]"
+
+[[case]]
+id = "solve_solve_b2fb0494a0dd"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"y-a*x^b\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"(y/a)^(1/b)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(y/a)^(1/b)\"]; probe check: solve_solve_b2fb0494a0dd (solve.jsonl:79): probe 0: root product mismatch: got [1.0, 0.0], expected [-15.46270444787552, 14.181270674565257] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "solve_solve_b4a9f83497c9"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x^(2/x)-2\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"2\",\"mult\":1},{\"expr\":\"4\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-2\", \"x-4\"]; probe check: solve_solve_b4a9f83497c9 (solve.jsonl:81): probe 0: root product mismatch: got [1.0, 0.0], expected [4.467560933497755, -1.323372492641484] [source=sympy:solvers/tests/test_solvers.py#test_issue_15731; tier=frontier]"
+
+[[case]]
+id = "solve_solve_b813c770dec9"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"log(x-3)+log(x+3)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"sqrt(10)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-sqrt(10)\"]; probe check: solve_solve_b813c770dec9 (solve.jsonl:82): probe 0: root product mismatch: got [1.0, 0.0], expected [-2.146822647264957, 0.5912813027137414] [source=sympy:solvers/tests/test_solvers.py#test_issue_7190; tier=core]"
+
+[[case]]
+id = "solve_solve_ba82423726b5"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"tanh(x-1)*tanh(x+1)+1\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-3*I*pi/4\",\"mult\":1},{\"expr\":\"-I*pi/4\",\"mult\":1},{\"expr\":\"3*I*pi/4\",\"mult\":1},{\"expr\":\"I*pi/4\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x+3*I*pi/4\", \"x+I*pi/4\", \"x-3*I*pi/4\", \"x-I*pi/4\"]; probe check: solve_solve_ba82423726b5 (solve.jsonl:84): probe 0: root product mismatch: got [1.0, 0.0], expected [15.97470427217653, -10.948852465934683] [source=sympy:solvers/tests/test_solvers.py#test_issue_6056; tier=core]"
+
+[[case]]
+id = "solve_solve_bc2106f3e4ad"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1-log(a+4*x^2)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-sqrt(E - a)/2\",\"mult\":1},{\"expr\":\"sqrt(E - a)/2\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x+sqrt(-a+e)/2\", \"x-sqrt(-a+e)/2\"]; probe check: solve_solve_bc2106f3e4ad (solve.jsonl:87): probe 0: root product mismatch: got [1.0, 0.0], expected [-0.32175704017523465, -0.22352670552376241] [source=sympy:solvers/tests/test_solvers.py#test_issue_4671_4463_4467; tier=core]"
+
+[[case]]
+id = "solve_solve_bf812d114278"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"y-b/(1+a*x)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"b/(a*y) - 1/a\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(b/(a*y)-1/a)\"]; probe check: solve_solve_bf812d114278 (solve.jsonl:89): probe 0: root product mismatch: got [1.0, 0.0], expected [0.2497516573138655, 0.07571720354021788] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "solve_solve_dd324afb3e27"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"y-b*exp(a/x)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"a/log(y/b)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-a/log(y/b)\"]; probe check: solve_solve_dd324afb3e27 (solve.jsonl:96): probe 0: root product mismatch: got [1.0, 0.0], expected [0.036819057767291566, 0.03355053165379901] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "solve_solve_e84878cb67ba"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"x^(x+1/2)-4*sqrt(2)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"2\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-2\"]; probe check: solve_solve_e84878cb67ba (solve.jsonl:99): probe 0: root product mismatch: got [1.0, 0.0], expected [-1.0675526934313555, 0.4182455924452934] [source=sympy:solvers/tests/test_solvers.py#test_issue_15731; tier=frontier]"
+
+[[case]]
+id = "solve_solve_e85c2a4c1d86"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"y-b*x/(a+x)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"a*y/(b - y)\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-a*y/(b-y)\"]; probe check: solve_solve_e85c2a4c1d86 (solve.jsonl:100): probe 0: root product mismatch: got [1.0, 0.0], expected [-0.937484997009538, 1.3259033884195865] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "solve_solve_eb9f1c168c9f"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"2*x+sqrt(2*x^2)-21\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"21 - 21*sqrt(2)/2\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-(-21*sqrt(2)/2+21)\"]; probe check: solve_solve_eb9f1c168c9f (solve.jsonl:101): probe 0: root product mismatch: got [1.0, 0.0], expected [-5.298375888424094, 0.415697464782116] [source=sympy:solvers/tests/test_solvers.py#test_issue_21852; tier=frontier]"
+
+[[case]]
+id = "solve_solve_f25168b36c67"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(x/2)^(2/x)-sqrt(2)\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"4\",\"mult\":1},{\"expr\":\"8\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x-4\", \"x-8\"]; probe check: solve_solve_f25168b36c67 (solve.jsonl:102): probe 0: root product mismatch: got [1.0, 0.0], expected [45.63694431866775, -9.530121664413333] [source=sympy:solvers/tests/test_solvers.py#test_issue_15731; tier=frontier]"
+
+[[case]]
+id = "solve_solve_fd060df81403"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(2*x+8)*(8+exp(x))\",\"var\":\"x\"}; expected {\"roots\":[{\"expr\":\"-4\",\"mult\":1},{\"expr\":\"3*log(2) + I*pi\",\"mult\":1}],\"unit\":\"1\"}; observed: solution set mismatch: got [], expected [\"x+4\", \"x-(I*pi+3*log(2))\"]; probe check: solve_solve_fd060df81403 (solve.jsonl:104): probe 0: root product mismatch: got [1.0, 0.0], expected [-7.524386453441803, -9.115563225859306] [source=sympy:solvers/tests/test_solvers.py#test_solve_transcendental; tier=core]"
+
+[[case]]
+id = "sum_sum_0498ed595bb9"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1/n^2\",\"var\":\"n\",\"lo\":\"1\",\"hi\":\"oo\"}; expected {\"expr\":\"pi^2/6\"}; observed: probe 0: probe evaluation of `sum(1/n^2, n, 1, oo)` failed: numeric evaluation error: unsupported operation: sum [source=sympy:concrete/tests/test_sums_products.py#test_Sum_doit; tier=core]"
+
+[[case]]
+id = "sum_sum_183325a725ac"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(4*k^2-1)\",\"var\":\"k\",\"lo\":\"1\",\"hi\":\"oo\"}; expected {\"expr\":\"1/2\"}; observed: probe 0: probe evaluation of `nan` was not finite [source=curated:cases/calculus.py#sum_odd_telescoping; tier=core]"
+
+[[case]]
+id = "sum_sum_1d566b898117"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"3^(-n)\",\"var\":\"n\",\"lo\":\"4\",\"hi\":\"oo\"}; expected {\"expr\":\"1/54\"}; observed: probe 0: probe evaluation of `sum(3^(-n), n, 4, oo)` failed: numeric evaluation error: unsupported operation: sum [source=sympy:concrete/tests/test_sums_products.py#test_geometric_sums; tier=core]"
+
+[[case]]
+id = "sum_sum_40095899d2f3"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(k^2-1)\",\"var\":\"k\",\"lo\":\"2\",\"hi\":\"oo\"}; expected {\"expr\":\"3/4\"}; observed: probe 0: probe evaluation of `nan` was not finite [source=curated:cases/calculus.py#sum_quadratic_telescoping; tier=core]"
+
+[[case]]
+id = "sum_sum_7918a6057f94"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"k^3/2^k\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"oo\"}; expected {\"expr\":\"26\"}; observed: probe 0: probe evaluation of `sum(k^3/2^k, k, 0, oo)` failed: numeric evaluation error: unsupported operation: sum [source=curated:cases/calculus.py#sum_cubic_weighted_geometric; tier=core]"
+
+[[case]]
+id = "sum_sum_7ca5acfeb9bc"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"k/(2^k)\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"oo\"}; expected {\"expr\":\"2\"}; observed: probe 0: probe evaluation of `sum(k/2^k, k, 0, oo)` failed: numeric evaluation error: unsupported operation: sum [source=curated:cases/calculus.py#sum_weighted_geometric; tier=frontier]"
+
+[[case]]
+id = "sum_sum_897ab79fba59"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(n*(n+1))\",\"var\":\"n\",\"lo\":\"1\",\"hi\":\"oo\"}; expected {\"expr\":\"1\"}; observed: probe 0: probe evaluation of `nan` was not finite [source=curated:cases/calculus.py#sum_telescoping_infinite; tier=core]"
+
+[[case]]
+id = "sum_sum_8a74ef286f3a"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1/n^4\",\"var\":\"n\",\"lo\":\"1\",\"hi\":\"oo\"}; expected {\"expr\":\"pi^4/90\"}; observed: probe 0: probe evaluation of `sum(1/n^4, n, 1, oo)` failed: numeric evaluation error: unsupported operation: sum [source=sympy:concrete/tests/test_sums_products.py#test_hypersum; tier=core]"
+
+[[case]]
+id = "sum_sum_979742f09299"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"1/k^2\",\"var\":\"k\",\"lo\":\"1\",\"hi\":\"10\"}; expected {\"expr\":\"1968329/1270080\"}; observed: probe 0: probe evaluation of `sum(1/k^2, k, 1, 10)` failed: numeric evaluation error: unsupported operation: sum [source=curated:cases/calculus.py#sum_numeric_zeta_partial; tier=core]"
+
+[[case]]
+id = "sum_sum_9e5a0c3a5ee6"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"k^2/2^k\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"oo\"}; expected {\"expr\":\"6\"}; observed: probe 0: probe evaluation of `sum(k^2/2^k, k, 0, oo)` failed: numeric evaluation error: unsupported operation: sum [source=curated:cases/calculus.py#sum_quadratic_weighted_geometric; tier=core]"
+
+[[case]]
+id = "sum_sum_c21250b87d85"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(k*(k+1)*(k+2)*(k+3))\",\"var\":\"k\",\"lo\":\"1\",\"hi\":\"oo\"}; expected {\"expr\":\"1/18\"}; observed: probe 0: probe evaluation of `nan` was not finite [source=curated:cases/calculus.py#sum_quadruple_telescoping; tier=core]"
+
+[[case]]
+id = "sum_sum_e53384430bde"
+reason = "bug"
+evidence = "input {\"expr\":\"(-1/2)^k\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"oo\"}; expected {\"expr\":\"2/3\"}; observed: probe 0: probe evaluation of `-2*(-1/2)^oo/3 + 2/3` was not finite [source=curated:cases/calculus.py#sum_alternating_geometric; tier=core]"
+
+[[case]]
+id = "sum_sum_e7a7d4bdd9d7"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"(-1)^k/(2*k+1)\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"oo\"}; expected {\"expr\":\"pi/4\"}; observed: probe 0: probe evaluation of `sum((-1)^k/(2*k + 1), k, 0, oo)` failed: numeric evaluation error: unsupported operation: sum [source=curated:cases/calculus.py#sum_leibniz_series; tier=frontier]"
+
+[[case]]
+id = "sum_sum_edc277a250b7"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(k*(k+1)*(k+2))\",\"var\":\"k\",\"lo\":\"1\",\"hi\":\"oo\"}; expected {\"expr\":\"1/4\"}; observed: probe 0: probe evaluation of `nan` was not finite [source=curated:cases/calculus.py#sum_triple_telescoping; tier=core]"
+
+[[case]]
+id = "sum_sum_fd45b83d7092"
+reason = "bug"
+evidence = "input {\"expr\":\"1/(k^2+3*k+2)\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"oo\"}; expected {\"expr\":\"1\"}; observed: probe 0: probe evaluation of `nan` was not finite [source=curated:cases/calculus.py#sum_shifted_telescoping; tier=core]"
+
+[[case]]
+id = "sum_sum_ffa342a10426"
+reason = "unsupported_op"
+evidence = "input {\"expr\":\"2^(-k)\",\"var\":\"k\",\"lo\":\"0\",\"hi\":\"n\"}; expected {\"expr\":\"2 - 1/2^n\"}; observed: probe 0: probe evaluation of `sum(2^(-k), k, 0, n)` failed: numeric evaluation error: unsupported operation: sum [source=curated:cases/calculus.py#sum_halving_geometric; tier=core]"
+
+[[case]]
+id = "trig_fu_8d14ce60c9ad"
+reason = "bug"
+evidence = "input {\"expr\":\"sin(3*x)*cos(x) - cos(3*x)*sin(x)\"}; expected {\"expr\":\"sin(2*x)\"}; observed: probe 0 value mismatch: got [-4.624479984829705, -0.6514935906194844], expected [-2.3122399924148525, -0.32574679530974204] (got `-4*cos(-x)*sin(-x)`, expected `sin(2*x)`) [source=curated:cases/simplify.py#fu_sine_double_angle_difference; tier=core]"
+
+[[case]]
+id = "trig_fu_d99248c5333a"
+reason = "bug"
+evidence = "input {\"expr\":\"cos(1)*sin(3) - sin(1)*cos(3)\"}; expected {\"expr\":\"sin(2)\"}; observed: expressions differ and the case has no probes to establish equivalence: got `2*sin(2)`, expected `sin(2)` [source=sympy:simplify/tests/test_fu.py#test_TR10i; tier=core]"
+
+[[case]]
+id = "trig_fu_e3b79bf06db6"
+reason = "bug"
+evidence = "input {\"expr\":\"sin(x)*cos(y) - cos(x)*sin(y)\"}; expected {\"expr\":\"sin(x - y)\"}; observed: probe 0 value mismatch: got [-2.0762290589809633, 0.026105672876569636], expected [-1.0381145294904817, 0.013052836438284816] (got `2*sin(x - y)`, expected `sin(x - y)`) [source=curated:cases/simplify.py#fu_sine_subtraction; tier=core]"
+
+[[case]]
+id = "trig_trigsimp_0ba945f30511"
+reason = "bug"
+evidence = "input {\"expr\":\"1/sin(x)^2 - 1\"}; expected {\"expr\":\"tan(x)^(-2)\"}; observed: probe 0 value mismatch: got [4.469475096950876, 0.6279844727759654], expected [-4.469475096950877, -0.6279844727759654] (got `-cot(x)^2`, expected `1/tan(x)^2`) [source=sympy:simplify/tests/test_trigsimp.py#test_trigsimp1; tier=core]"
+
+[[case]]
+id = "trig_trigsimp_4ef58c2dac81"
+reason = "bug"
+evidence = "input {\"expr\":\"5*cos(x/2)^2 + 2*sin(x/2)^2\"}; expected {\"expr\":\"3*cos(x)/2 + 7/2\"}; observed: probe 0 value mismatch: got [1.0, 0.0], expected [3.8904676833878384, -0.6382764630894012] (got `1`, expected `3*cos(x)/2 + 7/2`) [source=sympy:simplify/tests/test_trigsimp.py#test_trigsimp1; tier=core]"
+
+[[case]]
+id = "trig_trigsimp_915f7c6170f9"
+reason = "bug"
+evidence = "input {\"expr\":\"1/cos(x)^2 - 1\"}; expected {\"expr\":\"tan(x)^2\"}; observed: probe 0 value mismatch: got [0.48845608236798715, 2.040311537848772], expected [-0.4884560823679874, -2.040311537848773] (got `-tan(x)^2`, expected `tan(x)^2`) [source=sympy:simplify/tests/test_trigsimp.py#test_trigsimp1; tier=core]"
+
+[[case]]
+id = "solve_roots_4dee70ea5b2c"
+reason = "unsupported_op"
+evidence = 'input {"expr":"I*x^4+x^2+I","var":"x"}; expected {"roots":[{"expr":"-sqrt(-sqrt(5)*I/2 + I/2)","mult":1},{"expr":"-sqrt(I/2 + sqrt(5)*I/2)","mult":1},{"expr":"sqrt(-sqrt(5)*I/2 + I/2)","mult":1},{"expr":"sqrt(I/2 + sqrt(5)*I/2)","mult":1}],"unit":"I"}; observed: factor multiset mismatch: got [] expected [("x+sqrt(I/2+sqrt(5)*I/2)", 1), ("x+sqrt(I/2-sqrt(5)*I/2)", 1), ("x-sqrt(I/2+sqrt(5)*I/2)", 1), ("x-sqrt(I/2-sqrt(5)*I/2)", 1)]; root set not proven equivalent: got [], expected ["-sqrt(I/2 - sqrt(5)*I/2)", "-sqrt(I/2 + sqrt(5)*I/2)", "sqrt(I/2 - sqrt(5)*I/2)", "sqrt(I/2 + sqrt(5)*I/2)"]; probe check: solve_roots_4dee70ea5b2c (solve.jsonl:10): probe 0: root product mismatch: got [1.0, 0.0], expected [2.0623689494311783, 0.9395164022291239] (source `s... [source=sympy:polys/tests/test_polyroots.py#test_issue_7724; tier=frontier]'
+
+[[case]]
+id = "solve_roots_666047ee191f"
+reason = "unsupported_op"
+evidence = 'input {"expr":"sqrt(2)*x^2-1","var":"x"}; expected {"roots":[{"expr":"-2^(3/4)/2","mult":1},{"expr":"2^(3/4)/2","mult":1}],"unit":"sqrt(2)"}; observed: factor multiset mismatch: got [] expected [("x+2^(3/4)/2", 1), ("x-2^(3/4)/2", 1)]; root set not proven equivalent: got [], expected ["-2^(3/4)/2", "2^(3/4)/2"]; probe check: solve_roots_666047ee191f (solve.jsonl:17): probe 0: root product mismatch: got [1.0, 0.0], expected [-0.7745993576881384, -0.596517965089807] (source `sympy:polys/tests/test_polyroots.py#test_roots_quadratic`, tier `core`) [source=sympy:polys/tests/test_polyroots.py#test_roots_quadratic; tier=core]'
+
+[[case]]
+id = "solve_roots_a14b5305f709"
+reason = "unsupported_op"
+evidence = 'input {"expr":"41*x^5+29*sqrt(2)*x^5-153*x^4-108*sqrt(2)*x^4+175*x^3+125*sqrt(2)*x^3-45*x^2-30*sqrt(2)*x^2-26*sqrt(2)*x-26*x+24","var":"x"}; expected {"roots":[{"expr":"-1 + sqrt(2)","mult":1},{"expr":"-2 + 2*sqrt(2)","mult":1},{"expr":"-3 + 3*sqrt(2)","mult":1},{"expr":"-4 + 4*sqrt(2)","mult":1},{"expr":"1 - sqrt(2)","mult":1}],"unit":"41 + 29*sqrt(2)"}; observed: factor multiset mismatch: got [] expected [("x-(-sqrt(2)+1)", 1), ("x-(2*sqrt(2)-2)", 1), ("x-(3*sqrt(2)-3)", 1), ("x-(4*sqrt(2)-4)", 1), ("x-(sqrt(2)-1)", 1)]; root set not proven equivalent: got [], expected ["sqrt(2) - 1", "2*sqrt(2) - 2", "3*sqrt(2) - 3", "4*sqrt(2) - 4", "-sqrt(2) + 1"]; probe check: solve_roots_a14b5305f709 (solve.jsonl:25): probe 0: root product mismatch: got [1.0, 0.0], expected [-0.22784721923810483, -0.41724152494338035] (source `sympy:polys/tests/test_polyroots.py#... [source=sympy:polys/tests/test_polyroots.py#test_roots0; tier=frontier]'
+
+[[case]]
+id = "solve_roots_d39b7f1ae5e7"
+reason = "unsupported_op"
+evidence = 'input {"expr":"(7+5*sqrt(2))*x^3+(-6-4*sqrt(2))*x^2+(-sqrt(2)-1)*x+2","var":"x"}; expected {"roots":[{"expr":"-1 + sqrt(2)","mult":1},{"expr":"-2 + 2*sqrt(2)","mult":1},{"expr":"1 - sqrt(2)","mult":1}],"unit":"7 + 5*sqrt(2)"}; observed: factor multiset mismatch: got [] expected [("x-(-sqrt(2)+1)", 1), ("x-(2*sqrt(2)-2)", 1), ("x-(sqrt(2)-1)", 1)]; root set not proven equivalent: got [], expected ["sqrt(2) - 1", "2*sqrt(2) - 2", "-sqrt(2) + 1"]; probe check: solve_roots_d39b7f1ae5e7 (solve.jsonl:41): probe 0: root product mismatch: got [1.0, 0.0], expected [-0.31449382000486714, 0.12815354347923863] (source `sympy:polys/tests/test_polyroots.py#test_roots0`, tier `core`) [source=sympy:polys/tests/test_polyroots.py#test_roots0; tier=core]'
+
+[[case]]
+id = "solve_roots_e34d0d6cffe9"
+reason = "unsupported_op"
+evidence = 'input {"expr":"a*x^3+(a+1)^5","var":"x"}; expected {"roots":[{"expr":"-a*(-1/a)^(1/3)*(a + 1)^(2/3)/2 + sqrt(3)*I*a*(-1/a)^(1/3)*(a + 1)^(2/3)/2 - (-1/a)^(1/3)*(a + 1)^(2/3)/2 + sqrt(3)*I*(-1/a)^(1/3)*(a + 1)^(2/3)/2","mult":1},{"expr":"-a*(-1/a)^(1/3)*(a + 1)^(2/3)/2 - sqrt(3)*I*a*(-1/a)^(1/3)*(a + 1)^(2/3...; observed: factor multiset mismatch: got [] expected [("x-(-a*(-1/a)^(1/3)*(a+1)^(2/3)*sqrt(3)*I/2-a*(-1/a)^(1/3)*(a+1)^(2/3)/2-(-1/a)^(1/3)*(a+1)^(2/3)*sqrt(3)*I/2-(-1/a)^(1/3)*(a+1)^(2/3)/2)", 1), ("x-(a*(-1/a)^(1/3)*(a+1)^(2/3)*sqrt(3)*I/2+(-1/a)^(1/3)*(a+1)^(2/3)*sqrt(3)*I/2-a*(-1/a)^(1/3)*(a+1)^(2/3)/2-(-1/a)^(1/3)*(a+1)^(2/3)/2)", 1), ("x-(a*(-1/a)^(1/3)*(a+1)^(2/3)+(-1/a)^(1/3)*(a+1)^(2/3))", 1)]; root set not proven equivalent: got [], expected ["a*(-1/a)^(1/3)*(a + 1)^(2/3)*sqrt(3)*I/2 + (-1/a)... [source=sympy:polys/tests/test_polyroots.py#test_issue_22768; tier=frontier]'
+
+[[case]]
+id = "limit_limit_8e1f751e4614"
+reason = "unsupported_op"
+evidence = 'input {"expr":"(sqrt(4+x)-2)/x","var":"x","point":"0","dir":"both"}; expected {"expr":"1/4"}; observed: got `limit((sqrt(x + 4) - 2)/x, x, 0)` (inert limit); probe evaluation failed: numeric evaluation error: unsupported operation: limit [source=curated:cases/calculus.py#limit_conjugate_at_four; tier=core]'
+

@@ -1,0 +1,216 @@
+{
+  "totalRaw": 1312,
+  "totalFrozen": 1302,
+  "skippedOutOfScope": 0,
+  "domains": [
+    {
+      "domain": "poly",
+      "raw": 130,
+      "frozen": 129,
+      "agreed": 121,
+      "single_oracle": 8,
+      "disputed": 1,
+      "skipped": 0
+    },
+    {
+      "domain": "factor",
+      "raw": 60,
+      "frozen": 60,
+      "agreed": 60,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "gcd",
+      "raw": 45,
+      "frozen": 45,
+      "agreed": 45,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "resultant",
+      "raw": 45,
+      "frozen": 45,
+      "agreed": 45,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "linalg",
+      "raw": 115,
+      "frozen": 115,
+      "agreed": 115,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "simplify",
+      "raw": 146,
+      "frozen": 146,
+      "agreed": 146,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "trig",
+      "raw": 122,
+      "frozen": 120,
+      "agreed": 116,
+      "single_oracle": 4,
+      "disputed": 2,
+      "skipped": 0
+    },
+    {
+      "domain": "diff",
+      "raw": 72,
+      "frozen": 72,
+      "agreed": 72,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "series",
+      "raw": 71,
+      "frozen": 67,
+      "agreed": 60,
+      "single_oracle": 7,
+      "disputed": 4,
+      "skipped": 0
+    },
+    {
+      "domain": "limit",
+      "raw": 60,
+      "frozen": 60,
+      "agreed": 55,
+      "single_oracle": 5,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "integrate",
+      "raw": 75,
+      "frozen": 75,
+      "agreed": 69,
+      "single_oracle": 6,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "sum",
+      "raw": 41,
+      "frozen": 41,
+      "agreed": 40,
+      "single_oracle": 1,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "solve",
+      "raw": 111,
+      "frozen": 109,
+      "agreed": 101,
+      "single_oracle": 8,
+      "disputed": 0,
+      "skipped": 2
+    },
+    {
+      "domain": "groebner",
+      "raw": 73,
+      "frozen": 73,
+      "agreed": 73,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    },
+    {
+      "domain": "assumptions",
+      "raw": 89,
+      "frozen": 88,
+      "agreed": 0,
+      "single_oracle": 88,
+      "disputed": 0,
+      "skipped": 1
+    },
+    {
+      "domain": "nroots",
+      "raw": 57,
+      "frozen": 57,
+      "agreed": 57,
+      "single_oracle": 0,
+      "disputed": 0,
+      "skipped": 0
+    }
+  ],
+  "oracleCoverage": [
+    {
+      "oracle": "sympy",
+      "cases": 1312,
+      "ok": 1309,
+      "unsupported": 1,
+      "inert": 0,
+      "error": 0,
+      "timeout": 2
+    },
+    {
+      "oracle": "giac",
+      "cases": 1223,
+      "ok": 1174,
+      "unsupported": 24,
+      "inert": 23,
+      "error": 2,
+      "timeout": 0
+    },
+    {
+      "oracle": "flint",
+      "cases": 564,
+      "ok": 336,
+      "unsupported": 228,
+      "inert": 0,
+      "error": 0,
+      "timeout": 0
+    },
+    {
+      "oracle": "ginacsympy",
+      "cases": 653,
+      "ok": 563,
+      "unsupported": 31,
+      "inert": 56,
+      "error": 1,
+      "timeout": 2
+    },
+    {
+      "oracle": "symengine",
+      "cases": 400,
+      "ok": 389,
+      "unsupported": 9,
+      "inert": 0,
+      "error": 2,
+      "timeout": 0
+    },
+    {
+      "oracle": "msolve",
+      "cases": 73,
+      "ok": 45,
+      "unsupported": 28,
+      "inert": 0,
+      "error": 0,
+      "timeout": 0
+    },
+    {
+      "oracle": "simplipy",
+      "cases": 146,
+      "ok": 87,
+      "unsupported": 0,
+      "inert": 47,
+      "error": 12,
+      "timeout": 0
+    }
+  ]
+}
