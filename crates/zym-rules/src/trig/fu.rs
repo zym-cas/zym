@@ -1243,6 +1243,154 @@ fn best_first(arena: &Arena, candidates: &[ExprId]) -> ExprId {
     best
 }
 
+/// Extracts the single argument of a `tan` atom.
+fn tan_atom(arena: &Arena, e: ExprId) -> Option<ExprId> {
+    if arena.fun_kind(e) == Some(FunKind::Tan) {
+        let ch = arena.children_of(e);
+        if ch.len() == 1 {
+            return Some(ch[0]);
+        }
+    }
+    None
+}
+
+/// `c * tan(arg)` with a rational `c` of unit magnitude.
+fn signed_tan(arena: &Arena, term: ExprId) -> Option<(ExprId, i8)> {
+    let factors: Vec<ExprId> = if arena.op(term) == Op::Mul {
+        arena.children_of(term).to_vec()
+    } else {
+        vec![term]
+    };
+    let mut arg: Option<ExprId> = None;
+    let mut sign = 1i8;
+    for f in factors {
+        if let Some(a) = tan_atom(arena, f) {
+            if arg.is_some() {
+                return None;
+            }
+            arg = Some(a);
+            continue;
+        }
+        let (n, d) = expr_rational(arena, f)?;
+        if d != 1 || n == 0 {
+            return None;
+        }
+        if n < 0 {
+            sign = -sign;
+        }
+    }
+    Some((arg?, sign))
+}
+
+/// `c * tan(a) * tan(b)` with a rational `c` of unit magnitude.
+fn signed_tan_product(arena: &Arena, term: ExprId) -> Option<(ExprId, ExprId, i8)> {
+    let factors: Vec<ExprId> = if arena.op(term) == Op::Mul {
+        arena.children_of(term).to_vec()
+    } else {
+        vec![term]
+    };
+    let mut args: Vec<ExprId> = Vec::with_capacity(2);
+    let mut sign = 1i8;
+    for f in factors {
+        if let Some(a) = tan_atom(arena, f) {
+            if args.len() == 2 {
+                return None;
+            }
+            args.push(a);
+            continue;
+        }
+        let (n, d) = expr_rational(arena, f)?;
+        if d != 1 || n == 0 {
+            return None;
+        }
+        if n < 0 {
+            sign = -sign;
+        }
+    }
+    if args.len() != 2 || expr_eq(arena, args[0], args[1]) {
+        return None;
+    }
+    Some((args[0], args[1], sign))
+}
+
+/// The tangent addition/subtraction formula, matched structurally without
+/// entering the RL1/RL2 strategy DAG:
+///
+/// `(ta + tb)/(1 - ta tb) = tan(a+b)`, `(ta - tb)/(1 + ta tb) = tan(a-b)`
+///
+/// and the sign-flipped variants (`(ta+tb)/(ta tb - 1) = -tan(a+b)`). The
+/// generic Fu pipeline expands `tan` into `sin/cos` before the strategy search
+/// and used to spend ~1.5 s on these three corpus cases.
+pub(crate) fn tan_addition_fast(arena: &Arena, expr: ExprId) -> Option<ExprId> {
+    let (num, den) = algebra::as_numer_denom_flat(arena, expr);
+    if arena.op(num) != Op::Add || arena.children_of(num).len() != 2 {
+        return None;
+    }
+    if arena.op(den) != Op::Add || arena.children_of(den).len() != 2 {
+        return None;
+    }
+    let n = arena.children_of(num);
+    let (a1, s1) = signed_tan(arena, n[0])?;
+    let (a2, s2) = signed_tan(arena, n[1])?;
+    if expr_eq(arena, a1, a2) {
+        return None;
+    }
+    // Normalise the first numerator term to +tan(a).
+    let (ns, sn) = if s1 < 0 { (-1i8, -s2) } else { (1i8, s2) };
+    if sn.abs() != 1 {
+        return None;
+    }
+    let mut constant: Option<i8> = None;
+    let mut product: Option<(ExprId, ExprId, i8)> = None;
+    for &term in arena.children_of(den) {
+        if let Some((n, d)) = expr_rational(arena, term) {
+            if d != 1 || (n != 1 && n != -1) || constant.is_some() {
+                return None;
+            }
+            constant = Some(if n < 0 { -1 } else { 1 });
+        } else {
+            if product.is_some() {
+                return None;
+            }
+            product = Some(signed_tan_product(arena, term)?);
+        }
+    }
+    let c0 = constant?;
+    let (p1, p2, ps) = product?;
+    // den = c0 + ps P = den_scale (1 + dp P)
+    let (den_scale, dp) = if c0 > 0 { (1i8, ps) } else { (-1i8, -ps) };
+    // The product arguments must be the same pair as the numerator.
+    let other = if expr_eq(arena, p1, a1) {
+        p2
+    } else if expr_eq(arena, p2, a1) {
+        p1
+    } else {
+        return None;
+    };
+    if !expr_eq(arena, other, a2) {
+        return None;
+    }
+    let want_dp = if sn > 0 { -1 } else { 1 };
+    if dp != want_dp {
+        return None;
+    }
+    let overall = ns * den_scale;
+    // Keep the result sign-free where possible: `-tan(b-a) = tan(a-b)`.
+    let (arg, negate) = if sn > 0 {
+        (arena.add(RegionKind::Base, &[a1, a2]), overall < 0)
+    } else if overall < 0 {
+        (arena.sub(RegionKind::Base, a2, a1), false)
+    } else {
+        (arena.sub(RegionKind::Base, a1, a2), false)
+    };
+    let value = arena.fun(RegionKind::Base, FunKind::Tan, &[arg]);
+    Some(if negate {
+        arena.neg(RegionKind::Base, value)
+    } else {
+        value
+    })
+}
+
 /// Fu simplification with a pre-built rule table.
 pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
     let _scratch = zym_core::ScratchScope::enter(arena);
@@ -1311,6 +1459,12 @@ pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
 
 /// Full Fu pipeline on `expr`; the result is promoted to the base region.
 pub fn fu(arena: &Arena, expr: ExprId) -> ExprId {
+    // Cheap structural tangent-addition identity first: the generic pipeline
+    // would expand tan into sin/cos and search the RL1/RL2 DAG instead.
+    if let Some(value) = tan_addition_fast(arena, expr) {
+        let best = best_first(arena, &[expr, value]);
+        return arena.promote_to_base(best);
+    }
     let fudb = build_db();
     fu_with(&fudb, arena, expr)
 }

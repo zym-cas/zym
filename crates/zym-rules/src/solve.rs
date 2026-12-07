@@ -3100,6 +3100,10 @@ pub fn solve_expr(arena: &Arena, eq: ExprId, var: SymbolId) -> Vec<ExprId> {
     let finish = |roots: Vec<ExprId>| -> Vec<ExprId> {
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
+            // Closed-form roots can spell `(-1)^(1/2)`; canonicalize the
+            // principal unit power to `I` (and collect like terms) before the
+            // domain check and deduplication.
+            let r = simplify_fast(arena, r);
             if candidate_valid(arena, original, var, r) {
                 push_unique(arena, &mut out, r);
             }

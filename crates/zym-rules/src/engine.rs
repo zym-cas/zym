@@ -805,6 +805,24 @@ fn fold_rational_pow(ctx: &RuleCtx<'_>, base: ExprId, exp: ExprId) -> Option<Exp
 
 /// Rule database used by [`simplify_fast`]: the curated table plus the exact
 /// numeric square-root product rule.
+/// `(-1)^(1/2)` is the principal square root of -1, i.e. the canonical
+/// imaginary unit. Closed-form quartic roots spell it as a power; folding it
+/// keeps Python/SymPy dict keys (`I`) canonical.
+fn sqrt_neg_unit(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    if ctx.arena.op(id) != Op::Pow {
+        return None;
+    }
+    let ch = ctx.arena.children_of(id);
+    if ch.len() != 2 || expr_rational(ctx.arena, ch[1]) != Some((1, 2)) {
+        return None;
+    }
+    if expr_rational(ctx.arena, ch[0]) == Some((-1, 1)) {
+        Some(ctx.arena.const_in_region(ctx.region, ConstId::I))
+    } else {
+        None
+    }
+}
+
 fn fast_rule_db() -> &'static RuleDb {
     static DB: std::sync::OnceLock<RuleDb> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
@@ -823,6 +841,14 @@ fn fast_rule_db() -> &'static RuleDb {
             },
             RuleGate::new(FeatFlags::HAS_MUL | FeatFlags::HAS_SQRT, 1, 3),
         );
+        db.add(Rule {
+            name: "sqrt-neg-unit",
+            head: Some(Head {
+                op: Op::Pow,
+                fun: None,
+            }),
+            apply: sqrt_neg_unit,
+        });
         db
     })
 }

@@ -122,6 +122,132 @@ where
 // powsimp / powdenest
 // ======================================================================
 
+/// Splits `sum` into `c+ exp(u) + c- exp(-u)` with rational coefficients.
+fn exp_pair(arena: &Arena, sum: ExprId) -> Option<((i128, i128), (i128, i128), ExprId)> {
+    if arena.op(sum) != Op::Add || arena.children_of(sum).len() != 2 {
+        return None;
+    }
+    let mut pos: Option<((i128, i128), ExprId)> = None;
+    let mut neg: Option<((i128, i128), ExprId)> = None;
+    for &term in arena.children_of(sum) {
+        let factors: Vec<ExprId> = if arena.op(term) == Op::Mul {
+            arena.children_of(term).to_vec()
+        } else {
+            vec![term]
+        };
+        let mut coeff = (1i128, 1i128);
+        let mut exp_arg: Option<ExprId> = None;
+        for f in factors {
+            if arena.fun_kind(f) == Some(zym_core::FunKind::Exp) {
+                let ch = arena.children_of(f);
+                if ch.len() != 1 || exp_arg.is_some() {
+                    return None;
+                }
+                exp_arg = Some(ch[0]);
+                continue;
+            }
+            let (n, d) = crate::engine::expr_rational(arena, f)?;
+            coeff.0 = coeff.0.checked_mul(n)?;
+            coeff.1 = coeff.1.checked_mul(d)?;
+        }
+        let arg = exp_arg?;
+        // `exp(-u)` is stored with the canonical `Mul(-1, u)` argument.
+        let (sign, u) = if arena.op(arg) == Op::Mul {
+            let ch = arena.children_of(arg);
+            if ch.len() == 2 {
+                let c0 = crate::engine::expr_rational(arena, ch[0]);
+                let c1 = crate::engine::expr_rational(arena, ch[1]);
+                match (c0, c1) {
+                    (Some((n, d)), None) if d == 1 && n == -1 => (-1i8, ch[1]),
+                    (None, Some((n, d))) if d == 1 && n == -1 => (-1i8, ch[0]),
+                    _ => (1i8, arg),
+                }
+            } else {
+                (1i8, arg)
+            }
+        } else {
+            (1i8, arg)
+        };
+        let slot = if sign > 0 { &mut pos } else { &mut neg };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some((coeff, u));
+    }
+    let (cp, up) = pos?;
+    let (cn, un) = neg?;
+    if !crate::ac_matcher::expr_eq(arena, up, un) {
+        return None;
+    }
+    Some((cp, cn, up))
+}
+
+fn rat_eq(x: (i128, i128), y: (i128, i128)) -> Option<bool> {
+    Some(x.0.checked_mul(y.1)? == y.0.checked_mul(x.1)?)
+}
+
+fn rat_neg_eq_zero(x: (i128, i128), y: (i128, i128)) -> Option<bool> {
+    Some(x.0.checked_mul(y.1)?.checked_add(y.0.checked_mul(x.1)?)? == 0)
+}
+
+/// `(a e^u - a e^-u)/(b e^u + b e^-u) = (a/b) tanh(u)`, the coth variant,
+/// and the bare `c(e^u ± e^-u) = 2c sinh/cosh(u)`.
+pub fn exp_hyperbolic(arena: &Arena, expr: ExprId) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    let (num, den) = crate::algebra::as_numer_denom_flat(arena, expr);
+    let (an, ann, u) = match exp_pair(arena, num) {
+        Some(v) => v,
+        None => return None,
+    };
+    let sinh_like = rat_neg_eq_zero(an, ann)?;
+    let cosh_like = rat_eq(an, ann)?;
+    if !sinh_like && !cosh_like {
+        return None;
+    }
+    if den != ExprId::ONE {
+        let (bn, bnn, du) = match exp_pair(arena, den) {
+            Some(v) => v,
+            None => return None,
+        };
+        if !crate::ac_matcher::expr_eq(arena, u, du) {
+            return None;
+        }
+        // b e^u + b e^-u: equal coefficients.
+        if !rat_eq(bn, bnn)? || bn.0 == 0 {
+            return None;
+        }
+        // k = an / bn
+        let (kn, kd) = (an.0.checked_mul(bn.1)?, an.1.checked_mul(bn.0)?);
+        if kd == 0 {
+            return None;
+        }
+        let (kn, kd) = if kd < 0 { (-kn, -kd) } else { (kn, kd) };
+        let tanh = arena.fun(k, zym_core::FunKind::Tanh, &[u]);
+        let base = if sinh_like {
+            tanh
+        } else {
+            arena.pow(k, tanh, arena.int(k, -1))
+        };
+        let kexpr = if (kn, kd) == (1, 1) {
+            base
+        } else {
+            let c = zym_core::Coeff8::from_rat_i128(kn, kd, arena.big_for(k))?;
+            arena.mul(k, &[arena.intern_int(k, c), base])
+        };
+        return Some(kexpr);
+    }
+    // Bare numerator: `c(e^u - e^-u) = 2c sinh(u)`.
+    let two = zym_core::Coeff8::from_i128(2, arena.big_for(k));
+    let c = zym_core::Coeff8::from_rat_i128(an.0, an.1, arena.big_for(k))?;
+    let coeff = arena.intern_int(k, two.mul(c, arena.big_for(k)));
+    let fun = if sinh_like {
+        arena.fun(k, zym_core::FunKind::Sinh, &[u])
+    } else {
+        arena.fun(k, zym_core::FunKind::Cosh, &[u])
+    };
+    Some(arena.mul(k, &[coeff, fun]))
+}
+
 /// Combines powers with matching bases and matching exponents.
 ///
 /// * `x^a * x^b -> x^(a+b)` when the exponents are integers, the base is
@@ -195,7 +321,24 @@ fn powsimp_mul(
             let c = zym_core::Coeff8::from_i128(total, arena.big_for(region));
             arena.intern_int(region, c)
         } else {
-            arena.add(region, &exps)
+            let sum = arena.add(region, &exps);
+            // Collect the exponent sum so `x - (x + 1)` folds to `-1` before
+            // it is stored back under the common base.
+            if arena.meta(sum).n_ops <= 64 {
+                let collected = crate::engine::simplify_fast(arena, sum);
+                if arena.meta(collected).n_ops < arena.meta(sum).n_ops {
+                    collected
+                } else {
+                    let expanded = crate::algebra::expand(arena, sum);
+                    if arena.meta(expanded).n_ops < arena.meta(sum).n_ops {
+                        expanded
+                    } else {
+                        sum
+                    }
+                }
+            } else {
+                sum
+            }
         };
         grouped.push((base, sum));
         for j in same {
