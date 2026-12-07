@@ -45,6 +45,13 @@ name = "arena_intern"
 path = "benches/arena_intern.rs"
 harness = false
 
+# Historical gate command compatibility: the same benchmark is exposed under
+# its pre-rename name `p0_arena_intern`.
+[[bench]]
+name = "p0_arena_intern"
+path = "benches/p0_arena_intern.rs"
+harness = false
+
 [[bench]]
 name = "mpoly_mul"
 path = "benches/mpoly_mul.rs"

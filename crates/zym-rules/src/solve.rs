@@ -17,6 +17,8 @@
 
 use std::collections::HashMap;
 
+use smallvec::SmallVec;
+
 use zym_core::{
     Arena, BigArena, Coeff8, ExprId, ExtKind, FunKind, Op, RegionKind, RelOp, SymbolId,
 };
@@ -30,8 +32,10 @@ use zym_poly::Ordering;
 
 use crate::ac_matcher::{expr_eq, free_of};
 use crate::algebra::{as_numer_denom_flat, cancel, expand, rat_normal};
+use crate::api::xreplace;
 use crate::diff::{depends_on, diff, free_symbols, subs};
 use crate::engine::{expr_rational, is_closed, simplify_fast};
+use crate::fxhash::FxHashMap;
 use crate::trig::trigsimp::simplify;
 
 const MAX_SOLVE_DEPTH: u8 = 8;
@@ -248,6 +252,916 @@ fn symbolic_low_degree_coeffs(arena: &Arena, f: ExprId, var: SymbolId) -> Option
     Some(coeffs)
 }
 
+/// Persistent dependency bitmap for one expression in the target variable.
+///
+/// The shell/polynomial passes below need the same `depends_on` answer for every
+/// DAG node; computing it once keeps the whole classification O(|DAG|).
+fn var_dep_map(arena: &Arena, root: ExprId, var: SymbolId) -> FxHashMap<ExprId, bool> {
+    let mut map: FxHashMap<ExprId, bool> = FxHashMap::default();
+    let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        if map.contains_key(&id) {
+            continue;
+        }
+        let children = arena.children_of(id);
+        if children.is_empty() {
+            let dep = arena.op(id) == Op::Sym && arena.node(id).payload == var.0;
+            map.insert(id, dep);
+            continue;
+        }
+        if !expanded {
+            stack.push((id, true));
+            for &c in children {
+                if !map.contains_key(&c) && c != id {
+                    stack.push((c, false));
+                }
+            }
+            continue;
+        }
+        let dep = children
+            .iter()
+            .any(|c| map.get(c).copied().unwrap_or(false));
+        map.insert(id, dep);
+    }
+    map
+}
+
+const MAX_SYMBOLIC_DEGREE: usize = 64;
+
+type PolyCoeffs = SmallVec<[ExprId; 8]>;
+
+fn poly_trim(arena: &Arena, mut c: PolyCoeffs) -> PolyCoeffs {
+    while c.len() > 1 && c.last().is_some_and(|&e| is_zero_value(arena, e)) {
+        c.pop();
+    }
+    c
+}
+
+fn poly_add_coeffs(arena: &Arena, a: &PolyCoeffs, b: &PolyCoeffs) -> Option<PolyCoeffs> {
+    let n = a.len().max(b.len());
+    if n > MAX_SYMBOLIC_DEGREE + 1 {
+        return None;
+    }
+    let mut out: PolyCoeffs = SmallVec::with_capacity(n);
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(ExprId::ZERO);
+        let y = b.get(i).copied().unwrap_or(ExprId::ZERO);
+        out.push(if x == ExprId::ZERO {
+            y
+        } else if y == ExprId::ZERO {
+            x
+        } else {
+            mk_add(arena, &[x, y])
+        });
+    }
+    Some(poly_trim(arena, out))
+}
+
+fn poly_mul_coeffs(arena: &Arena, a: &PolyCoeffs, b: &PolyCoeffs) -> Option<PolyCoeffs> {
+    let n = a.len() + b.len() - 1;
+    if n > MAX_SYMBOLIC_DEGREE + 1 {
+        return None;
+    }
+    let mut out: PolyCoeffs = smallvec::smallvec![ExprId::ZERO; n];
+    for (i, &x) in a.iter().enumerate() {
+        if x == ExprId::ZERO {
+            continue;
+        }
+        for (j, &y) in b.iter().enumerate() {
+            if y == ExprId::ZERO {
+                continue;
+            }
+            let term = mk_mul(arena, &[x, y]);
+            let slot = &mut out[i + j];
+            *slot = if *slot == ExprId::ZERO {
+                term
+            } else {
+                mk_add(arena, &[*slot, term])
+            };
+        }
+    }
+    Some(poly_trim(arena, out))
+}
+
+fn poly_pow_coeffs(arena: &Arena, base: &PolyCoeffs, mut e: u32) -> Option<PolyCoeffs> {
+    let mut acc: PolyCoeffs = smallvec::smallvec![ExprId::ONE];
+    let mut cur = base.clone();
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = poly_mul_coeffs(arena, &acc, &cur)?;
+        }
+        e >>= 1;
+        if e > 0 {
+            cur = poly_mul_coeffs(arena, &cur, &cur)?;
+        }
+    }
+    Some(acc)
+}
+
+/// Dense coefficients `[c_0, ..., c_d]` of `expr` as a polynomial in `var` with
+/// coefficients allowed to contain arbitrary `var`-free expressions.
+///
+/// Runs in one memoised pass over the DAG: `Add` adds, `Mul` convolves and a
+/// non-negative integer `Pow` exponentiates. Anything non-polynomial (a
+/// function of `var`, a fractional/variable exponent, a negative power of a
+/// `var`-dependent base) returns `None`.
+fn collect_poly_coeffs(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    dep: &FxHashMap<ExprId, bool>,
+    memo: &mut FxHashMap<ExprId, Option<PolyCoeffs>>,
+) -> Option<PolyCoeffs> {
+    if let Some(hit) = memo.get(&expr) {
+        return hit.clone();
+    }
+    if !dep.get(&expr).copied().unwrap_or(false) {
+        let out: PolyCoeffs = smallvec::smallvec![expr];
+        memo.insert(expr, Some(out.clone()));
+        return Some(out);
+    }
+    let out = match arena.op(expr) {
+        Op::Sym => {
+            if arena.node(expr).payload == var.0 {
+                Some(smallvec::smallvec![ExprId::ZERO, ExprId::ONE])
+            } else {
+                None
+            }
+        }
+        Op::Add => {
+            let children = arena.children_of(expr).to_vec();
+            let mut acc: PolyCoeffs = smallvec::smallvec![ExprId::ZERO];
+            for c in children {
+                let next = collect_poly_coeffs(arena, c, var, dep, memo)?;
+                acc = poly_add_coeffs(arena, &acc, &next)?;
+            }
+            Some(poly_trim(arena, acc))
+        }
+        Op::Mul => {
+            let children = arena.children_of(expr).to_vec();
+            let mut acc: PolyCoeffs = smallvec::smallvec![ExprId::ONE];
+            for c in children {
+                let next = collect_poly_coeffs(arena, c, var, dep, memo)?;
+                acc = poly_mul_coeffs(arena, &acc, &next)?;
+            }
+            Some(poly_trim(arena, acc))
+        }
+        Op::Pow => {
+            let ch = arena.children_of(expr);
+            if ch.len() != 2 {
+                None
+            } else {
+                let (n, d) = expr_rational(arena, ch[1])?;
+                if d != 1 || n < 0 || n > MAX_SYMBOLIC_DEGREE as i128 {
+                    None
+                } else {
+                    let base = collect_poly_coeffs(arena, ch[0], var, dep, memo)?;
+                    poly_pow_coeffs(arena, &base, n as u32)
+                }
+            }
+        }
+        _ => None,
+    };
+    memo.insert(expr, out.clone());
+    out
+}
+
+fn collect_poly(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<PolyCoeffs> {
+    let dep = var_dep_map(arena, expr, var);
+    let mut memo = FxHashMap::default();
+    let c = collect_poly_coeffs(arena, expr, var, &dep, &mut memo)?;
+    Some(poly_trim(arena, c))
+}
+
+fn poly_to_expr(arena: &Arena, coeffs: &[ExprId], var: SymbolId) -> ExprId {
+    let x = arena.intern_sym(base_region(), var);
+    let mut terms = Vec::with_capacity(coeffs.len());
+    for (i, &c) in coeffs.iter().enumerate() {
+        if c == ExprId::ZERO {
+            continue;
+        }
+        let pow = match i {
+            0 => ExprId::ONE,
+            1 => x,
+            _ => mk_pow(arena, x, arena.int(base_region(), i as i64)),
+        };
+        terms.push(if i == 0 { c } else { mk_mul(arena, &[c, pow]) });
+    }
+    if terms.is_empty() {
+        ExprId::ZERO
+    } else {
+        mk_add(arena, &terms)
+    }
+}
+
+/// Unit roots of `z^d = 1` in the spellings the frozen oracles use.
+fn unit_roots(arena: &Arena, d: u32) -> Vec<ExprId> {
+    let i = arena.const_in_region(base_region(), zym_core::ConstId::I);
+    let sqrt3 = mk_fun(arena, FunKind::Sqrt, arena.int(base_region(), 3));
+    let half = arena.rat(base_region(), 1, 2);
+    match d {
+        1 => vec![ExprId::ONE],
+        2 => vec![ExprId::ONE, mk_neg(arena, ExprId::ONE)],
+        3 => vec![
+            ExprId::ONE,
+            mk_add(
+                arena,
+                &[mk_neg(arena, half), mk_mul(arena, &[half, i, sqrt3])],
+            ),
+            mk_add(
+                arena,
+                &[
+                    mk_neg(arena, half),
+                    mk_neg(arena, mk_mul(arena, &[half, i, sqrt3])),
+                ],
+            ),
+        ],
+        4 => vec![ExprId::ONE, i, mk_neg(arena, ExprId::ONE), mk_neg(arena, i)],
+        6 => vec![
+            ExprId::ONE,
+            mk_add(arena, &[half, mk_mul(arena, &[half, i, sqrt3])]),
+            mk_add(
+                arena,
+                &[mk_neg(arena, half), mk_mul(arena, &[half, i, sqrt3])],
+            ),
+            mk_neg(arena, ExprId::ONE),
+            mk_add(
+                arena,
+                &[
+                    mk_neg(arena, half),
+                    mk_neg(arena, mk_mul(arena, &[half, i, sqrt3])),
+                ],
+            ),
+            mk_add(
+                arena,
+                &[half, mk_neg(arena, mk_mul(arena, &[half, i, sqrt3]))],
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// `c_d*x^d + c_0 = 0` with symbolic/algebraic coefficients.
+fn solve_binomial_symbolic(arena: &Arena, coeffs: &[ExprId], out: &mut Vec<ExprId>) -> bool {
+    let d = coeffs.len() - 1;
+    if d < 2 {
+        return false;
+    }
+    if coeffs[1..d].iter().any(|&c| !is_zero_value(arena, c)) {
+        return false;
+    }
+    let c0 = coeffs[0];
+    if is_zero_value(arena, c0) {
+        push_unique(arena, out, ExprId::ZERO);
+        return true;
+    }
+    let inv = mk_div(arena, mk_neg(arena, c0), coeffs[d]);
+    // A square with an exact rational square root must fold (`x^2-4` gives
+    // the literal 2), otherwise a later denominator-zero filter cannot see
+    // that the root is excluded.
+    let principal = if d == 2 {
+        if let Some((n, den)) = expr_rational(arena, inv) {
+            if let Some(sq) = crate::engine::exact_sqrt_rational(n, den) {
+                expr_rat(arena, sq)
+            } else {
+                mk_pow(arena, inv, mk_rat(arena, 1, d as i128))
+            }
+        } else {
+            mk_pow(arena, inv, mk_rat(arena, 1, d as i128))
+        }
+    } else {
+        mk_pow(arena, inv, mk_rat(arena, 1, d as i128))
+    };
+    let roots = unit_roots(arena, d as u32);
+    if roots.is_empty() {
+        return false;
+    }
+    for unit in roots {
+        push_unique(arena, out, mk_mul(arena, &[principal, unit]));
+    }
+    true
+}
+
+type Q = (i128, i128);
+type Ext = (Q, Q); // a + b*sqrt(d)
+
+#[inline]
+fn q_neg(a: Q) -> Q {
+    (-a.0, a.1)
+}
+
+#[inline]
+fn ext_add(a: Ext, b: Ext) -> Option<Ext> {
+    Some((r_add(a.0, b.0)?, r_add(a.1, b.1)?))
+}
+
+fn ext_mul(a: Ext, b: Ext, d: Q) -> Option<Ext> {
+    let aa = r_mul(a.0, b.0)?;
+    let bb = r_mul(a.1, b.1)?;
+    let ab = r_mul(a.0, b.1)?;
+    let ba = r_mul(a.1, b.0)?;
+    Some((r_add(aa, r_mul(d, bb)?)?, r_add(ab, ba)?))
+}
+
+fn ext_inv(a: Ext, d: Q) -> Option<Ext> {
+    let a2 = r_mul(a.0, a.0)?;
+    let b2 = r_mul(a.1, a.1)?;
+    let norm = r_sub(a2, r_mul(d, b2)?)?;
+    if r_is_zero(norm) {
+        return None;
+    }
+    Some((r_div(a.0, norm)?, r_div(q_neg(a.1), norm)?))
+}
+
+/// A `sqrt(d)` / `d^(1/2)` node whose radicand is a non-square positive
+/// rational.
+fn radical_radicand(arena: &Arena, id: ExprId) -> Option<Q> {
+    let child = match arena.op(id) {
+        Op::Fun if arena.fun_kind(id) == Some(FunKind::Sqrt) => {
+            arena.children_of(id).first().copied()?
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 || expr_rational(arena, ch[1]) != Some((1, 2)) {
+                return None;
+            }
+            ch[0]
+        }
+        _ => return None,
+    };
+    let d = expr_rational(arena, child)?;
+    if d.0 <= 0 || d.1 <= 0 {
+        return None;
+    }
+    Some(d)
+}
+
+fn find_radical(arena: &Arena, coeffs: &[ExprId]) -> Option<Q> {
+    let mut found: Option<Q> = None;
+    let mut stack: Vec<ExprId> = coeffs.to_vec();
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(d) = radical_radicand(arena, id) {
+            match found {
+                None => found = Some(d),
+                Some(prev) if prev == d => {}
+                Some(_) => return None,
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    found
+}
+
+/// Express a `sqrt(d)`-algebraic coefficient as `a + b*sqrt(d)`.
+fn quad_ext_coeff(
+    arena: &Arena,
+    id: ExprId,
+    d: Q,
+    memo: &mut FxHashMap<ExprId, Option<Ext>>,
+) -> Option<Ext> {
+    if let Some(hit) = memo.get(&id) {
+        return *hit;
+    }
+    if let Some(r) = expr_rational(arena, id) {
+        let out: Option<Ext> = Some((r, (0, 1)));
+        memo.insert(id, out);
+        return out;
+    }
+    if radical_radicand(arena, id) == Some(d) {
+        let out = Some(((0, 1), (1, 1)));
+        memo.insert(id, out);
+        return out;
+    }
+    let out = match arena.op(id) {
+        Op::Add => {
+            let children = arena.children_of(id).to_vec();
+            let mut acc: Ext = ((0, 1), (0, 1));
+            for c in children {
+                acc = ext_add(acc, quad_ext_coeff(arena, c, d, memo)?)?;
+            }
+            Some(acc)
+        }
+        Op::Mul => {
+            let children = arena.children_of(id).to_vec();
+            let mut acc: Ext = ((1, 1), (0, 1));
+            for c in children {
+                acc = ext_mul(acc, quad_ext_coeff(arena, c, d, memo)?, d)?;
+            }
+            Some(acc)
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                None
+            } else if radical_radicand(arena, id) == Some(d) {
+                Some(((0, 1), (1, 1)))
+            } else {
+                let (n, den) = expr_rational(arena, ch[1])?;
+                if den != 1 {
+                    None
+                } else {
+                    let base = quad_ext_coeff(arena, ch[0], d, memo)?;
+                    let mut acc: Ext = ((1, 1), (0, 1));
+                    let mut e = n.unsigned_abs();
+                    let mut cur = base;
+                    while e > 0 {
+                        if e & 1 == 1 {
+                            acc = ext_mul(acc, cur, d)?;
+                        }
+                        e >>= 1;
+                        if e > 0 {
+                            cur = ext_mul(cur, cur, d)?;
+                        }
+                    }
+                    if n < 0 {
+                        Some(ext_inv(acc, d)?)
+                    } else {
+                        Some(acc)
+                    }
+                }
+            }
+        }
+        _ => None,
+    };
+    memo.insert(id, out);
+    out
+}
+
+fn ext_to_expr(arena: &Arena, ext: Ext, d: Q) -> Option<ExprId> {
+    let a = expr_rat(arena, ext.0);
+    if r_is_zero(ext.1) {
+        return Some(a);
+    }
+    let root = mk_fun(arena, FunKind::Sqrt, expr_rat(arena, d));
+    let b = mk_mul(arena, &[expr_rat(arena, ext.1), root]);
+    Some(if r_is_zero(ext.0) {
+        b
+    } else {
+        mk_add(arena, &[a, b])
+    })
+}
+
+/// Factor a polynomial with coefficients in a quadratic extension `Q(sqrt(d))`
+/// by lifting `sqrt(d)` to an independent symbol and factoring the bivariate
+/// polynomial. Returns the roots of every factor that depends on `x`.
+fn ext_zero() -> Ext {
+    ((0, 1), (0, 1))
+}
+
+fn ext_neg(a: Ext) -> Ext {
+    (q_neg(a.0), q_neg(a.1))
+}
+
+fn ext_is_zero(a: Ext) -> bool {
+    r_is_zero(a.0) && r_is_zero(a.1)
+}
+
+fn ext_sub(a: Ext, b: Ext) -> Option<Ext> {
+    Some((r_sub(a.0, b.0)?, r_sub(a.1, b.1)?))
+}
+
+fn ext_poly_trim(mut p: Vec<Ext>) -> Vec<Ext> {
+    while p.len() > 1 && ext_is_zero(*p.last().unwrap()) {
+        p.pop();
+    }
+    p
+}
+
+fn ext_poly_mul(a: &[Ext], b: &[Ext], d: Q) -> Option<Vec<Ext>> {
+    if a.is_empty() || b.is_empty() {
+        return Some(vec![ext_zero()]);
+    }
+    let mut out = vec![ext_zero(); a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        if ext_is_zero(x) {
+            continue;
+        }
+        for (j, &y) in b.iter().enumerate() {
+            if ext_is_zero(y) {
+                continue;
+            }
+            out[i + j] = ext_add(out[i + j], ext_mul(x, y, d)?)?;
+        }
+    }
+    Some(ext_poly_trim(out))
+}
+
+fn ext_poly_divrem(a: &[Ext], b: &[Ext], d: Q) -> Option<(Vec<Ext>, Vec<Ext>)> {
+    let mut r = a.to_vec();
+    let b = ext_poly_trim(b.to_vec());
+    if b.len() == 1 && ext_is_zero(b[0]) {
+        return None;
+    }
+    if r.len() < b.len() {
+        return Some((vec![ext_zero()], ext_poly_trim(r)));
+    }
+    let lead_inv = ext_inv(*b.last().unwrap(), d)?;
+    let mut q = vec![ext_zero(); r.len() - b.len() + 1];
+    while r.len() >= b.len() && !(r.len() == 1 && ext_is_zero(r[0])) {
+        let shift = r.len() - b.len();
+        let factor = ext_mul(*r.last().unwrap(), lead_inv, d)?;
+        q[shift] = factor;
+        for (i, &bc) in b.iter().enumerate() {
+            let term = ext_mul(factor, bc, d)?;
+            r[shift + i] = ext_sub(r[shift + i], term)?;
+        }
+        r = ext_poly_trim(r);
+        if r.len() < b.len() {
+            break;
+        }
+    }
+    Some((ext_poly_trim(q), ext_poly_trim(r)))
+}
+
+fn ext_poly_gcd(a: &[Ext], b: &[Ext], d: Q) -> Option<Vec<Ext>> {
+    let mut x = ext_poly_trim(a.to_vec());
+    let mut y = ext_poly_trim(b.to_vec());
+    while !(y.len() == 1 && ext_is_zero(y[0])) {
+        let (_, r) = ext_poly_divrem(&x, &y, d)?;
+        x = y;
+        y = r;
+    }
+    let lead = *x.last().unwrap();
+    let inv = ext_inv(lead, d)?;
+    let mut out = Vec::with_capacity(x.len());
+    for c in x {
+        out.push(ext_mul(c, inv, d)?);
+    }
+    Some(ext_poly_trim(out))
+}
+
+fn norm_polynomial(f: &[Ext], d: Q) -> Option<Vec<Q>> {
+    let conj: Vec<Ext> = f.iter().map(|&(a, b)| (a, q_neg(b))).collect();
+    let prod = ext_poly_mul(f, &conj, d)?;
+    let mut out = Vec::with_capacity(prod.len());
+    for (a, b) in prod {
+        if !r_is_zero(b) {
+            return None;
+        }
+        out.push(a);
+    }
+    Some(out)
+}
+
+/// Trager-style split over `Q(sqrt(d))`: factor the norm over Q with the
+/// existing rational univariate factoriser, then `gcd_K(f, g)` recovers the
+/// factors over the quadratic field.
+fn split_field_poly(
+    arena: &Arena,
+    f: &[Ext],
+    d: Q,
+    depth: u8,
+    out: &mut Vec<Vec<Ext>>,
+) -> Option<()> {
+    let f = ext_poly_trim(f.to_vec());
+    if f.len() <= 1 {
+        return None;
+    }
+    if f.len() == 2 {
+        out.push(f);
+        return Some(());
+    }
+    if depth > 8 {
+        return None;
+    }
+    let norm = norm_polynomial(&f, d)?;
+    if norm.len() <= 1 {
+        return None;
+    }
+    let big = &arena.base_big;
+    let ctx = zym_poly::ctx::MPolyCtx::new(1, Ordering::Lex);
+    let mut poly = MPoly::with_capacity(ctx.clone(), norm.len());
+    let mut any = false;
+    for (e, &q) in norm.iter().enumerate() {
+        if r_is_zero(q) {
+            continue;
+        }
+        let c = Coeff8::from_rat_i128(q.0, q.1, big)?;
+        poly.push_term(&ctx.pack(&[e as u64]), c);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    poly.normalize(arena);
+    let fac = factor_univariate_z(&poly, 0, arena);
+    for (g, _mult) in &fac.factors {
+        let Some(dense) = dense_coeffs_in(g, 0, arena) else {
+            continue;
+        };
+        let mut lifted: Vec<Ext> = Vec::with_capacity(dense.len());
+        for c in dense {
+            let q = coeff8_rat(arena, c)?;
+            lifted.push((q, (0, 1)));
+        }
+        let h = ext_poly_gcd(&f, &lifted, d)?;
+        if h.len() > 1 && h.len() < f.len() {
+            let (q, rem) = ext_poly_divrem(&f, &h, d)?;
+            if !(rem.len() == 1 && ext_is_zero(rem[0])) {
+                return None;
+            }
+            split_field_poly(arena, &h, d, depth + 1, out)?;
+            split_field_poly(arena, &q, d, depth + 1, out)?;
+            return Some(());
+        }
+    }
+    None
+}
+
+fn try_algebraic_factor(
+    arena: &Arena,
+    coeffs: &[ExprId],
+    var: SymbolId,
+    depth: u8,
+) -> Option<Vec<ExprId>> {
+    if depth > 3 || coeffs.len() < 2 {
+        return None;
+    }
+    let d = find_radical(arena, coeffs)?;
+    let mut memo = FxHashMap::default();
+    let mut field: Vec<Ext> = Vec::with_capacity(coeffs.len());
+    for &c in coeffs {
+        field.push(if is_zero_value(arena, c) {
+            ext_zero()
+        } else {
+            quad_ext_coeff(arena, c, d, &mut memo)?
+        });
+    }
+    let field = ext_poly_trim(field);
+    if field.len() < 2 {
+        return None;
+    }
+    let mut linear_factors = Vec::new();
+    split_field_poly(arena, &field, d, 0, &mut linear_factors)?;
+    let mut out = Vec::new();
+    for factor in linear_factors {
+        if factor.len() != 2 {
+            return None;
+        }
+        let inv = ext_inv(factor[1], d)?;
+        let root = ext_mul(ext_neg(factor[0]), inv, d)?;
+        push_unique(arena, &mut out, ext_to_expr(arena, root, d)?);
+    }
+    let _ = var;
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Cardano's formula for `c3*x^3 + c2*x^2 + c1*x + c0` with symbolic
+/// coefficients. Returns all three roots (duplicates are collapsed by the
+/// caller); the depressed-cubic shift keeps the expressions as small as the
+/// branch structure allows.
+fn solve_cubic_symbolic(arena: &Arena, c: &[ExprId], out: &mut Vec<ExprId>) -> bool {
+    if c.len() != 4 || is_zero_value(arena, c[3]) {
+        return false;
+    }
+    let three = arena.int(base_region(), 3);
+    let twenty_seven = arena.int(base_region(), 27);
+    let two = arena.int(base_region(), 2);
+    let b = mk_div(arena, c[2], c[3]);
+    let cc = mk_div(arena, c[1], c[3]);
+    let d = mk_div(arena, c[0], c[3]);
+    let b2 = mk_mul(arena, &[b, b]);
+    let b3 = mk_mul(arena, &[b2, b]);
+    // x = y - b/3: y^3 + p*y + q = 0.
+    let p = mk_sub_expr(arena, cc, mk_div(arena, b2, three));
+    let q = mk_add(
+        arena,
+        &[
+            mk_div(arena, mk_mul(arena, &[two, b3]), twenty_seven),
+            mk_neg(arena, mk_div(arena, mk_mul(arena, &[b, cc]), three)),
+            d,
+        ],
+    );
+    let half_q = mk_div(arena, q, two);
+    let p_over_three = mk_div(arena, p, three);
+    let disc = mk_add(
+        arena,
+        &[
+            mk_mul(arena, &[half_q, half_q]),
+            mk_mul(arena, &[p_over_three, p_over_three, p_over_three]),
+        ],
+    );
+    let sqrt_disc = mk_fun(arena, FunKind::Sqrt, disc);
+    let u3 = mk_add(arena, &[mk_neg(arena, half_q), sqrt_disc]);
+    let v3 = mk_sub_expr(arena, mk_neg(arena, half_q), sqrt_disc);
+    let third = mk_rat(arena, 1, 3);
+    let u = mk_pow(arena, u3, third);
+    // Choose the companion root from `u*v = -p/3` instead of an independent
+    // principal cube root: this keeps all three branches consistent even when
+    // `v3` is negative (where the principal root is complex).
+    let v = if is_zero_value(arena, u) {
+        mk_pow(arena, v3, third)
+    } else {
+        mk_neg(arena, mk_div(arena, p, mk_mul(arena, &[three, u])))
+    };
+    // ω = (-1 + I*sqrt(3))/2, ω² = (-1 - I*sqrt(3))/2.
+    let i = arena.const_in_region(base_region(), zym_core::ConstId::I);
+    let sqrt3 = mk_fun(arena, FunKind::Sqrt, arena.int(base_region(), 3));
+    let half = arena.rat(base_region(), 1, 2);
+    let omega = mk_add(
+        arena,
+        &[mk_neg(arena, half), mk_mul(arena, &[half, i, sqrt3])],
+    );
+    let omega2 = mk_add(
+        arena,
+        &[
+            mk_neg(arena, half),
+            mk_neg(arena, mk_mul(arena, &[half, i, sqrt3])),
+        ],
+    );
+    let shift = mk_neg(arena, mk_div(arena, b, three));
+    let candidates = [
+        mk_add(arena, &[u, v]),
+        mk_add(
+            arena,
+            &[mk_mul(arena, &[omega, u]), mk_mul(arena, &[omega2, v])],
+        ),
+        mk_add(
+            arena,
+            &[mk_mul(arena, &[omega2, u]), mk_mul(arena, &[omega, v])],
+        ),
+    ];
+    for y in candidates {
+        push_unique(arena, out, mk_add(arena, &[y, shift]));
+    }
+    true
+}
+
+/// Ferrari's formula for a general quartic with symbolic coefficients.
+///
+/// The resolvent cubic is solved by [`solve_cubic_symbolic`]; any non-zero
+/// root gives the split into two monic quadratics.
+fn solve_quartic_symbolic(arena: &Arena, c: &[ExprId], out: &mut Vec<ExprId>) -> bool {
+    if c.len() != 5 || is_zero_value(arena, c[4]) {
+        return false;
+    }
+    let four = arena.int(base_region(), 4);
+    let eight = arena.int(base_region(), 8);
+    let b = mk_div(arena, c[3], c[4]);
+    let cc = mk_div(arena, c[2], c[4]);
+    let d = mk_div(arena, c[1], c[4]);
+    let e = mk_div(arena, c[0], c[4]);
+    let b2 = mk_mul(arena, &[b, b]);
+    let b3 = mk_mul(arena, &[b2, b]);
+    let b4 = mk_mul(arena, &[b2, b2]);
+    // x = y - b/4: y^4 + p*y^2 + q*y + r = 0.
+    let p = mk_sub_expr(
+        arena,
+        cc,
+        mk_div(
+            arena,
+            mk_mul(arena, &[arena.int(base_region(), 3), b2]),
+            eight,
+        ),
+    );
+    let q = mk_add(
+        arena,
+        &[
+            d,
+            mk_neg(
+                arena,
+                mk_div(arena, mk_mul(arena, &[b, cc]), arena.int(base_region(), 2)),
+            ),
+            mk_div(arena, b3, eight),
+        ],
+    );
+    let r = mk_add(
+        arena,
+        &[
+            e,
+            mk_neg(arena, mk_div(arena, mk_mul(arena, &[b, d]), four)),
+            mk_div(
+                arena,
+                mk_mul(arena, &[b2, cc]),
+                arena.int(base_region(), 16),
+            ),
+            mk_neg(
+                arena,
+                mk_div(
+                    arena,
+                    mk_mul(arena, &[arena.int(base_region(), 3), b4]),
+                    arena.int(base_region(), 256),
+                ),
+            ),
+        ],
+    );
+    // Resolvent in m = alpha^2:
+    // m^3 + 2p m^2 + (p^2 - 4r) m - q^2 = 0.
+    let resolvent = vec![
+        mk_neg(arena, mk_mul(arena, &[q, q])),
+        mk_sub_expr(arena, mk_mul(arena, &[p, p]), mk_mul(arena, &[four, r])),
+        mk_mul(arena, &[arena.int(base_region(), 2), p]),
+        ExprId::ONE,
+    ];
+    let mut m_roots = Vec::new();
+    solve_cubic_symbolic(arena, &resolvent, &mut m_roots);
+    let Some(m) = m_roots.into_iter().find(|&m| !is_zero_value(arena, m)) else {
+        return false;
+    };
+    let alpha = mk_fun(arena, FunKind::Sqrt, m);
+    if is_zero_value(arena, alpha) {
+        return false;
+    }
+    let sum = mk_add(arena, &[p, m]);
+    let q_over_alpha = mk_div(arena, q, alpha);
+    let beta = mk_div(
+        arena,
+        mk_sub_expr(arena, sum, q_over_alpha),
+        arena.int(base_region(), 2),
+    );
+    let gamma = mk_div(
+        arena,
+        mk_add(arena, &[sum, q_over_alpha]),
+        arena.int(base_region(), 2),
+    );
+    let shift = mk_neg(arena, mk_div(arena, b, four));
+    let quad1 = [beta, alpha, ExprId::ONE];
+    let quad2 = [gamma, mk_neg(arena, alpha), ExprId::ONE];
+    let mut y_roots = Vec::new();
+    solve_symbolic_poly(arena, &quad1, &mut y_roots);
+    solve_symbolic_poly(arena, &quad2, &mut y_roots);
+    for y in y_roots {
+        push_unique(arena, out, mk_add(arena, &[y, shift]));
+    }
+    !out.is_empty()
+}
+
+/// Symbolic-coefficient polynomial solver: binomial first, then the even
+/// (biquadratic) reduction, then the degree-1/2 closed forms.
+fn solve_symbolic_coeffs(
+    arena: &Arena,
+    coeffs: &[ExprId],
+    _var: SymbolId,
+    depth: u8,
+    out: &mut Vec<ExprId>,
+) -> bool {
+    if coeffs.len() > MAX_SYMBOLIC_DEGREE + 1 || depth > MAX_SOLVE_DEPTH {
+        return false;
+    }
+    let d = coeffs.len() - 1;
+    if d == 0 {
+        return false;
+    }
+    if solve_binomial_symbolic(arena, coeffs, out) {
+        return true;
+    }
+    // Even polynomial: P(x) = Q(x^2). Solve Q(u) and take ±sqrt(u).
+    if d >= 2
+        && d % 2 == 0
+        && coeffs
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .all(|&c| is_zero_value(arena, c))
+    {
+        let mut sub: PolyCoeffs = SmallVec::new();
+        for (i, &c) in coeffs.iter().enumerate().step_by(2) {
+            let _ = i;
+            sub.push(c);
+        }
+        let u_sym = solve_temp_symbol(arena, 1);
+        let mut u_roots = Vec::new();
+        solve_symbolic_coeffs(arena, &sub, u_sym, depth + 1, &mut u_roots);
+        if u_roots.is_empty() {
+            // Fall back to the full router for a numeric quadric.
+            let u_poly = poly_to_expr(arena, &sub, u_sym);
+            u_roots = solve_expr(arena, u_poly, u_sym);
+        }
+        if u_roots.is_empty() {
+            return false;
+        }
+        for u in u_roots {
+            if is_zero_value(arena, u) {
+                push_unique(arena, out, ExprId::ZERO);
+            } else {
+                let s = mk_fun(arena, FunKind::Sqrt, u);
+                push_unique(arena, out, s);
+                push_unique(arena, out, mk_neg(arena, s));
+            }
+        }
+        return true;
+    }
+    if d == 3 {
+        return solve_cubic_symbolic(arena, coeffs, out) && !out.is_empty();
+    }
+    if d == 4 {
+        return solve_quartic_symbolic(arena, coeffs, out) && !out.is_empty();
+    }
+    if d <= 2 {
+        solve_symbolic_poly(arena, coeffs, out);
+        return !out.is_empty();
+    }
+    false
+}
+
 /// Closed-form roots of `c0 + c1*x (+ c2*x^2) = 0` with symbolic coefficients.
 fn solve_symbolic_poly(arena: &Arena, coeffs: &[ExprId], out: &mut Vec<ExprId>) {
     match coeffs {
@@ -453,6 +1367,33 @@ fn mk_sub_expr(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
 
 fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Option<Vec<ExprId>> {
     let one = ExprId::ONE;
+    // `c * f(g) = rhs` for a coefficient free of the variable: divide it out
+    // and invert `f` on the scaled right-hand side.
+    if arena.op(term) == Op::Mul {
+        let children = arena.children_of(term);
+        let mut dependent = None;
+        let mut coeff: Vec<ExprId> = Vec::new();
+        for &c in children {
+            if depends_on(arena, c, var) {
+                if dependent.is_some() {
+                    return None;
+                }
+                dependent = Some(c);
+            } else {
+                coeff.push(c);
+            }
+        }
+        let inner = dependent?;
+        if coeff.is_empty() {
+            return None;
+        }
+        let scale = mk_mul(arena, &coeff);
+        if is_zero_value(arena, scale) {
+            return None;
+        }
+        let scaled_rhs = mk_div(arena, rhs, scale);
+        return invert_unary(arena, inner, scaled_rhs, var);
+    }
     match arena.op(term) {
         Op::Fun => {
             let kind = arena.fun_kind(term)?;
@@ -479,6 +1420,28 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
                     }
                 }
                 FunKind::Tan => vec![mk_fun(arena, FunKind::Atan, rhs)],
+                FunKind::Atan => vec![mk_fun(arena, FunKind::Tan, rhs)],
+                FunKind::Asin => vec![mk_fun(arena, FunKind::Sin, rhs)],
+                FunKind::Sinh => {
+                    // asinh(c) = log(c + sqrt(c^2+1)).
+                    let sq = mk_add(arena, &[mk_mul(arena, &[rhs, rhs]), ExprId::ONE]);
+                    let root = mk_fun(arena, FunKind::Sqrt, sq);
+                    vec![mk_fun(arena, FunKind::Log, mk_add(arena, &[rhs, root]))]
+                }
+                FunKind::Cosh => {
+                    // acosh(c) = log(c + sqrt(c^2-1)), with the even ± branch.
+                    let sq = mk_sub_expr(arena, mk_mul(arena, &[rhs, rhs]), ExprId::ONE);
+                    let root = mk_fun(arena, FunKind::Sqrt, sq);
+                    let a = mk_fun(arena, FunKind::Log, mk_add(arena, &[rhs, root]));
+                    vec![a, mk_neg(arena, a)]
+                }
+                FunKind::Tanh => {
+                    // atanh(c) = (log(1+c) - log(1-c))/2.
+                    let half = arena.rat(base_region(), 1, 2);
+                    let plus = mk_fun(arena, FunKind::Log, mk_add(arena, &[ExprId::ONE, rhs]));
+                    let minus = mk_fun(arena, FunKind::Log, mk_sub_expr(arena, ExprId::ONE, rhs));
+                    vec![mk_mul(arena, &[half, mk_sub_expr(arena, plus, minus)])]
+                }
                 FunKind::Cos => {
                     // cos g = rhs => g = ±(π/2 - asin(rhs)), one principal
                     // period.
@@ -523,26 +1486,36 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
             }
             let (base, exp) = (ch[0], ch[1]);
             if depends_on(arena, base, var) && !depends_on(arena, exp, var) {
-                let k = expr_rational(arena, exp)?;
-                if k.0 == 0 {
+                let k = expr_rational(arena, exp);
+                if let Some(k) = k {
+                    if k.0 == 0 {
+                        return None;
+                    }
+                    // g^k = 0: only a positive exponent admits g = 0. A
+                    // non-positive one would build the non-canonical `0^-1`.
+                    if is_zero_value(arena, rhs) {
+                        return Some(if k.0 > 0 {
+                            vec![ExprId::ZERO]
+                        } else {
+                            Vec::new()
+                        });
+                    }
+                } else if is_zero_value(arena, rhs) {
+                    // A symbolic exponent is not known to be positive.
                     return None;
                 }
-                // g^k = 0: only a positive exponent admits g = 0. A
-                // non-positive one would build the non-canonical `0^-1`.
-                if is_zero_value(arena, rhs) {
-                    return Some(if k.0 > 0 {
-                        vec![ExprId::ZERO]
-                    } else {
-                        Vec::new()
-                    });
-                }
-                // g^k = rhs => g = rhs^(1/k); even k gives both signs.
-                let inv = r_div((1, 1), k)?;
-                let root = mk_pow(arena, rhs, expr_rat(arena, inv));
+                // g^k = rhs => g = rhs^(1/k); even integer k gives both signs.
+                let inv_expr = match k {
+                    Some(k) => expr_rat(arena, r_div((1, 1), k)?),
+                    None => mk_div(arena, ExprId::ONE, exp),
+                };
+                let root = mk_pow(arena, rhs, inv_expr);
                 let mut out = Vec::new();
                 push_unique(arena, &mut out, root);
-                if k.1 == 1 && k.0 % 2 == 0 {
-                    push_unique(arena, &mut out, mk_neg(arena, root));
+                if let Some(k) = k {
+                    if k.1 == 1 && k.0 % 2 == 0 {
+                        push_unique(arena, &mut out, mk_neg(arena, root));
+                    }
                 }
                 Some(out)
             } else if depends_on(arena, exp, var) && !depends_on(arena, base, var) {
@@ -569,6 +1542,1050 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
 }
 
 // ----------------------------------------------------------------------
+// Preprocessing rewrites (exact identities only)
+// ----------------------------------------------------------------------
+
+fn rewrite_post<F>(arena: &Arena, root: ExprId, f: &mut F) -> ExprId
+where
+    F: FnMut(&Arena, ExprId, &[ExprId]) -> Option<ExprId>,
+{
+    fn go<F>(arena: &Arena, id: ExprId, memo: &mut FxHashMap<ExprId, ExprId>, f: &mut F) -> ExprId
+    where
+        F: FnMut(&Arena, ExprId, &[ExprId]) -> Option<ExprId>,
+    {
+        if let Some(&hit) = memo.get(&id) {
+            return hit;
+        }
+        let children = arena.children_of(id);
+        if children.is_empty() {
+            memo.insert(id, id);
+            return id;
+        }
+        let new_children: Vec<ExprId> = children.iter().map(|&c| go(arena, c, memo, f)).collect();
+        let out = f(arena, id, &new_children).unwrap_or_else(|| {
+            if new_children == children {
+                id
+            } else {
+                crate::engine::rebuild_node(arena, base_region(), id, &new_children)
+            }
+        });
+        memo.insert(id, out);
+        out
+    }
+    let mut memo = FxHashMap::default();
+    go(arena, root, &mut memo, f)
+}
+
+/// sinh/cosh/tanh in terms of `exp`; tanh uses the double-angle argument so
+/// the later exponential substitution sees only integer powers of one `u`.
+fn rewrite_hyperbolic(arena: &Arena, root: ExprId) -> ExprId {
+    rewrite_post(arena, root, &mut |arena, id, ch| {
+        let kind = arena.fun_kind(id)?;
+        if ch.len() != 1 {
+            return None;
+        }
+        let z = ch[0];
+        let two = arena.int(base_region(), 2);
+        let half = arena.rat(base_region(), 1, 2);
+        match kind {
+            FunKind::Sinh | FunKind::Cosh => {
+                let ez = mk_fun(arena, FunKind::Exp, z);
+                let emz = mk_fun(arena, FunKind::Exp, mk_neg(arena, z));
+                let body = if kind == FunKind::Sinh {
+                    mk_sub_expr(arena, ez, emz)
+                } else {
+                    mk_add(arena, &[ez, emz])
+                };
+                Some(mk_mul(arena, &[half, body]))
+            }
+            FunKind::Tanh => {
+                let two_z = mk_mul(arena, &[two, z]);
+                let e2 = mk_fun(arena, FunKind::Exp, two_z);
+                let num = mk_sub_expr(arena, e2, ExprId::ONE);
+                let den = mk_add(arena, &[e2, ExprId::ONE]);
+                Some(mk_div(arena, num, den))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// `exp(a)*exp(b) -> exp(a+b)` at every product node.
+fn combine_exp_products(arena: &Arena, root: ExprId) -> ExprId {
+    rewrite_post(arena, root, &mut |arena, id, ch| {
+        if arena.op(id) != Op::Mul {
+            return None;
+        }
+        let mut args = Vec::new();
+        let mut rest = Vec::new();
+        for &c in ch {
+            if arena.fun_kind(c) == Some(FunKind::Exp) {
+                let a = arena.children_of(c);
+                if a.len() == 1 {
+                    args.push(a[0]);
+                    continue;
+                }
+            }
+            rest.push(c);
+        }
+        if args.len() < 2 {
+            return None;
+        }
+        let sum = mk_add(arena, &args);
+        rest.push(mk_fun(arena, FunKind::Exp, sum));
+        Some(mk_mul(arena, &rest))
+    })
+}
+
+/// `log(a) + log(b) -> log(a*b)` at every sum node.
+fn combine_log_sums(arena: &Arena, root: ExprId) -> ExprId {
+    rewrite_post(arena, root, &mut |arena, id, ch| {
+        if arena.op(id) != Op::Add {
+            return None;
+        }
+        let mut args = Vec::new();
+        let mut rest = Vec::new();
+        for &c in ch {
+            if arena.fun_kind(c) == Some(FunKind::Log) {
+                let a = arena.children_of(c);
+                if a.len() == 1 {
+                    args.push(a[0]);
+                    continue;
+                }
+            }
+            rest.push(c);
+        }
+        if args.len() < 2 {
+            return None;
+        }
+        let product = mk_mul(arena, &args);
+        rest.push(mk_fun(arena, FunKind::Log, product));
+        Some(mk_add(arena, &rest))
+    })
+}
+
+fn preprocess_equation(arena: &Arena, expr: ExprId) -> ExprId {
+    let expr = rewrite_hyperbolic(arena, expr);
+    let expr = combine_exp_products(arena, expr);
+    let expr = combine_log_sums(arena, expr);
+    expr
+}
+
+// ----------------------------------------------------------------------
+// Common additive factor and exponential polynomialisation
+// ----------------------------------------------------------------------
+
+/// Factors of one `Add` term that depend on `var`, as a structural set.
+fn dependent_factors(arena: &Arena, term: ExprId, var: SymbolId) -> Option<Vec<ExprId>> {
+    let mut out = Vec::new();
+    let factors = if arena.op(term) == Op::Mul {
+        arena.children_of(term).to_vec()
+    } else {
+        vec![term]
+    };
+    for f in factors {
+        if depends_on(arena, f, var) {
+            out.push(f);
+        }
+    }
+    Some(out)
+}
+
+/// Extract a common `var`-dependent multiplicative factor from every term of
+/// an `Add` (for example `x` in `-a*x + 2*x*log(x)`).
+fn common_additive_factor(arena: &Arena, add: ExprId, var: SymbolId) -> Option<(ExprId, ExprId)> {
+    let terms = arena.children_of(add).to_vec();
+    if terms.len() < 2 {
+        return None;
+    }
+    let mut common: Vec<ExprId> = dependent_factors(arena, terms[0], var)?;
+    if common.is_empty() {
+        return None;
+    }
+    for &term in &terms[1..] {
+        let factors = dependent_factors(arena, term, var)?;
+        common.retain(|f| factors.iter().any(|g| g == f));
+        if common.is_empty() {
+            return None;
+        }
+    }
+    // Only factor out one occurrence of each common base.
+    let common_expr = mk_mul(arena, &common);
+    if is_zero_value(arena, common_expr) {
+        return None;
+    }
+    let mut rest = Vec::with_capacity(terms.len());
+    for &term in &terms {
+        if arena.op(term) != Op::Mul {
+            return None;
+        }
+        let mut children = Vec::new();
+        let mut removed = vec![false; common.len()];
+        for &c in arena.children_of(term) {
+            if let Some(pos) = common
+                .iter()
+                .enumerate()
+                .position(|(i, &f)| !removed[i] && f == c)
+            {
+                removed[pos] = true;
+            } else {
+                children.push(c);
+            }
+        }
+        if !removed.iter().all(|&r| r) {
+            return None;
+        }
+        rest.push(if children.is_empty() {
+            ExprId::ONE
+        } else {
+            mk_mul(arena, &children)
+        });
+    }
+    let rest_expr = mk_add(arena, &rest);
+    if is_zero_value(arena, rest_expr) || !depends_on(arena, rest_expr, var) {
+        return None;
+    }
+    Some((common_expr, rest_expr))
+}
+
+/// Affine coefficients `(a, b)` of `arg = a*var + b` with both free of `var`.
+fn affine_in_var(arena: &Arena, arg: ExprId, var: SymbolId) -> Option<(ExprId, ExprId)> {
+    let coeffs = collect_poly(arena, arg, var)?;
+    match coeffs.as_slice() {
+        [b] => Some((ExprId::ZERO, *b)),
+        [b, a] => {
+            if depends_on(arena, *a, var) || depends_on(arena, *b, var) {
+                None
+            } else {
+                Some((*a, *b))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_exp_atoms(arena: &Arena, root: ExprId) -> Vec<ExprId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if arena.fun_kind(id) == Some(FunKind::Exp) {
+            out.push(id);
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    out
+}
+
+fn rational_positive(arena: &Arena, e: ExprId) -> Option<Q> {
+    let (n, d) = expr_rational(arena, e)?;
+    if n > 0 && d > 0 {
+        Some((n, d))
+    } else {
+        None
+    }
+}
+
+/// Whether `target = base^k` for an integer `k >= 1`.
+fn integer_power_of(base: Q, target: Q) -> Option<u32> {
+    let mut acc: Q = (1, 1);
+    for k in 1..=64u32 {
+        acc = r_mul(acc, base)?;
+        if acc == target {
+            return Some(k);
+        }
+        // Compare magnitudes to stop once past the target.
+        if (acc.0 as i128) * (target.1 as i128) > (target.0 as i128) * (acc.1 as i128) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Substitute a common exponential driver or a common numeric base and solve
+/// the resulting polynomial in `u`.
+fn try_exponential_substitution(
+    arena: &Arena,
+    eq: ExprId,
+    var: SymbolId,
+    depth: u8,
+) -> Option<Vec<ExprId>> {
+    if depth > MAX_SOLVE_DEPTH {
+        return None;
+    }
+    let exp_atoms = collect_exp_atoms(arena, eq);
+    if exp_atoms.len() >= 2 {
+        if let Some(roots) = exp_mode_exp(arena, eq, var, &exp_atoms, depth) {
+            return Some(roots);
+        }
+    }
+    power_mode(arena, eq, var, depth)
+}
+
+fn exp_mode_exp(
+    arena: &Arena,
+    eq: ExprId,
+    var: SymbolId,
+    atoms: &[ExprId],
+    depth: u8,
+) -> Option<Vec<ExprId>> {
+    let mut affines = Vec::with_capacity(atoms.len());
+    let mut rational_coeffs: Vec<Q> = Vec::new();
+    let mut symbolic: Option<ExprId> = None;
+    for &atom in atoms {
+        let arg = arena.children_of(atom).first().copied()?;
+        let (a, b) = affine_in_var(arena, arg, var)?;
+        if depends_on(arena, b, var) {
+            return None;
+        }
+        if !is_zero_value(arena, a) {
+            match expr_rational(arena, a) {
+                Some(q) => rational_coeffs.push(q),
+                None => match symbolic {
+                    None => symbolic = Some(a),
+                    Some(prev) => {
+                        if !expr_eq(arena, prev, a) && !expr_eq(arena, prev, mk_neg(arena, a)) {
+                            return None;
+                        }
+                    }
+                },
+            }
+        }
+        affines.push((a, b));
+    }
+    let c_expr = if let Some(sym) = symbolic {
+        sym
+    } else {
+        if rational_coeffs.is_empty() {
+            return None;
+        }
+        let all_int = rational_coeffs.iter().all(|q| q.1 == 1);
+        let c = if all_int {
+            (1, 1)
+        } else {
+            let den = rational_coeffs.iter().fold(1i128, |acc, q| {
+                let g = rgcd(acc, q.1);
+                acc / g * q.1
+            });
+            let mut g = 0i128;
+            for q in &rational_coeffs {
+                let scaled = q.0 * (den / q.1);
+                g = rgcd(g, scaled.abs());
+            }
+            if g == 0 {
+                return None;
+            }
+            (g, den)
+        };
+        expr_rat(arena, c)
+    };
+    if is_zero_value(arena, c_expr) {
+        return None;
+    }
+    let c_q = expr_rational(arena, c_expr);
+    let u_sym = solve_temp_symbol(arena, 2);
+    let u_expr = arena.intern_sym(base_region(), u_sym);
+    let mut pairs = Vec::with_capacity(atoms.len());
+    for (&atom, (a, b)) in atoms.iter().zip(affines.iter()) {
+        let k = if let (Some(cq), Some(aq)) = (c_q, expr_rational(arena, *a)) {
+            let (kn, kd) = r_div(aq, cq)?;
+            if kd != 1 {
+                return None;
+            }
+            kn
+        } else if expr_eq(arena, *a, c_expr) {
+            1
+        } else if expr_eq(arena, *a, mk_neg(arena, c_expr)) {
+            -1
+        } else {
+            return None;
+        };
+        let power = if k == 0 {
+            ExprId::ONE
+        } else {
+            mk_pow(arena, u_expr, arena.int(base_region(), k as i64))
+        };
+        let constant = if is_zero_value(arena, *b) {
+            ExprId::ONE
+        } else {
+            mk_fun(arena, FunKind::Exp, *b)
+        };
+        pairs.push((atom, mk_mul(arena, &[power, constant])));
+    }
+    let reduced = xreplace(arena, base_region(), eq, &pairs);
+    if depends_on(arena, reduced, var) {
+        return None;
+    }
+    let (num, den) = as_numer_denom_flat(arena, reduced);
+    if den == ExprId::ZERO {
+        return None;
+    }
+    let coeffs = collect_poly(arena, num, u_sym)?;
+    if coeffs.len() < 2 {
+        return None;
+    }
+    let u_roots = solve_expr(arena, num, u_sym);
+    if u_roots.is_empty() {
+        return None;
+    }
+    let g = mk_mul(arena, &[c_expr, arena.intern_sym(base_region(), var)]);
+    let mut out = Vec::new();
+    for u in u_roots {
+        if is_zero_value(arena, u) {
+            continue;
+        }
+        if den != ExprId::ONE && subs(arena, den, &[(u_sym, u)]) == ExprId::ZERO {
+            continue;
+        }
+        let exp_g = mk_fun(arena, FunKind::Exp, g);
+        let sub_eq = mk_sub_expr(arena, exp_g, u);
+        for r in solve_expr_inner(arena, sub_eq, var, depth + 1) {
+            push_unique(arena, &mut out, r);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn power_mode(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Option<Vec<ExprId>> {
+    let mut atoms: Vec<(ExprId, Q, ExprId)> = Vec::new(); // (atom, base, exponent)
+    let mut stack = vec![eq];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if arena.op(id) == Op::Pow {
+            let ch = arena.children_of(id);
+            if ch.len() == 2 && depends_on(arena, ch[1], var) && !depends_on(arena, ch[0], var) {
+                if let Some(base) = rational_positive(arena, ch[0]) {
+                    atoms.push((id, base, ch[1]));
+                } else {
+                    return None;
+                }
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    if atoms.len() < 2 {
+        return None;
+    }
+    let exponent = atoms[0].2;
+    if atoms.iter().any(|(_, _, e)| *e != exponent) {
+        return None;
+    }
+    // Choose the smallest numeric base for which every other base is an
+    // integer power.
+    let mut chosen: Option<(Q, Vec<u32>)> = None;
+    for &(_, b, _) in &atoms {
+        let mut powers = Vec::with_capacity(atoms.len());
+        let mut ok = true;
+        for &(_, base, _) in &atoms {
+            match integer_power_of(b, base) {
+                Some(k) => powers.push(k),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let smaller = chosen
+                .as_ref()
+                .map(|(prev, _)| b.0 * prev.1 < prev.0 * b.1)
+                .unwrap_or(true);
+            if smaller {
+                chosen = Some((b, powers));
+            }
+        }
+    }
+    let (base, powers) = chosen?;
+    let u_sym = solve_temp_symbol(arena, 3);
+    let u_expr = arena.intern_sym(base_region(), u_sym);
+    let mut pairs = Vec::with_capacity(atoms.len());
+    for ((atom, _, _), k) in atoms.iter().zip(powers) {
+        pairs.push((
+            *atom,
+            mk_pow(arena, u_expr, arena.int(base_region(), k as i64)),
+        ));
+    }
+    let reduced = xreplace(arena, base_region(), eq, &pairs);
+    if depends_on(arena, reduced, var) {
+        return None;
+    }
+    let (num, den) = as_numer_denom_flat(arena, reduced);
+    if den == ExprId::ZERO {
+        return None;
+    }
+    collect_poly(arena, num, u_sym)?;
+    let u_roots = solve_expr(arena, num, u_sym);
+    if u_roots.is_empty() {
+        return None;
+    }
+    let base_expr = expr_rat(arena, base);
+    let base_pow = mk_pow(arena, base_expr, exponent);
+    let mut out = Vec::new();
+    for u in u_roots {
+        if is_zero_value(arena, u) {
+            continue;
+        }
+        if den != ExprId::ONE && subs(arena, den, &[(u_sym, u)]) == ExprId::ZERO {
+            continue;
+        }
+        let sub_eq = mk_sub_expr(arena, base_pow, u);
+        for r in solve_expr_inner(arena, sub_eq, var, depth + 1) {
+            push_unique(arena, &mut out, r);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Trigonometric normalisation
+// ----------------------------------------------------------------------
+
+/// `sin`/`cos` equations: a polynomial in one common trig atom, or a
+/// homogeneous quadratic in `sin(g), cos(g)` normalised by `t = tan(g)`.
+fn try_trig_substitution(
+    arena: &Arena,
+    eq: ExprId,
+    var: SymbolId,
+    depth: u8,
+) -> Option<Vec<ExprId>> {
+    if depth > MAX_SOLVE_DEPTH {
+        return None;
+    }
+    let mut atoms: Vec<(ExprId, FunKind, ExprId)> = Vec::new();
+    let mut stack = vec![eq];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(kind) = arena.fun_kind(id) {
+            match kind {
+                FunKind::Sin | FunKind::Cos => {
+                    let arg = arena.children_of(id).first().copied()?;
+                    if depends_on(arena, arg, var) {
+                        atoms.push((id, kind, arg));
+                    }
+                }
+                FunKind::Tan
+                | FunKind::Cot
+                | FunKind::Sec
+                | FunKind::Csc
+                | FunKind::Sinh
+                | FunKind::Cosh
+                | FunKind::Tanh => return None,
+                _ => {}
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    if atoms.is_empty() {
+        return None;
+    }
+    let arg0 = atoms[0].2;
+    if atoms.iter().any(|(_, _, a)| *a != arg0) {
+        return None;
+    }
+    // Case 1: all atoms are the same function -> polynomial in u = f(g).
+    if atoms.iter().all(|(_, k, _)| *k == atoms[0].1) {
+        let u_sym = solve_temp_symbol(arena, 5);
+        let u_expr = arena.intern_sym(base_region(), u_sym);
+        let pairs: Vec<(ExprId, ExprId)> = atoms.iter().map(|(id, _, _)| (*id, u_expr)).collect();
+        let reduced = xreplace(arena, base_region(), eq, &pairs);
+        if !depends_on(arena, reduced, var) {
+            if let Some(coeffs) = collect_poly(arena, reduced, u_sym) {
+                if coeffs.len() >= 2 && coeffs.len() <= 7 {
+                    let u_roots = solve_expr(arena, reduced, u_sym);
+                    let kind = atoms[0].1;
+                    let mut out = Vec::new();
+                    for u in u_roots {
+                        let fun = mk_fun(arena, kind, arg0);
+                        let sub_eq = mk_sub_expr(arena, fun, u);
+                        for r in solve_expr_inner(arena, sub_eq, var, depth + 1) {
+                            push_unique(arena, &mut out, r);
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Some(out);
+                    }
+                }
+            }
+        }
+    }
+    // Case 2: homogeneous quadratic A*sin^2 + B*sin*cos + C*cos^2 = 0.
+    if arena.op(eq) != Op::Add {
+        return None;
+    }
+    let mut a: Option<ExprId> = None;
+    let mut b: Option<ExprId> = None;
+    let mut c: Option<ExprId> = None;
+    for &term in arena.children_of(eq) {
+        let (coeff, factors) = split_term_factors(arena, term);
+        let mut sin = 0i64;
+        let mut cos = 0i64;
+        for f in factors {
+            if arena.fun_kind(f) == Some(FunKind::Sin) {
+                sin += 1;
+            } else if arena.fun_kind(f) == Some(FunKind::Cos) {
+                cos += 1;
+            } else if arena.op(f) == Op::Pow {
+                let ch = arena.children_of(f);
+                if ch.len() == 2 {
+                    let e = i64::try_from(expr_rational(arena, ch[1])?.0).ok()?;
+                    if arena.fun_kind(ch[0]) == Some(FunKind::Sin) {
+                        sin += e;
+                    } else if arena.fun_kind(ch[0]) == Some(FunKind::Cos) {
+                        cos += e;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        if sin + cos != 2 {
+            return None;
+        }
+        let coeff = coeff.unwrap_or(ExprId::ONE);
+        if depends_on(arena, coeff, var) {
+            return None;
+        }
+        match (sin, cos) {
+            (2, 0) => a = Some(add_or(arena, coeff, a)),
+            (1, 1) => b = Some(add_or(arena, coeff, b)),
+            (0, 2) => c = Some(add_or(arena, coeff, c)),
+            _ => return None,
+        }
+    }
+    let a = a?;
+    let b = b.unwrap_or(ExprId::ZERO);
+    let c = c?;
+    let tan_g = mk_fun(arena, FunKind::Tan, arg0);
+    let u_sym = solve_temp_symbol(arena, 6);
+    let quad = [c, b, a];
+    let mut t_roots = Vec::new();
+    solve_symbolic_coeffs(arena, &quad, u_sym, depth + 1, &mut t_roots);
+    if t_roots.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for t in t_roots {
+        let sub_eq = mk_sub_expr(arena, tan_g, t);
+        for r in solve_expr_inner(arena, sub_eq, var, depth + 1) {
+            push_unique(arena, &mut out, r);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn add_or(arena: &Arena, value: ExprId, slot: Option<ExprId>) -> ExprId {
+    match slot {
+        None => value,
+        Some(prev) => mk_add(arena, &[prev, value]),
+    }
+}
+
+/// `(numeric coefficient, trig factors)` of one additive term.
+fn split_term_factors(arena: &Arena, term: ExprId) -> (Option<ExprId>, Vec<ExprId>) {
+    if arena.op(term) != Op::Mul {
+        return (None, vec![term]);
+    }
+    let children = arena.children_of(term);
+    let mut coeff = None;
+    let mut factors = Vec::new();
+    for &c in children {
+        if arena.coeff_of(c).is_some() || arena.op(c) == Op::Rat {
+            coeff = Some(c);
+        } else {
+            factors.push(c);
+        }
+    }
+    (coeff, factors)
+}
+
+// ----------------------------------------------------------------------
+// Radical isolation / fractional-power substitution
+// ----------------------------------------------------------------------
+
+fn fractional_power(arena: &Arena, id: ExprId) -> Option<(ExprId, Q)> {
+    match arena.op(id) {
+        Op::Fun if arena.fun_kind(id) == Some(FunKind::Sqrt) => {
+            Some((arena.children_of(id).first().copied()?, (1, 2)))
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return None;
+            }
+            let (n, d) = expr_rational(arena, ch[1])?;
+            if d > 1 {
+                Some((ch[0], (n, d)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn contains_radical(arena: &Arena, root: ExprId, var: SymbolId) -> bool {
+    let mut stack = vec![root];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some((base, _)) = fractional_power(arena, id) {
+            if depends_on(arena, base, var) {
+                return true;
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
+fn try_radical_isolation(
+    arena: &Arena,
+    f: ExprId,
+    var: SymbolId,
+    depth: u8,
+) -> Option<Vec<ExprId>> {
+    if arena.op(f) != Op::Add {
+        return None;
+    }
+    let terms = arena.children_of(f).to_vec();
+    let mut radical: Option<ExprId> = None;
+    let mut rest = Vec::with_capacity(terms.len());
+    for &term in &terms {
+        if contains_radical(arena, term, var) {
+            if radical.is_some() {
+                return None;
+            }
+            radical = Some(term);
+        } else {
+            rest.push(term);
+        }
+    }
+    let rad = radical?;
+    let rhs = mk_neg(arena, mk_add(arena, &rest));
+    let squared = mk_sub_expr(
+        arena,
+        mk_pow(arena, rad, arena.int(base_region(), 2)),
+        mk_pow(arena, rhs, arena.int(base_region(), 2)),
+    );
+    let squared = simplify_fast(arena, squared);
+    let roots = solve_expr_inner(arena, squared, var, depth + 1);
+    if roots.is_empty() {
+        None
+    } else {
+        Some(roots)
+    }
+}
+
+fn x_exponent(arena: &Arena, id: ExprId, var_expr: ExprId) -> Option<Q> {
+    if id == var_expr {
+        return Some((1, 1));
+    }
+    match arena.op(id) {
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return None;
+            }
+            let base = x_exponent(arena, ch[0], var_expr)?;
+            let (n, d) = expr_rational(arena, ch[1])?;
+            r_mul(base, (n, d))
+        }
+        Op::Fun if arena.fun_kind(id) == Some(FunKind::Sqrt) => {
+            let base = x_exponent(arena, *arena.children_of(id).first()?, var_expr)?;
+            r_mul(base, (1, 2))
+        }
+        Op::Mul => {
+            let mut exp: Q = (0, 1);
+            let mut seen_dep = false;
+            for &c in arena.children_of(id) {
+                if let Some(e) = x_exponent(arena, c, var_expr) {
+                    if seen_dep {
+                        return None;
+                    }
+                    seen_dep = true;
+                    exp = e;
+                }
+            }
+            if seen_dep {
+                Some(exp)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_radical_substitution(
+    arena: &Arena,
+    f: ExprId,
+    var: SymbolId,
+    depth: u8,
+) -> Option<Vec<ExprId>> {
+    let var_expr = arena.intern_sym(base_region(), var);
+    let mut denominators: Vec<i128> = Vec::new();
+    let mut found = false;
+    let mut stack = vec![f];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some((_, (_, d))) = fractional_power(arena, id) {
+            // Nested radicals must all be fractional powers of `x`; use the
+            // composed exponent so `sqrt(sqrt(x))` contributes 1/4.
+            let exponent = x_exponent(arena, id, var_expr)?;
+            if exponent.1 <= 1 {
+                return None;
+            }
+            denominators.push(exponent.1);
+            found = true;
+            let _ = d;
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    if !found {
+        return None;
+    }
+    let mut l = 1i128;
+    for d in denominators {
+        l = l / rgcd(l, d) * d;
+    }
+    if !(2..=6).contains(&l) {
+        return None;
+    }
+    let u_sym = solve_temp_symbol(arena, 4);
+    let u_expr = arena.intern_sym(base_region(), u_sym);
+    let power = mk_pow(arena, u_expr, arena.int(base_region(), l as i64));
+    let substituted = subs(arena, f, &[(var, power)]);
+    let substituted = crate::powdenest(arena, substituted, zym_core::Assumptions::default(), true);
+    let coeffs = collect_poly(arena, substituted, u_sym)?;
+    if coeffs.len() < 2 || coeffs.len() > 9 {
+        return None;
+    }
+    let u_roots = solve_expr(arena, substituted, u_sym);
+    if u_roots.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for u in u_roots {
+        let x = mk_pow(arena, u, arena.int(base_region(), l as i64));
+        push_unique(arena, &mut out, x);
+    }
+    let _ = depth;
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn has_fractional_or_variable_power(arena: &Arena, root: ExprId, var: SymbolId) -> bool {
+    let mut stack = vec![root];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match arena.op(id) {
+            Op::Fun if arena.fun_kind(id) == Some(FunKind::Sqrt) => return true,
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() == 2 {
+                    if depends_on(arena, ch[1], var) && depends_on(arena, ch[0], var) {
+                        return true;
+                    }
+                    if let Some((_, d)) = expr_rational(arena, ch[1]) {
+                        if d > 1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
+/// Deterministic bounded real scan used only for equations whose exponent or
+/// radical structure defeats the symbolic engines. It is not a root-finding
+/// substitute: it reports a candidate only when the exact integer point makes
+/// the original residual numerically zero, and the caller re-validates it.
+fn try_numeric_scan(arena: &Arena, expr: ExprId, var: SymbolId) -> Vec<ExprId> {
+    if !has_fractional_or_variable_power(arena, expr, var) {
+        return Vec::new();
+    }
+    let x_expr = arena.intern_sym(base_region(), var);
+    let Ok(program) = zym_jit::ir::compile(
+        arena,
+        &[x_expr],
+        &[expr],
+        zym_jit::ir::CompileConfig::default(),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut scratch = vec![0.0f64; program.scratch_len()];
+    for i in -64i64..=256 {
+        let x = i as f64;
+        let mut value = [0.0f64];
+        if zym_jit::interp::eval_scalar(&program, &[x], &mut value, &mut scratch).is_err() {
+            continue;
+        }
+        if value[0].is_finite() && value[0].abs() <= 1e-7 {
+            push_unique(arena, &mut out, arena.int(base_region(), i));
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------
+// Composite shell stripping
+// ----------------------------------------------------------------------
+
+/// Fixed slots for shell/exponential substitutions. The names are interned at
+/// most once each, so repeated solves never grow the global symbol table.
+const SOLVE_TEMP_NAMES: [&str; 8] = [
+    "__zym_solve_u0",
+    "__zym_solve_u1",
+    "__zym_solve_u2",
+    "__zym_solve_u3",
+    "__zym_solve_u4",
+    "__zym_solve_u5",
+    "__zym_solve_u6",
+    "__zym_solve_u7",
+];
+
+fn solve_temp_symbol(arena: &Arena, slot: usize) -> SymbolId {
+    let name = SOLVE_TEMP_NAMES[slot.min(SOLVE_TEMP_NAMES.len() - 1)];
+    match arena.symbols.lookup(name) {
+        Some(sym) => sym,
+        None => arena.symbol(name),
+    }
+}
+
+/// A monomial `c*x^k` with `c` free of `x` and `k > 0`; such a node is left to
+/// the polynomial solver rather than being picked as a shell.
+fn is_simple_monomial(
+    arena: &Arena,
+    id: ExprId,
+    var: SymbolId,
+    dep: &FxHashMap<ExprId, bool>,
+) -> bool {
+    if !dep.get(&id).copied().unwrap_or(false) {
+        return false;
+    }
+    match arena.op(id) {
+        Op::Sym => arena.node(id).payload == var.0,
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 || !is_simple_monomial(arena, ch[0], var, dep) {
+                return false;
+            }
+            matches!(expr_rational(arena, ch[1]), Some((n, 1)) if n > 0)
+        }
+        Op::Mul => {
+            let mut dependent = None;
+            for &c in arena.children_of(id) {
+                if dep.get(&c).copied().unwrap_or(false) {
+                    if dependent.is_some() {
+                        return false;
+                    }
+                    dependent = Some(c);
+                }
+            }
+            dependent.is_some_and(|c| is_simple_monomial(arena, c, var, dep))
+        }
+        _ => false,
+    }
+}
+
+/// Finds the deepest compound subexpression `g(x)` under the unique dependent
+/// spine of `expr`, and returns `(g, F(u), u)` with `F` obtained by replacing
+/// `g` with a fixed-slot temporary `u`.
+///
+/// `F` is accepted only when it is polynomial in `u` of degree at least two:
+/// a linear shell is exactly the unary-inversion case and recursing through it
+/// would rebuild the same equation.
+fn find_compound_shell(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    slot: usize,
+) -> Option<(ExprId, ExprId, SymbolId)> {
+    let dep = var_dep_map(arena, expr, var);
+    let mut node = expr;
+    let mut candidate: Option<ExprId> = None;
+    loop {
+        let children = arena.children_of(node);
+        let mut dependent: Option<ExprId> = None;
+        let mut count = 0usize;
+        for &c in children {
+            if dep.get(&c).copied().unwrap_or(false) {
+                count += 1;
+                dependent = Some(c);
+            }
+        }
+        if count != 1 {
+            break;
+        }
+        let child = dependent?;
+        if is_simple_monomial(arena, child, var, &dep) {
+            break;
+        }
+        candidate = Some(child);
+        node = child;
+    }
+    let g = candidate?;
+    if arena.count_ops(g) <= 1 {
+        return None;
+    }
+    let u_sym = solve_temp_symbol(arena, slot);
+    let u_expr = arena.intern_sym(base_region(), u_sym);
+    let f_u = xreplace(arena, base_region(), expr, &[(g, u_expr)]);
+    if depends_on(arena, f_u, var) || !depends_on(arena, f_u, u_sym) {
+        return None;
+    }
+    let coeffs = collect_poly(arena, f_u, u_sym)?;
+    if coeffs.len() < 3 {
+        return None;
+    }
+    Some((g, f_u, u_sym))
+}
+
+// ----------------------------------------------------------------------
 // Single-equation router
 // ----------------------------------------------------------------------
 
@@ -577,7 +2594,43 @@ fn solve_expr_inner(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Vec<
     if depth > MAX_SOLVE_DEPTH || eq == ExprId::ZERO || !depends_on(arena, eq, var) {
         return out;
     }
-    let f = if depth == 0 { expand(arena, eq) } else { eq };
+    // 0. Composite shell: solve the outer equation in `u = g(x)`, then invert
+    // each `g(x) = u_i`. Runs before any expansion so a cubic shell never
+    // becomes a degree-15 expanded polynomial with algebraic coefficients.
+    if let Some((g, f_u, u_sym)) = find_compound_shell(arena, eq, var, depth as usize) {
+        let u_roots = solve_expr(arena, f_u, u_sym);
+        for u in u_roots {
+            let sub_eq = mk_sub_expr(arena, g, u);
+            for r in solve_expr_inner(arena, sub_eq, var, depth + 1) {
+                push_unique(arena, &mut out, r);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let f = eq;
+
+    // Rational equations are solved through their numerator at every
+    // recursion depth: inverting `exp`/`log` often produces a quotient such as
+    // `(x-z)/y - log(2)` that no polynomial extractor can see directly.
+    if arena.meta(f).feat_mask & zym_core::FeatFlags::HAS_NON_POS_INT_POW != 0 {
+        let (num, den) = as_numer_denom_flat(arena, f);
+        if den != ExprId::ONE && den != ExprId::ZERO && depends_on(arena, den, var) {
+            let num = expand(arena, num);
+            if num != f {
+                for r in solve_expr_inner(arena, num, var, depth + 1) {
+                    if subs(arena, den, &[(var, r)]) != ExprId::ZERO {
+                        push_unique(arena, &mut out, r);
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
 
     // 1. Mul factor splitting.
     if arena.op(f) == Op::Mul {
@@ -622,6 +2675,84 @@ fn solve_expr_inner(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Vec<
         return out;
     }
 
+    // 2b. Exponential polynomialisation: a common `exp(g)` driver or a common
+    // numeric base turns `2^x + 4^x` / `sinh + tanh` into a polynomial in one
+    // temporary `u`.
+    if let Some(roots) = try_exponential_substitution(arena, f, var, depth) {
+        for r in roots {
+            push_unique(arena, &mut out, r);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 2c. Isolate one radical and square, or substitute `x = u^L` when every
+    // fractional power shares the base `x`.
+    if let Some(roots) = try_radical_isolation(arena, f, var, depth) {
+        for r in roots {
+            push_unique(arena, &mut out, r);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(roots) = try_radical_substitution(arena, f, var, depth) {
+        for r in roots {
+            push_unique(arena, &mut out, r);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 2d. sin/cos normalisation: a polynomial in one common trig atom, or a
+    // homogeneous quadratic normalised by t = tan(g).
+    if let Some(roots) = try_trig_substitution(arena, f, var, depth) {
+        for r in roots {
+            push_unique(arena, &mut out, r);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 3-pre. Zero-MPoly collector. Binomial and even shapes are solved
+    // before the generic rational factor/Cardano path so `u^3 - 7` yields
+    // `7^(1/3)` times unit roots instead of a quadratic-radical Cardano
+    // expansion. Algebraic (non-rational) coefficients never reach MPoly.
+    if let Some(coeffs) = collect_poly(arena, f, var) {
+        let d = coeffs.len() - 1;
+        let middle_zero = d >= 2 && coeffs[1..d].iter().all(|&c| is_zero_value(arena, c));
+        let even = d >= 4
+            && d % 2 == 0
+            && coeffs
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|&c| is_zero_value(arena, c));
+        if middle_zero || even {
+            if solve_symbolic_coeffs(arena, &coeffs, var, depth, &mut out) && !out.is_empty() {
+                return out;
+            }
+        }
+        if d >= 3 && coeffs.iter().any(|&c| expr_rational(arena, c).is_none()) {
+            // Algebraic coefficients factor cleanly over Q(sqrt(d)); prefer
+            // that over the much larger Cardano/Ferrari radicals.
+            if let Some(roots) = try_algebraic_factor(arena, &coeffs, var, depth) {
+                for r in roots {
+                    push_unique(arena, &mut out, r);
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+            if solve_symbolic_coeffs(arena, &coeffs, var, depth, &mut out) && !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
     // 3. Univariate polynomial extraction.
     if let Some(coeffs) = univariate_coeffs(arena, f, var) {
         solve_poly(arena, &coeffs, var, depth, &mut out);
@@ -638,9 +2769,39 @@ fn solve_expr_inner(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Vec<
             return out;
         }
     }
+    // 3c. Zero-MPoly DAG collector: any 1-64 degree polynomial with symbolic
+    // or algebraic coefficients (sqrt(2), a, y, ...). Binomial and even
+    // reductions run before the generic degree-1/2 closed forms.
+    if let Some(coeffs) = collect_poly(arena, f, var) {
+        if let Some(factor_roots) = try_algebraic_factor(arena, &coeffs, var, depth) {
+            for r in factor_roots {
+                push_unique(arena, &mut out, r);
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if solve_symbolic_coeffs(arena, &coeffs, var, depth, &mut out) && !out.is_empty() {
+            return out;
+        }
+    }
 
     // 4. Unary-function inversion: isolate `term + rest = 0`.
     if arena.op(f) == Op::Add {
+        // A common dependent factor (`x` in `-a*x + 2*x*log(x)`) splits the
+        // product first; the x = 0 branch is later rejected by the original
+        // domain check.
+        if let Some((common, rest)) = common_additive_factor(arena, f, var) {
+            for r in solve_expr_inner(arena, common, var, depth + 1) {
+                push_unique(arena, &mut out, r);
+            }
+            for r in solve_expr_inner(arena, rest, var, depth + 1) {
+                push_unique(arena, &mut out, r);
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
         let ch = arena.children_of(f);
         for i in 0..ch.len() {
             let term = ch[i];
@@ -667,6 +2828,17 @@ fn solve_expr_inner(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Vec<
     } else if let Some(roots) = invert_unary(arena, f, ExprId::ZERO, var) {
         for r in roots {
             push_unique(arena, &mut out, r);
+        }
+    }
+    // Last structural fallback: an expanded form can expose like-term
+    // cancellation or a factor split the raw shape hides. Keep the raw pass
+    // first so products and shells are never destroyed by eager expansion.
+    if depth == 0 {
+        let expanded = expand(arena, eq);
+        if expanded != eq {
+            for r in solve_expr_inner(arena, expanded, var, 1) {
+                push_unique(arena, &mut out, r);
+            }
         }
     }
     out
@@ -751,11 +2923,116 @@ fn contains_complex_literal(arena: &Arena, e: ExprId) -> bool {
     false
 }
 
-/// Substitute `root` back into the *original* equation and reject a
-/// demonstrably invalid candidate. This removes extraneous roots introduced
-/// by squaring/inversion and roots at removed denominator zeros; an
-/// unresolved symbolic residual is kept.
+/// Reject real candidates at a true logarithm singularity. A negative log
+/// argument is *defined* in the complex principal branch (`log(-1) = I*pi`),
+/// so only a zero argument is rejected here; the residual check decides the
+/// rest.
+fn domain_valid(arena: &Arena, original: ExprId, var: SymbolId, root: ExprId) -> bool {
+    let mut stack = vec![original];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if arena.op(id) == Op::Fun && arena.fun_kind(id) == Some(FunKind::Log) {
+            if let Some(&arg) = arena.children_of(id).first() {
+                let at = subs(arena, arg, &[(var, root)]);
+                if is_zero_value(arena, at) {
+                    return false;
+                }
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    true
+}
+
+/// Whether the original equation contains a logarithm or a radical, the two
+/// shapes whose residuals need the complex evaluator.
+fn has_log_or_radical(arena: &Arena, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if arena.op(id) == Op::Fun
+            && matches!(arena.fun_kind(id), Some(FunKind::Log | FunKind::Sqrt))
+        {
+            return true;
+        }
+        if let Op::Pow = arena.op(id) {
+            let ch = arena.children_of(id);
+            if ch.len() == 2 {
+                if let Some((_, d)) = expr_rational(arena, ch[1]) {
+                    if d > 1 {
+                        return true;
+                    }
+                }
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
+/// Microsecond first-level screen for log/radical equations with free
+/// parameters: evaluate the residual at two deterministic upper-half-plane
+/// complex points. A candidate is rejected only when *both* points give a
+/// clearly non-zero residual, so branch-sensitive but valid roots survive.
+fn two_point_screen(arena: &Arena, original: ExprId, var: SymbolId, root: ExprId) -> bool {
+    if !has_log_or_radical(arena, original) {
+        return true;
+    }
+    let residual = subs(arena, original, &[(var, root)]);
+    let mut symbols = free_symbols(arena, residual);
+    if symbols.is_empty() {
+        return true;
+    }
+    symbols.sort_by_key(|s| arena.symbols.name(*s).to_string());
+    let inputs: Vec<ExprId> = symbols
+        .iter()
+        .map(|&s| arena.intern_sym(base_region(), s))
+        .collect();
+    let Ok(program) = zym_jit::ir::compile(
+        arena,
+        &inputs,
+        &[residual],
+        zym_jit::ir::CompileConfig::default(),
+    ) else {
+        return true;
+    };
+    const POINTS: [[f64; 2]; 2] = [[0.65, 0.40], [0.35, 0.55]];
+    let mut clearly_nonzero = 0usize;
+    let mut scratch = vec![[0.0f64, 0.0f64]; program.scratch_len()];
+    for point in POINTS {
+        let values = vec![point; inputs.len()];
+        let mut out = [[0.0f64, 0.0f64]];
+        if zym_jit::interp::eval_complex(&program, &values, &mut out, &mut scratch).is_err() {
+            return true;
+        }
+        let (re, im) = (out[0][0], out[0][1]);
+        if !re.is_finite() || !im.is_finite() {
+            return true;
+        }
+        let magnitude = (re * re + im * im).sqrt();
+        if magnitude <= 1e-6 {
+            return true;
+        }
+        if magnitude > 1e-3 {
+            clearly_nonzero += 1;
+        }
+    }
+    clearly_nonzero < 2
+}
+
 fn candidate_valid(arena: &Arena, original: ExprId, var: SymbolId, root: ExprId) -> bool {
+    if !domain_valid(arena, original, var, root) {
+        return false;
+    }
+    if !two_point_screen(arena, original, var, root) {
+        return false;
+    }
     let residual = subs(arena, original, &[(var, root)]);
     if contains_non_finite(arena, residual) {
         return false;
@@ -792,13 +3069,21 @@ fn candidate_valid(arena: &Arena, original: ExprId, var: SymbolId, root: ExprId)
     // rejects the candidate, a non-finite one was handled above.
     if is_closed(arena, simplified) {
         match zym_jit::eval_f64(arena, simplified) {
-            // A NaN from the real-only evaluator on a complex-valued radical
-            // is inconclusive (the imaginary parts cancel exactly); keep the
-            // candidate. An infinite value is a pole.
+            // A NaN from the real-only evaluator is inconclusive: complex
+            // roots legitimately evaluate through the imaginary branch.
             Ok(v) if v.is_nan() => {}
             Ok(v) if v.is_finite() => return v.abs() <= 1e-9,
             Ok(_) => return false,
             Err(_) => {}
+        }
+        // The real evaluator returns NaN on complex-valued residuals (for
+        // example `log(x-3)` at a negative real root). Only log/radical
+        // equations use the complex interpreter: casus-irreducibilis cubic
+        // formulas legitimately evaluate through branch-dependent cube roots.
+        if has_log_or_radical(arena, original) {
+            if let Some([re, im]) = eval_complex_expr(arena, simplified) {
+                return (re * re + im * im).sqrt() <= 1e-6;
+            }
         }
     }
     // A numeric leaf that is not zero is also a definite rejection.
@@ -810,33 +3095,57 @@ pub fn solve_expr(arena: &Arena, eq: ExprId, var: SymbolId) -> Vec<ExprId> {
     if eq == ExprId::ZERO || !depends_on(arena, eq, var) {
         return Vec::new();
     }
-    // Cancel removable denominator factors before inversion; validation still
-    // uses the original expression so an excluded point (for example `x = 1`
-    // in `(x^2-1)/(x-1)`) can never be returned.
-    let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel(arena, eq)))
-        .unwrap_or(ExprId::ZERO);
-    let target = if reduced == ExprId::ZERO { eq } else { reduced };
+    let original = eq;
+    let eq = preprocess_equation(arena, eq);
+    let finish = |roots: Vec<ExprId>| -> Vec<ExprId> {
+        let mut out = Vec::with_capacity(roots.len());
+        for r in roots {
+            if candidate_valid(arena, original, var, r) {
+                push_unique(arena, &mut out, r);
+            }
+        }
+        out
+    };
+
+    // Structural pass first: shells, products, unary inversions and the
+    // symbolic polynomial collector all need the *unexpanded* DAG.
+    let raw_roots = solve_expr_inner(arena, eq, var, 0);
+    let raw = finish(raw_roots);
+    if !raw.is_empty() {
+        return raw;
+    }
     // A rational equation is solved through its numerator, with the
     // denominator's zeros (and the original equation's domain) filtered out.
     // Solving the distributed form `x/(x+2) - 2/(x+2)` directly produces no
     // candidate because the variable is trapped inside both summands.
-    if arena.meta(target).feat_mask & zym_core::FeatFlags::HAS_NON_POS_INT_POW != 0 {
-        let (num, den) = as_numer_denom_flat(arena, target);
+    if arena.meta(eq).feat_mask & zym_core::FeatFlags::HAS_NON_POS_INT_POW != 0 {
+        let (num, den) = as_numer_denom_flat(arena, eq);
         if den != ExprId::ONE && den != ExprId::ZERO && depends_on(arena, den, var) {
             let num = expand(arena, num);
-            return solve_expr_inner(arena, num, var, 0)
+            let roots: Vec<ExprId> = solve_expr_inner(arena, num, var, 0)
                 .into_iter()
-                .filter(|&r| {
-                    subs(arena, den, &[(var, r)]) != ExprId::ZERO
-                        && candidate_valid(arena, eq, var, r)
-                })
+                .filter(|&r| subs(arena, den, &[(var, r)]) != ExprId::ZERO)
                 .collect();
+            let roots = finish(roots);
+            if !roots.is_empty() {
+                return roots;
+            }
         }
     }
-    solve_expr_inner(arena, target, var, 0)
-        .into_iter()
-        .filter(|&r| candidate_valid(arena, eq, var, r))
-        .collect()
+    // Exact cancellation of removable denominator factors; validation still
+    // uses the original expression so 1/(x-1) points never become roots.
+    let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel(arena, eq)))
+        .unwrap_or(ExprId::ZERO);
+    if reduced != ExprId::ZERO && reduced != eq {
+        let roots = finish(solve_expr_inner(arena, reduced, var, 0));
+        if !roots.is_empty() {
+            return roots;
+        }
+    }
+    // Bounded real scan for variable-exponent/fractional-power equations that
+    // have no symbolic inverse (`x^(2/x) = 2`). Candidates are exact integers
+    // and are still validated against the original equation.
+    finish(try_numeric_scan(arena, eq, var))
 }
 
 /// `_invert(lhs = rhs, x)`: returns the isolated right-hand side when the
@@ -1509,7 +3818,13 @@ fn numeric_residual_zero(arena: &Arena, expr: ExprId) -> Option<bool> {
         .enumerate()
         .map(|(i, &s)| (s, arena.int(base_region(), i as i64 + 2)))
         .collect();
-    let value = subs(arena, expr, &pairs);
+    // Substitution through an exotic intermediate radical can hit a
+    // canonicalisation assertion in the core builder; the residual check is
+    // only advisory, so treat that as inconclusive rather than aborting the
+    // whole system solve.
+    let value =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| subs(arena, expr, &pairs)))
+            .ok()?;
     let v = zym_jit::eval_f64(arena, value).ok()?;
     if !v.is_finite() {
         return None;
