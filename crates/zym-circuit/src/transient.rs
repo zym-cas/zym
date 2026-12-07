@@ -274,6 +274,35 @@ impl crate::NonlinearNetlist {
         index
     }
 
+    /// Adds an independent voltage source driven by `waveform` that holds
+    /// `v0` at DC instead of the waveform's `t = 0` sample, which a compiled
+    /// [`Waveform::Expr`] cannot evaluate statically.
+    pub(crate) fn add_vsrc_waveform_with_dc(
+        &mut self,
+        p: NodeId,
+        n: NodeId,
+        waveform: Waveform,
+        v0: impl Into<crate::netlist::ElemValue>,
+    ) -> usize {
+        let index = self.add_vsrc(p, n, v0);
+        self.push_waveform(index, waveform);
+        index
+    }
+
+    /// Current-source counterpart of
+    /// [`NonlinearNetlist::add_vsrc_waveform_with_dc`].
+    pub(crate) fn add_isrc_waveform_with_dc(
+        &mut self,
+        p: NodeId,
+        n: NodeId,
+        waveform: Waveform,
+        i0: impl Into<crate::netlist::ElemValue>,
+    ) -> usize {
+        let index = self.add_isrc(p, n, i0);
+        self.push_waveform(index, waveform);
+        index
+    }
+
     /// Builds a SPICE PULSE voltage source.
     #[allow(clippy::too_many_arguments)]
     pub fn add_vsrc_pulse(

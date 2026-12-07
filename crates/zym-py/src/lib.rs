@@ -618,6 +618,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNonlinearNetlist>()?;
     m.add_class::<circuit::PyNonlinearDcPlan>()?;
     m.add_class::<circuit::PyNonlinearTransientPlan>()?;
+    m.add_class::<circuit::PyHarmonicBalancePlan>()?;
     m.add_class::<circuit::PySpiceCircuit>()?;
 
     m.add_function(wrap_pyfunction!(symbols, m)?)?;

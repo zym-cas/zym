@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
-    AcPlanConfig, DcSolveConfig, ElemValue, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
-    ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    AcPlanConfig, DcSolveConfig, ElemValue, HarmonicBalancePlan, HbBatchResult, HbConfig,
+    HbLinearSolver, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode,
+    SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -623,6 +624,11 @@ impl ZymContext {
 // Compiled nonlinear DC / PVT engine
 // ----------------------------------------------------------------------
 
+/// MNA unknown indices of a `Uint32Array` probe list.
+fn read_probe_nodes(probes: &js_sys::Uint32Array) -> Vec<usize> {
+    probes.to_vec().into_iter().map(|p| p as usize).collect()
+}
+
 fn dc_mode(name: &str) -> Result<SimdMode> {
     match name {
         "auto" => Ok(SimdMode::Auto),
@@ -690,6 +696,44 @@ impl ZymNonlinearNetlist {
             .arena()
             .copy_expr_from(&src, expr.id, RegionKind::Base)
             .ok_or_else(|| invalid(format!("{what} could not be copied into the DC netlist")))
+    }
+
+    /// Resolves a JS value into one expression inside the netlist arena: a
+    /// string names a per-corner parameter, a `ZymExpr` is copied in, and
+    /// numbers become constants.
+    fn expr_arg(&mut self, value: &JsValue, what: &str) -> Result<ExprId> {
+        if let Some(name) = value.as_string() {
+            let sym = self.net.param(&name);
+            return Ok(self.net.arena().intern_sym(RegionKind::Base, sym));
+        }
+        if borrow(value).is_some() {
+            return self.expr(value, what);
+        }
+        match elem_value(&self.ctx, value, what)? {
+            ElemValue::Numeric(v) => Ok(self.net.arena().intern_ext(
+                RegionKind::Base,
+                zym_core::ExtNode::with_aux_u64(zym_core::ExtKind::Float, 0, v.to_bits()),
+                &[],
+            )),
+            ElemValue::Rational(n, d) => Ok(self.net.arena().rat(RegionKind::Base, n, d)),
+            ElemValue::Sym(sym) => Ok(self.net.arena().intern_sym(RegionKind::Base, sym)),
+            ElemValue::Expr(id) => {
+                let src = self.ctx.read()?;
+                // A bare symbol keeps the netlist parameter of the same name.
+                if let Ok(symbol) = expr_symbol(&src, id) {
+                    let name = src.symbols.name(symbol).to_string();
+                    drop(src);
+                    let sym = self.net.param(&name);
+                    return Ok(self.net.arena().intern_sym(RegionKind::Base, sym));
+                }
+                self.net
+                    .arena()
+                    .copy_expr_from(&src, id, RegionKind::Base)
+                    .ok_or_else(|| {
+                        invalid(format!("{what} could not be copied into the DC netlist"))
+                    })
+            }
+        }
     }
 }
 
@@ -977,7 +1021,7 @@ impl ZymNonlinearNetlist {
         vj: JsValue,
         m: JsValue,
         fc: Option<f64>,
-        tt: Option<f64>,
+        tt: JsValue,
     ) -> Result<js_sys::Array> {
         let is = self.value(&is_expr, "is")?;
         let nvt = self.value(&nvt_expr, "nvt")?;
@@ -985,7 +1029,13 @@ impl ZymNonlinearNetlist {
         let vj = self.value(&vj, "vj")?;
         let m = self.value(&m, "m")?;
         let fc = ElemValue::Numeric(fc.unwrap_or(0.5));
-        let tt = ElemValue::Numeric(tt.unwrap_or(0.0));
+        // Like every other device value: a parameter name, a `ZymExpr` or a
+        // number (omitted -> no diffusion charge).
+        let tt = if tt.is_undefined() || tt.is_null() {
+            ElemValue::Numeric(0.0)
+        } else {
+            self.value(&tt, "tt")?
+        };
         let (diode, charge) = self
             .net
             .add_diode_with_cap(NodeId(p), NodeId(n), is, nvt, cjo, vj, m, fc, tt)
@@ -1342,6 +1392,78 @@ impl ZymNonlinearNetlist {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(ZymNonlinearTransientPlan { plan })
     }
+
+    /// SPICE `SIN` voltage source `vOffset + vAmp * sin(2 pi freq t)` with a
+    /// symbolic offset / amplitude (a parameter name, a `ZymExpr` or a
+    /// number), so transient and harmonic-balance plans evaluate them per
+    /// corner.
+    #[wasm_bindgen(js_name = addVsrcSineExpr)]
+    pub fn add_vsrc_sine_expr(
+        &mut self,
+        p: u32,
+        n: u32,
+        v_offset: JsValue,
+        v_amp: JsValue,
+        freq: f64,
+    ) -> Result<usize> {
+        let v_offset = self.expr_arg(&v_offset, "vOffset")?;
+        let v_amp = self.expr_arg(&v_amp, "vAmp")?;
+        Ok(self
+            .net
+            .add_vsrc_sine_expr(NodeId(p), NodeId(n), v_offset, v_amp, freq))
+    }
+
+    /// SPICE `SIN` current source `iOffset + iAmp * sin(2 pi freq t)` with a
+    /// symbolic offset / amplitude.
+    #[wasm_bindgen(js_name = addIsrcSineExpr)]
+    pub fn add_isrc_sine_expr(
+        &mut self,
+        p: u32,
+        n: u32,
+        i_offset: JsValue,
+        i_amp: JsValue,
+        freq: f64,
+    ) -> Result<usize> {
+        let i_offset = self.expr_arg(&i_offset, "iOffset")?;
+        let i_amp = self.expr_arg(&i_amp, "iAmp")?;
+        Ok(self
+            .net
+            .add_isrc_sine_expr(NodeId(p), NodeId(n), i_offset, i_amp, freq))
+    }
+
+    /// Compiles the Harmonic Balance (periodic steady state) plan for
+    /// `harmonics` harmonics of `f0`. `options` (all optional, camelCase):
+    /// `nSamples`, `linearSolver` (`"auto"` / `"direct_sparse"` /
+    /// `"gmres"`), `maxIters`, `absTolV`, `relTolV`, `absTolI`, `maxStepV`,
+    /// `gmin`, `dcWarmStart`, `enableContinuation`, `gmresTol`,
+    /// `gmresMaxIters`, `mode`.
+    #[wasm_bindgen(js_name = compileHbPlan)]
+    pub fn compile_hb_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHbPlan> {
+        let config = hb_config(f0, harmonics, &options)?;
+        let plan =
+            HarmonicBalancePlan::compile(&self.net, &config).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHbPlan { plan })
+    }
+
+    /// [`ZymHbPlan`] under the `Zym` + Rust-canonical-name spelling
+    /// (`HarmonicBalancePlan`). Same options, same generated API.
+    #[wasm_bindgen(js_name = compileHarmonicBalancePlan)]
+    pub fn compile_harmonic_balance_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHarmonicBalancePlan> {
+        let config = hb_config(f0, harmonics, &options)?;
+        let plan =
+            HarmonicBalancePlan::compile(&self.net, &config).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHarmonicBalancePlan { plan })
+    }
 }
 
 /// A compiled nonlinear transient plan.
@@ -1506,6 +1628,789 @@ impl ZymNonlinearTransientPlan {
 }
 
 // ----------------------------------------------------------------------
+// compiled harmonic balance (periodic steady state)
+// ----------------------------------------------------------------------
+
+fn option_value(options: &Option<js_sys::Object>, key: &str) -> Result<Option<JsValue>> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    let value = js_sys::Reflect::get(options, &JsValue::from_str(key))
+        .map_err(|_| invalid(format!("cannot read options.{key}")))?;
+    Ok(if value.is_undefined() || value.is_null() {
+        None
+    } else {
+        Some(value)
+    })
+}
+
+fn option_f64(options: &Option<js_sys::Object>, key: &str) -> Result<Option<f64>> {
+    option_value(options, key)?
+        .map(|value| {
+            value
+                .as_f64()
+                .ok_or_else(|| invalid(format!("options.{key} must be a number")))
+        })
+        .transpose()
+}
+
+fn option_usize(options: &Option<js_sys::Object>, key: &str) -> Result<Option<usize>> {
+    option_value(options, key)?
+        .map(|value| {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| invalid(format!("options.{key} must be a non-negative integer")))?;
+            if number < 0.0 || number.fract() != 0.0 {
+                return Err(invalid(format!(
+                    "options.{key} must be a non-negative integer"
+                )));
+            }
+            Ok(number as usize)
+        })
+        .transpose()
+}
+
+fn option_bool(options: &Option<js_sys::Object>, key: &str) -> Result<Option<bool>> {
+    option_value(options, key)?
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| invalid(format!("options.{key} must be a boolean")))
+        })
+        .transpose()
+}
+
+fn hb_solver(name: &str) -> Result<HbLinearSolver> {
+    match name {
+        "auto" => Ok(HbLinearSolver::Auto),
+        "direct_sparse" | "direct" | "sparse" | "lu" => Ok(HbLinearSolver::DirectSparse),
+        "gmres" => Ok(HbLinearSolver::Gmres),
+        other => Err(invalid(format!(
+            "linearSolver must be 'auto', 'direct_sparse' or 'gmres', got {other}"
+        ))),
+    }
+}
+
+fn hb_solver_name(solver: HbLinearSolver) -> &'static str {
+    match solver {
+        HbLinearSolver::Auto => "auto",
+        HbLinearSolver::DirectSparse => "direct_sparse",
+        HbLinearSolver::Gmres => "gmres",
+    }
+}
+
+fn hb_config(f0: f64, harmonics: usize, options: &Option<js_sys::Object>) -> Result<HbConfig> {
+    if !f0.is_finite() || f0 <= 0.0 {
+        return Err(invalid(format!("f0 must be finite and positive, got {f0}")));
+    }
+    if harmonics == 0 {
+        return Err(invalid("harmonics must be at least 1"));
+    }
+    let mut config = HbConfig::new(f0, harmonics);
+    if let Some(value) = option_usize(options, "nSamples")? {
+        config.n_samples = Some(value);
+    }
+    if let Some(value) = option_value(options, "linearSolver")? {
+        let name = value
+            .as_string()
+            .ok_or_else(|| invalid("options.linearSolver must be a string"))?;
+        config.linear_solver = hb_solver(&name)?;
+    }
+    if let Some(value) = option_usize(options, "maxIters")? {
+        config.max_iters = value;
+    }
+    if let Some(value) = option_f64(options, "absTolV")? {
+        config.abs_tol_v = value;
+    }
+    if let Some(value) = option_f64(options, "relTolV")? {
+        config.rel_tol_v = value;
+    }
+    if let Some(value) = option_f64(options, "absTolI")? {
+        config.abs_tol_i = value;
+    }
+    if let Some(value) = option_f64(options, "maxStepV")? {
+        config.max_step_v = value;
+    }
+    if let Some(value) = option_f64(options, "gmin")? {
+        config.gmin = value;
+    }
+    if let Some(value) = option_bool(options, "dcWarmStart")? {
+        config.dc_warm_start = value;
+    }
+    if let Some(value) = option_bool(options, "enableContinuation")? {
+        config.enable_continuation = value;
+    }
+    if let Some(value) = option_f64(options, "gmresTol")? {
+        config.gmres_tol = value;
+    }
+    if let Some(value) = option_usize(options, "gmresMaxIters")? {
+        config.gmres_max_iters = value;
+    }
+    if let Some(value) = option_value(options, "mode")? {
+        let name = value
+            .as_string()
+            .ok_or_else(|| invalid("options.mode must be a string"))?;
+        config.simd = dc_mode(&name)?;
+    }
+    Ok(config)
+}
+
+/// Corner count of a cotangent-style buffer, as the Rust entry points infer
+/// it: a whole number of `param_count` rows, else `aux_len / aux_unit`.
+fn hb_infer_corners(
+    corners: &[f64],
+    n_params: usize,
+    aux_len: usize,
+    aux_unit: usize,
+) -> Result<usize> {
+    if n_params > 0 {
+        if corners.len() % n_params != 0 {
+            return Err(invalid(format!(
+                "expected a whole number of {n_params}-value corner rows, got {}",
+                corners.len()
+            )));
+        }
+        Ok(corners.len() / n_params)
+    } else if aux_unit > 0 && aux_len % aux_unit == 0 {
+        Ok(aux_len / aux_unit)
+    } else {
+        Err(invalid(
+            "cannot infer the corner count from the cotangent length",
+        ))
+    }
+}
+
+/// Validates one dense spectrum before it reaches functions that only
+/// `assert!` on the Rust side.
+fn hb_check_spectrum(
+    plan: &HarmonicBalancePlan,
+    spectrum: &[f64],
+    probe: usize,
+    harmonic: usize,
+) -> Result<()> {
+    let k = plan.spectrum_len();
+    if probe >= plan.unknowns() {
+        return Err(invalid(format!(
+            "probe {probe} is outside the {} MNA unknowns",
+            plan.unknowns()
+        )));
+    }
+    if harmonic > plan.num_harmonics() {
+        return Err(invalid(format!(
+            "harmonic {harmonic} exceeds the {} retained harmonics",
+            plan.num_harmonics()
+        )));
+    }
+    if spectrum.len() < (probe + 1) * k {
+        return Err(invalid(format!(
+            "spectrum needs {} values for probe {probe}, got {}",
+            (probe + 1) * k,
+            spectrum.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Full status of one batch from caller-sized per-corner arrays.
+fn hb_aggregate(
+    cases: usize,
+    fallback_cases: usize,
+    blocks: usize,
+    iterations: Vec<usize>,
+    residuals: Vec<f64>,
+    converged: Vec<bool>,
+) -> HbBatchResult {
+    HbBatchResult::aggregate(
+        cases,
+        fallback_cases,
+        blocks,
+        &iterations,
+        &residuals,
+        &converged,
+        true,
+    )
+}
+
+/// `[converged, failed, fallbackCases, blocks, iterations, residuals,
+/// convergedMask, maxResidual, avgIterations]`; the per-corner arrays are
+/// empty on the adjoint entry points.
+fn hb_stats(result: &HbBatchResult) -> js_sys::Array {
+    let iterations: Vec<f64> = result.iterations.iter().map(|&i| i as f64).collect();
+    let mask: Vec<u8> = result.converged_mask.iter().map(|&b| b as u8).collect();
+    let out = js_sys::Array::new();
+    out.push(&JsValue::from_f64(result.converged as f64));
+    out.push(&JsValue::from_f64(result.failed as f64));
+    out.push(&JsValue::from_f64(result.fallback_cases as f64));
+    out.push(&JsValue::from_f64(result.blocks as f64));
+    out.push(&f64_array(&iterations));
+    out.push(&f64_array(&result.residuals));
+    out.push(&js_sys::Uint8Array::from(&mask[..]));
+    out.push(&JsValue::from_f64(result.max_residual));
+    out.push(&JsValue::from_f64(result.avg_iterations));
+    out
+}
+
+/// A compiled Harmonic Balance (periodic steady state) plan.
+///
+/// Batch C9's canonical Wasm name. `ZymHarmonicBalancePlan` is the same class
+/// under the `Zym` + Rust-canonical-name spelling the rest of the surface
+/// follows; both share one generated API (see `hb_plan_api!`).
+#[wasm_bindgen]
+pub struct ZymHbPlan {
+    plan: HarmonicBalancePlan,
+}
+
+/// The `Zym` + Rust-canonical-name (`HarmonicBalancePlan`) spelling of
+/// [`ZymHbPlan`].
+#[wasm_bindgen]
+pub struct ZymHarmonicBalancePlan {
+    plan: HarmonicBalancePlan,
+}
+
+/// Emits the full plan surface for one Wasm class. Every method forwards to
+/// the owned [`HarmonicBalancePlan`], so `ZymHbPlan` and
+/// `ZymHarmonicBalancePlan` cannot drift apart.
+macro_rules! hb_plan_api {
+    ($ty:ty) => {
+        #[wasm_bindgen]
+        impl $ty {
+            #[wasm_bindgen(getter)]
+            pub fn unknowns(&self) -> usize {
+                self.plan.unknowns()
+            }
+
+            /// Real coefficients per unknown, `K = 2H + 1`.
+            #[wasm_bindgen(getter, js_name = spectrumLen)]
+            pub fn spectrum_len(&self) -> usize {
+                self.plan.spectrum_len()
+            }
+
+            #[wasm_bindgen(getter, js_name = numHarmonics)]
+            pub fn num_harmonics(&self) -> usize {
+                self.plan.num_harmonics()
+            }
+
+            #[wasm_bindgen(getter, js_name = numSamples)]
+            pub fn num_samples(&self) -> usize {
+                self.plan.num_samples()
+            }
+
+            #[wasm_bindgen(getter)]
+            pub fn fundamental(&self) -> f64 {
+                self.plan.fundamental()
+            }
+
+            /// Values per corner in a solution, `N * K`.
+            #[wasm_bindgen(getter, js_name = solutionLen)]
+            pub fn solution_len(&self) -> usize {
+                self.plan.solution_len()
+            }
+
+            #[wasm_bindgen(getter, js_name = numParams)]
+            pub fn num_params(&self) -> usize {
+                self.plan.param_count()
+            }
+
+            #[wasm_bindgen(js_name = paramNames)]
+            pub fn param_names(&self) -> js_sys::Array {
+                let out = js_sys::Array::new();
+                for name in self.plan.param_names() {
+                    out.push(&JsValue::from_str(name));
+                }
+                out
+            }
+
+            #[wasm_bindgen(getter)]
+            pub fn slots(&self) -> usize {
+                self.plan.slots()
+            }
+
+            #[wasm_bindgen(getter)]
+            pub fn fill(&self) -> usize {
+                self.plan.fill()
+            }
+
+            /// `"direct_sparse"` or `"gmres"` (`"auto"` resolves at compile time).
+            #[wasm_bindgen(getter, js_name = linearSolver)]
+            pub fn linear_solver(&self) -> String {
+                hb_solver_name(self.plan.linear_solver()).to_string()
+            }
+
+            #[wasm_bindgen(getter)]
+            pub fn lanes(&self) -> usize {
+                self.plan.lanes()
+            }
+
+            #[wasm_bindgen(getter, js_name = isMatrixFree)]
+            pub fn is_matrix_free(&self) -> bool {
+                self.plan.is_matrix_free()
+            }
+
+            #[wasm_bindgen(getter, js_name = numDevices)]
+            pub fn num_devices(&self) -> usize {
+                self.plan.device_count()
+            }
+
+            #[wasm_bindgen(getter, js_name = numCharges)]
+            pub fn num_charges(&self) -> usize {
+                self.plan.charge_count()
+            }
+
+            #[wasm_bindgen(getter, js_name = numWaveforms)]
+            pub fn num_waveforms(&self) -> usize {
+                self.plan.waveform_count()
+            }
+
+            #[wasm_bindgen(getter, js_name = timeStep)]
+            pub fn time_step(&self) -> f64 {
+                self.plan.time_step()
+            }
+
+            /// Writes the `numSamples` sample times of one period into `out`.
+            #[wasm_bindgen(js_name = sampleTimesInto)]
+            pub fn sample_times_into(&self, out: &js_sys::Float64Array) -> Result<()> {
+                if (out.length() as usize) < self.plan.num_samples() {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        self.plan.num_samples(),
+                        out.length()
+                    )));
+                }
+                let mut values = out.to_vec();
+                self.plan.sample_times_into(&mut values);
+                out.copy_from(&values);
+                Ok(())
+            }
+
+            /// Sample times `m / (M f0)` of one period.
+            #[wasm_bindgen(js_name = sampleTimes)]
+            pub fn sample_times(&self) -> js_sys::Float64Array {
+                let mut out = vec![0.0f64; self.plan.num_samples()];
+                self.plan.sample_times_into(&mut out);
+                f64_array(&out)
+            }
+
+            /// Solves one periodic steady state and returns its dense spectrum
+            /// (`solutionLen` values).
+            #[wasm_bindgen(js_name = solveSingle)]
+            pub fn solve_single(
+                &self,
+                params: &js_sys::Float64Array,
+            ) -> Result<js_sys::Float64Array> {
+                let solution = self
+                    .plan
+                    .solve_single(&params.to_vec())
+                    .map_err(|e| invalid(e.to_string()))?;
+                Ok(f64_array(&solution))
+            }
+
+            /// Zero-copy single solve into `out` (`solutionLen` values). Returns the
+            /// status array of [`ZymHarmonicBalancePlan::solve_batch_into`].
+            #[wasm_bindgen(js_name = solveSingleInto)]
+            pub fn solve_single_into(
+                &self,
+                params: &js_sys::Float64Array,
+                out: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                self.solve_batch_into_impl(params, 1, out)
+            }
+
+            /// Zero-copy batch solve: `corners` (`nCorners * numParams`) and `out`
+            /// (`nCorners * solutionLen`) are caller-owned `Float64Array`s. Returns
+            /// `[converged, failed, fallbackCases, blocks, iterations, residuals,
+            /// convergedMask, maxResidual, avgIterations]`.
+            #[wasm_bindgen(js_name = solveBatchInto)]
+            pub fn solve_batch_into(
+                &self,
+                corners: &js_sys::Float64Array,
+                n_corners: usize,
+                out: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                self.solve_batch_into_impl(corners, n_corners, out)
+            }
+
+            fn solve_batch_into_impl(
+                &self,
+                corners: &js_sys::Float64Array,
+                n_corners: usize,
+                out: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                let corners = corners.to_vec();
+                if (out.length() as usize) < n_corners * self.plan.solution_len() {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        n_corners * self.plan.solution_len(),
+                        out.length()
+                    )));
+                }
+                let mut values = out.to_vec();
+                let mut iterations = vec![0usize; n_corners];
+                let mut residuals = vec![f64::INFINITY; n_corners];
+                let mut converged = vec![false; n_corners];
+                let fallback_cases = self
+                    .plan
+                    .solve_batch_into_with_status(
+                        &corners,
+                        n_corners,
+                        &mut values,
+                        &mut iterations,
+                        &mut residuals,
+                        &mut converged,
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
+                out.copy_from(&values);
+                let result = hb_aggregate(
+                    n_corners,
+                    fallback_cases,
+                    n_corners.div_ceil(self.plan.lanes()),
+                    iterations,
+                    residuals,
+                    converged,
+                );
+                Ok(hb_stats(&result))
+            }
+
+            /// Allocating batch solve. Returns
+            /// `[solutions, converged, failed, fallbackCases, blocks, iterations,
+            /// residuals, convergedMask, maxResidual, avgIterations]`.
+            #[wasm_bindgen(js_name = solveBatch)]
+            pub fn solve_batch(
+                &self,
+                corners: &js_sys::Float64Array,
+                n_corners: usize,
+            ) -> Result<js_sys::Array> {
+                let (values, result) = self
+                    .plan
+                    .solve_batch(&corners.to_vec(), n_corners)
+                    .map_err(|e| invalid(e.to_string()))?;
+                let out = js_sys::Array::new();
+                out.push(&f64_array(&values));
+                for entry in hb_stats(&result).iter() {
+                    out.push(&entry);
+                }
+                Ok(out)
+            }
+
+            /// Warm-started 1-D RF sweep into a caller-owned `out`
+            /// (`sweepValues.length * solutionLen`). Returns the status array of
+            /// [`ZymHarmonicBalancePlan::solve_batch_into`].
+            #[wasm_bindgen(js_name = solveSweepInto)]
+            pub fn solve_sweep_into(
+                &self,
+                param_index: usize,
+                sweep_values: &js_sys::Float64Array,
+                base_params: &js_sys::Float64Array,
+                out: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                let sweep = sweep_values.to_vec();
+                let n_cases = sweep.len();
+                if (out.length() as usize) < n_cases * self.plan.solution_len() {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        n_cases * self.plan.solution_len(),
+                        out.length()
+                    )));
+                }
+                let mut values = out.to_vec();
+                let result = self
+                    .plan
+                    .solve_sweep_into(param_index, &sweep, &base_params.to_vec(), &mut values)
+                    .map_err(|e| invalid(e.to_string()))?;
+                out.copy_from(&values);
+                Ok(hb_stats(&result))
+            }
+
+            /// Allocating warm-started RF sweep. Returns
+            /// `[solutions, ...status]`.
+            #[wasm_bindgen(js_name = solveSweep)]
+            pub fn solve_sweep(
+                &self,
+                param_index: usize,
+                sweep_values: &js_sys::Float64Array,
+                base_params: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                let (values, result) = self
+                    .plan
+                    .solve_sweep(param_index, &sweep_values.to_vec(), &base_params.to_vec())
+                    .map_err(|e| invalid(e.to_string()))?;
+                let out = js_sys::Array::new();
+                out.push(&f64_array(&values));
+                for entry in hb_stats(&result).iter() {
+                    out.push(&entry);
+                }
+                Ok(out)
+            }
+
+            /// Exact frequency-domain adjoint VJP into caller-owned arrays (zero
+            /// copy). `probes` lists MNA unknowns, `dLoss` is
+            /// `nCorners * (probes.length * spectrumLen)` cotangents in the packed
+            /// `[c0, c1, s1, ..., cH, sH]` order; `outProbes` receives the probe
+            /// spectra and `outParamGrads` the gradients
+            /// (`nCorners * numParams`). The corner count is inferred from
+            /// `corners`. Returns the status array (per-corner arrays empty; a corner
+            /// that did not converge gets NaN rows).
+            #[wasm_bindgen(js_name = solveBatchVjpInto)]
+            pub fn solve_batch_vjp_into(
+                &self,
+                corners: &js_sys::Float64Array,
+                probes: &js_sys::Uint32Array,
+                d_loss: &js_sys::Float64Array,
+                out_probes: &js_sys::Float64Array,
+                out_param_grads: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                let probes = read_probe_nodes(probes);
+                let n_params = self.plan.param_count();
+                let n_probek = probes.len() * self.plan.spectrum_len();
+                let n_corners = hb_infer_corners(
+                    &corners.to_vec(),
+                    n_params,
+                    d_loss.length() as usize,
+                    n_probek,
+                )?;
+                if (d_loss.length() as usize) < n_corners * n_probek {
+                    return Err(invalid(format!(
+                        "dLoss needs {} values, got {}",
+                        n_corners * n_probek,
+                        d_loss.length()
+                    )));
+                }
+                if (out_probes.length() as usize) < n_corners * n_probek {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        n_corners * n_probek,
+                        out_probes.length()
+                    )));
+                }
+                if (out_param_grads.length() as usize) < n_corners * n_params {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        n_corners * n_params,
+                        out_param_grads.length()
+                    )));
+                }
+                let mut probes_out = out_probes.to_vec();
+                let mut grads = out_param_grads.to_vec();
+                let result = self
+                    .plan
+                    .solve_batch_vjp_into(
+                        &corners.to_vec(),
+                        &probes,
+                        &d_loss.to_vec(),
+                        &mut probes_out,
+                        &mut grads,
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
+                out_probes.copy_from(&probes_out);
+                out_param_grads.copy_from(&grads);
+                Ok(hb_stats(&result))
+            }
+
+            /// Allocating adjoint VJP. Returns
+            /// `[probes, paramGrads, converged, failed]`.
+            #[wasm_bindgen(js_name = solveBatchVjp)]
+            pub fn solve_batch_vjp(
+                &self,
+                corners: &js_sys::Float64Array,
+                probes: &js_sys::Uint32Array,
+                d_loss: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                let (probes_out, grads, result) = self
+                    .plan
+                    .solve_batch_vjp(
+                        &corners.to_vec(),
+                        &read_probe_nodes(probes),
+                        &d_loss.to_vec(),
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
+                let out = js_sys::Array::new();
+                out.push(&f64_array(&probes_out));
+                out.push(&f64_array(&grads));
+                out.push(&JsValue::from_f64(result.converged as f64));
+                out.push(&JsValue::from_f64(result.failed as f64));
+                Ok(out)
+            }
+
+            /// Exact full probe Jacobian `dX_probe / dp` into caller-owned arrays
+            /// (zero copy). `outProbes` is `nCorners * probes.length * spectrumLen`;
+            /// `outSensitivities` is `[corner][probe * spectrumLen][param]`. The
+            /// corner count is inferred from `outProbes.length`.
+            #[wasm_bindgen(js_name = solveBatchSensitivitiesInto)]
+            pub fn solve_batch_sensitivities_into(
+                &self,
+                corners: &js_sys::Float64Array,
+                probes: &js_sys::Uint32Array,
+                out_probes: &js_sys::Float64Array,
+                out_sensitivities: &js_sys::Float64Array,
+            ) -> Result<js_sys::Array> {
+                let corners = corners.to_vec();
+                let probes = read_probe_nodes(probes);
+                let n_params = self.plan.param_count();
+                let n_probek = probes.len() * self.plan.spectrum_len();
+                let n_corners =
+                    hb_infer_corners(&corners, n_params, out_probes.length() as usize, n_probek)?;
+                if (out_sensitivities.length() as usize) < n_corners * n_probek * n_params {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        n_corners * n_probek * n_params,
+                        out_sensitivities.length()
+                    )));
+                }
+                let mut probes_out = out_probes.to_vec();
+                let mut sens = out_sensitivities.to_vec();
+                let result = self
+                    .plan
+                    .solve_batch_sensitivities_into(&corners, &probes, &mut probes_out, &mut sens)
+                    .map_err(|e| invalid(e.to_string()))?;
+                out_probes.copy_from(&probes_out);
+                out_sensitivities.copy_from(&sens);
+                Ok(hb_stats(&result))
+            }
+
+            /// Allocating full probe Jacobian. Returns
+            /// `[probes, sensitivities, converged, failed]`.
+            #[wasm_bindgen(js_name = solveBatchSensitivities)]
+            pub fn solve_batch_sensitivities(
+                &self,
+                corners: &js_sys::Float64Array,
+                probes: &js_sys::Uint32Array,
+            ) -> Result<js_sys::Array> {
+                let (probes_out, sens, result) = self
+                    .plan
+                    .solve_batch_sensitivities(&corners.to_vec(), &read_probe_nodes(probes))
+                    .map_err(|e| invalid(e.to_string()))?;
+                let out = js_sys::Array::new();
+                out.push(&f64_array(&probes_out));
+                out.push(&f64_array(&sens));
+                out.push(&JsValue::from_f64(result.converged as f64));
+                out.push(&JsValue::from_f64(result.failed as f64));
+                Ok(out)
+            }
+
+            /// Magnitude and phase (radians) of `harmonic` of MNA unknown `probe`:
+            /// `[magnitude, phase]`.
+            #[wasm_bindgen(js_name = harmonicMagPhase)]
+            pub fn harmonic_mag_phase(
+                &self,
+                spectrum: &js_sys::Float64Array,
+                probe: usize,
+                harmonic: usize,
+            ) -> Result<js_sys::Array> {
+                let spectrum = spectrum.to_vec();
+                hb_check_spectrum(&self.plan, &spectrum, probe, harmonic)?;
+                let (magnitude, phase) = self.plan.harmonic_mag_phase(&spectrum, probe, harmonic);
+                let out = js_sys::Array::new();
+                out.push(&JsValue::from_f64(magnitude));
+                out.push(&JsValue::from_f64(phase));
+                Ok(out)
+            }
+
+            /// Harmonic magnitude in dBm across `rLoad` ohms (default 50).
+            #[wasm_bindgen(js_name = harmonicDbm)]
+            pub fn harmonic_dbm(
+                &self,
+                spectrum: &js_sys::Float64Array,
+                probe: usize,
+                harmonic: usize,
+                r_load: Option<f64>,
+            ) -> Result<f64> {
+                let spectrum = spectrum.to_vec();
+                hb_check_spectrum(&self.plan, &spectrum, probe, harmonic)?;
+                Ok(self
+                    .plan
+                    .harmonic_dbm(&spectrum, probe, harmonic, r_load.unwrap_or(50.0)))
+            }
+
+            /// Total harmonic distortion of MNA unknown `probe` (NaN without a
+            /// fundamental).
+            #[wasm_bindgen(js_name = thd)]
+            pub fn thd(&self, spectrum: &js_sys::Float64Array, probe: usize) -> Result<f64> {
+                let spectrum = spectrum.to_vec();
+                hb_check_spectrum(&self.plan, &spectrum, probe, self.plan.num_harmonics())?;
+                Ok(self.plan.thd(&spectrum, probe))
+            }
+
+            /// Reconstructs one period of `probe` into `out` (`numSamples` values).
+            #[wasm_bindgen(js_name = reconstructWaveformInto)]
+            pub fn reconstruct_waveform_into(
+                &self,
+                spectrum: &js_sys::Float64Array,
+                probe: usize,
+                out: &js_sys::Float64Array,
+            ) -> Result<()> {
+                let spectrum = spectrum.to_vec();
+                hb_check_spectrum(&self.plan, &spectrum, probe, 0)?;
+                if (out.length() as usize) < self.plan.num_samples() {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        self.plan.num_samples(),
+                        out.length()
+                    )));
+                }
+                let mut values = out.to_vec();
+                self.plan
+                    .reconstruct_waveform_into(&spectrum, probe, &mut values);
+                out.copy_from(&values);
+                Ok(())
+            }
+
+            /// Reconstructs one period of `probe` (`numSamples` values).
+            #[wasm_bindgen(js_name = reconstructWaveform)]
+            pub fn reconstruct_waveform(
+                &self,
+                spectrum: &js_sys::Float64Array,
+                probe: usize,
+            ) -> Result<js_sys::Float64Array> {
+                let spectrum = spectrum.to_vec();
+                hb_check_spectrum(&self.plan, &spectrum, probe, 0)?;
+                let mut out = vec![0.0f64; self.plan.num_samples()];
+                self.plan
+                    .reconstruct_waveform_into(&spectrum, probe, &mut out);
+                Ok(f64_array(&out))
+            }
+
+            /// Writes the Harmonic Balance residual `R(X; p)` of one spectrum into
+            /// `out` (`solutionLen` values).
+            #[wasm_bindgen(js_name = residualInto)]
+            pub fn residual_into(
+                &self,
+                spectrum: &js_sys::Float64Array,
+                params: &js_sys::Float64Array,
+                out: &js_sys::Float64Array,
+            ) -> Result<()> {
+                if (out.length() as usize) < self.plan.solution_len() {
+                    return Err(invalid(format!(
+                        "output buffer needs {} entries, got {}",
+                        self.plan.solution_len(),
+                        out.length()
+                    )));
+                }
+                let mut values = out.to_vec();
+                self.plan
+                    .residual_into(&spectrum.to_vec(), &params.to_vec(), &mut values)
+                    .map_err(|e| invalid(e.to_string()))?;
+                out.copy_from(&values);
+                Ok(())
+            }
+
+            /// `||R(X; p)||_inf` of one spectrum.
+            #[wasm_bindgen(js_name = residualInfNorm)]
+            pub fn residual_inf_norm(
+                &self,
+                spectrum: &js_sys::Float64Array,
+                params: &js_sys::Float64Array,
+            ) -> Result<f64> {
+                self.plan
+                    .residual_inf_norm(&spectrum.to_vec(), &params.to_vec())
+                    .map_err(|e| invalid(e.to_string()))
+            }
+        }
+    };
+}
+
+hb_plan_api!(ZymHbPlan);
+hb_plan_api!(ZymHarmonicBalancePlan);
+
+// ----------------------------------------------------------------------
 // SPICE frontend
 // ----------------------------------------------------------------------
 
@@ -1664,10 +2569,90 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*t_start));
                     entry.push(&JsValue::from_bool(*uic));
                 }
+                SpiceAnalysis::Hb { f0, harmonics } => {
+                    entry.push(&JsValue::from_str("hb"));
+                    entry.push(&JsValue::from_f64(*f0));
+                    entry.push(&JsValue::from_f64(*harmonics as f64));
+                }
             }
             out.push(&entry);
         }
         out
+    }
+
+    /// The deck's `.hb f0 nharm` directive, if any.
+    fn hb_analysis(&self) -> Option<(f64, usize)> {
+        self.analyses.iter().find_map(|analysis| match analysis {
+            zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
+            _ => None,
+        })
+    }
+
+    /// Compiles the Harmonic Balance plan without moving the netlist out.
+    /// `f0` and `harmonics` default to the deck's `.hb f0 nharm` directive.
+    #[wasm_bindgen(js_name = compileHbPlan)]
+    pub fn compile_hb_plan(
+        &self,
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHbPlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let deck = self.hb_analysis();
+        let need_directive = || {
+            invalid(
+                "compileHbPlan needs f0 and harmonics, or a `.hb f0 nharm` directive in the deck",
+            )
+        };
+        let f0 = match (f0, deck) {
+            (Some(f0), _) => f0,
+            (None, Some((f0, _))) => f0,
+            (None, None) => return Err(need_directive()),
+        };
+        let harmonics = match (harmonics, deck) {
+            (Some(harmonics), _) => harmonics,
+            (None, Some((_, harmonics))) => harmonics,
+            (None, None) => return Err(need_directive()),
+        };
+        let config = hb_config(f0, harmonics, &options)?;
+        let plan =
+            HarmonicBalancePlan::compile(net, &config).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHbPlan { plan })
+    }
+
+    /// [`ZymHbPlan`] under the `Zym` + Rust-canonical-name spelling.
+    #[wasm_bindgen(js_name = compileHarmonicBalancePlan)]
+    pub fn compile_harmonic_balance_plan(
+        &self,
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHarmonicBalancePlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let deck = self.hb_analysis();
+        let need_directive = || {
+            invalid(
+                "compileHarmonicBalancePlan needs f0 and harmonics, or a `.hb f0 nharm` directive in the deck",
+            )
+        };
+        let f0 = match (f0, deck) {
+            (Some(f0), _) => f0,
+            (None, Some((f0, _))) => f0,
+            (None, None) => return Err(need_directive()),
+        };
+        let harmonics = match (harmonics, deck) {
+            (Some(harmonics), _) => harmonics,
+            (None, Some((_, harmonics))) => harmonics,
+            (None, None) => return Err(need_directive()),
+        };
+        let config = hb_config(f0, harmonics, &options)?;
+        let plan =
+            HarmonicBalancePlan::compile(net, &config).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHarmonicBalancePlan { plan })
     }
 }
 

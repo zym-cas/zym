@@ -60,6 +60,7 @@ def test_plan_and_assumption_canonical_names():
     for canonical in (
         zym.NonlinearDcPlan,
         zym.NonlinearTransientPlan,
+        zym.HarmonicBalancePlan,
         zym.AssumptionGuard,
     ):
         assert isinstance(canonical, type)

@@ -6,8 +6,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
-    AcPlanConfig, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode,
-    SparseAcPlan, SymbolicSolveConfig,
+    AcPlanConfig, DcSolveConfig, HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver,
+    Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan,
+    SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -974,6 +975,46 @@ impl PyNonlinearNetlist {
             .copy_expr_from(&src, expr.id(), RegionKind::Base)
             .ok_or_else(|| value("expression could not be copied into the DC netlist"))
     }
+
+    /// Resolves a Python value into one expression inside the netlist arena:
+    /// a string names a per-corner parameter, a `zym.Expr` is copied in, and
+    /// numbers become constants.
+    fn expr_arg(&mut self, obj: &Bound<'_, PyAny>) -> PyResult<ExprId> {
+        if let Ok(name) = obj.extract::<String>() {
+            let sym = self.net.param(&name);
+            return Ok(self.net.arena().intern_sym(RegionKind::Base, sym));
+        }
+        if obj.extract::<PyRef<'_, PyExpr>>().is_ok() {
+            return self.expr(obj);
+        }
+        match coerce_value(&self.ctx, obj)? {
+            zym_circuit::ElemValue::Numeric(v) => Ok(self.net.arena().intern_ext(
+                RegionKind::Base,
+                zym_core::ExtNode::with_aux_u64(zym_core::ExtKind::Float, 0, v.to_bits()),
+                &[],
+            )),
+            zym_circuit::ElemValue::Rational(n, d) => {
+                Ok(self.net.arena().rat(RegionKind::Base, n, d))
+            }
+            zym_circuit::ElemValue::Sym(sym) => {
+                Ok(self.net.arena().intern_sym(RegionKind::Base, sym))
+            }
+            zym_circuit::ElemValue::Expr(id) => {
+                let src = self.ctx.read()?;
+                // A bare symbol keeps the netlist parameter of the same name.
+                if let Ok(symbol) = crate::expr::expr_symbol(&src, id) {
+                    let name = src.symbols.name(symbol).to_string();
+                    drop(src);
+                    let sym = self.net.param(&name);
+                    return Ok(self.net.arena().intern_sym(RegionKind::Base, sym));
+                }
+                self.net
+                    .arena()
+                    .copy_expr_from(&src, id, RegionKind::Base)
+                    .ok_or_else(|| value("expression could not be copied into the DC netlist"))
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -1432,6 +1473,104 @@ impl PyNonlinearNetlist {
         let plan =
             zym_circuit::NonlinearTransientPlan::compile(&self.net, config).map_err(map_error)?;
         Ok(PyNonlinearTransientPlan { plan })
+    }
+
+    /// SPICE `SIN` voltage source `v_offset + v_amp * sin(2 pi freq t)` with
+    /// symbolic offset / amplitude (parameter names, `zym.Expr` or numbers),
+    /// so transient and harmonic-balance plans evaluate them per corner.
+    fn add_vsrc_sine_expr(
+        &mut self,
+        p: u32,
+        n: u32,
+        v_offset: &Bound<'_, PyAny>,
+        v_amp: &Bound<'_, PyAny>,
+        freq: f64,
+    ) -> PyResult<usize> {
+        let v_offset = self.expr_arg(v_offset)?;
+        let v_amp = self.expr_arg(v_amp)?;
+        Ok(self
+            .net
+            .add_vsrc_sine_expr(NodeId(p), NodeId(n), v_offset, v_amp, freq))
+    }
+
+    /// SPICE `SIN` current source `i_offset + i_amp * sin(2 pi freq t)` with
+    /// symbolic offset / amplitude.
+    fn add_isrc_sine_expr(
+        &mut self,
+        p: u32,
+        n: u32,
+        i_offset: &Bound<'_, PyAny>,
+        i_amp: &Bound<'_, PyAny>,
+        freq: f64,
+    ) -> PyResult<usize> {
+        let i_offset = self.expr_arg(i_offset)?;
+        let i_amp = self.expr_arg(i_amp)?;
+        Ok(self
+            .net
+            .add_isrc_sine_expr(NodeId(p), NodeId(n), i_offset, i_amp, freq))
+    }
+
+    /// Compiles the Harmonic Balance plan (periodic steady state) once.
+    ///
+    /// `harmonics` harmonics of `f0` are retained (`K = 2H + 1` real
+    /// coefficients per unknown). `n_samples` defaults to the alias-free
+    /// `next_pow2(4H + 2)`; `linear_solver` is `'auto'`, `'direct_sparse'` or
+    /// `'gmres'` and `mode` the SIMD backend (`'auto'`, `'off'`, `'avx2'`,
+    /// `'avx512'`).
+    #[pyo3(signature = (
+        f0,
+        harmonics,
+        n_samples=None,
+        linear_solver="auto",
+        max_iters=50usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        abs_tol_i=1e-11,
+        max_step_v=2.0,
+        gmin=1e-12,
+        dc_warm_start=true,
+        enable_continuation=true,
+        gmres_tol=1e-9,
+        gmres_max_iters=120usize,
+        mode="auto",
+    ))]
+    fn compile_hb_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        n_samples: Option<usize>,
+        linear_solver: &str,
+        max_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        enable_continuation: bool,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyHarmonicBalancePlan> {
+        let config = hb_config(
+            f0,
+            harmonics,
+            n_samples,
+            linear_solver,
+            max_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            dc_warm_start,
+            enable_continuation,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let plan = HarmonicBalancePlan::compile(&self.net, &config).map_err(map_error)?;
+        Ok(PyHarmonicBalancePlan { plan })
     }
 }
 
@@ -2259,6 +2398,655 @@ impl PyNonlinearTransientPlan {
 }
 
 // ----------------------------------------------------------------------
+// compiled harmonic balance (periodic steady state)
+// ----------------------------------------------------------------------
+
+/// Borrows a validated read-only `f64` buffer without copying; any other
+/// sequence (list, tuple, range) is read into a temporary.
+fn input_f64s<'a>(obj: &'a Bound<'a, PyAny>) -> PyResult<std::borrow::Cow<'a, [f64]>> {
+    if pyo3::buffer::PyUntypedBuffer::get(obj).is_ok() {
+        return Ok(std::borrow::Cow::Borrowed(input_f64_flat(obj)?));
+    }
+    Ok(std::borrow::Cow::Owned(read_f64s(obj)?))
+}
+
+fn hb_solver(name: &str) -> PyResult<HbLinearSolver> {
+    match name {
+        "auto" => Ok(HbLinearSolver::Auto),
+        "direct_sparse" | "direct" | "sparse" | "lu" => Ok(HbLinearSolver::DirectSparse),
+        "gmres" => Ok(HbLinearSolver::Gmres),
+        other => Err(value(format!(
+            "linear_solver must be 'auto', 'direct_sparse' or 'gmres', got {other}"
+        ))),
+    }
+}
+
+fn hb_solver_name(solver: HbLinearSolver) -> &'static str {
+    match solver {
+        HbLinearSolver::Auto => "auto",
+        HbLinearSolver::DirectSparse => "direct_sparse",
+        HbLinearSolver::Gmres => "gmres",
+    }
+}
+
+fn hb_stats(py: Python<'_>, result: &HbBatchResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("cases", result.cases)?;
+    d.set_item("converged", result.converged)?;
+    d.set_item("failed", result.failed)?;
+    d.set_item("fallback_cases", result.fallback_cases)?;
+    d.set_item("blocks", result.blocks)?;
+    d.set_item("max_residual", result.max_residual)?;
+    d.set_item("avg_iterations", result.avg_iterations)?;
+    d.set_item(
+        "iterations",
+        f64_array(
+            py,
+            &result
+                .iterations
+                .iter()
+                .map(|&i| i as f64)
+                .collect::<Vec<_>>(),
+        )?,
+    )?;
+    d.set_item("residuals", f64_array(py, &result.residuals)?)?;
+    d.set_item(
+        "converged_mask",
+        PyList::new(py, result.converged_mask.iter().map(|&b| b))?,
+    )?;
+    Ok(d.into_any().unbind())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hb_config(
+    f0: f64,
+    harmonics: usize,
+    n_samples: Option<usize>,
+    linear_solver: &str,
+    max_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    abs_tol_i: f64,
+    max_step_v: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    enable_continuation: bool,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+) -> PyResult<HbConfig> {
+    if !f0.is_finite() || f0 <= 0.0 {
+        return Err(value(format!("f0 must be finite and positive, got {f0}")));
+    }
+    if harmonics == 0 {
+        return Err(value("harmonics must be at least 1"));
+    }
+    Ok(HbConfig {
+        f0,
+        harmonics,
+        n_samples,
+        linear_solver: hb_solver(linear_solver)?,
+        max_iters,
+        abs_tol_v,
+        rel_tol_v,
+        abs_tol_i,
+        max_step_v,
+        gmin,
+        dc_warm_start,
+        enable_continuation,
+        gmres_tol,
+        gmres_max_iters,
+        simd: dc_mode(mode)?,
+    })
+}
+
+/// Element count of a validated writable flat `f64` buffer.
+fn output_f64_len(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let buf = buffer_check::get_buffer(obj)?;
+    Ok(buffer_check::check_py_buffer_flat(&buf, Elem::F64, true)?.n)
+}
+
+/// Corner count of a cotangent-style buffer, as the Rust entry points infer
+/// it: a whole number of `param_count` rows, else `aux_len / aux_unit`.
+fn hb_infer_corners(
+    corners: &[f64],
+    n_params: usize,
+    aux_len: usize,
+    aux_unit: usize,
+) -> PyResult<usize> {
+    if n_params > 0 {
+        if corners.len() % n_params != 0 {
+            return Err(value(format!(
+                "expected a whole number of {n_params}-value corner rows, got {}",
+                corners.len()
+            )));
+        }
+        Ok(corners.len() / n_params)
+    } else if aux_unit > 0 && aux_len % aux_unit == 0 {
+        Ok(aux_len / aux_unit)
+    } else {
+        Err(value(
+            "cannot infer the corner count from the cotangent length",
+        ))
+    }
+}
+
+/// Validates one dense spectrum before it reaches functions that only
+/// `assert!` on the Rust side.
+fn hb_check_spectrum(
+    plan: &HarmonicBalancePlan,
+    spectrum: &[f64],
+    probe: usize,
+    harmonic: usize,
+) -> PyResult<()> {
+    let k = plan.spectrum_len();
+    if probe >= plan.unknowns() {
+        return Err(value(format!(
+            "probe {probe} is outside the {} MNA unknowns",
+            plan.unknowns()
+        )));
+    }
+    if harmonic > plan.num_harmonics() {
+        return Err(value(format!(
+            "harmonic {harmonic} exceeds the {} retained harmonics",
+            plan.num_harmonics()
+        )));
+    }
+    if spectrum.len() < (probe + 1) * k {
+        return Err(value(format!(
+            "spectrum needs {} values for probe {probe}, got {}",
+            (probe + 1) * k,
+            spectrum.len()
+        )));
+    }
+    Ok(())
+}
+
+/// A compiled Harmonic Balance (periodic steady state) plan.
+#[pyclass(name = "HarmonicBalancePlan", module = "zym")]
+pub struct PyHarmonicBalancePlan {
+    plan: HarmonicBalancePlan,
+}
+
+#[pymethods]
+impl PyHarmonicBalancePlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    /// Real coefficients per unknown, `K = 2H + 1`.
+    #[getter]
+    fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[getter]
+    fn num_harmonics(&self) -> usize {
+        self.plan.num_harmonics()
+    }
+
+    #[getter]
+    fn num_samples(&self) -> usize {
+        self.plan.num_samples()
+    }
+
+    #[getter]
+    fn fundamental(&self) -> f64 {
+        self.plan.fundamental()
+    }
+
+    /// Values per corner in a solution, `N * K`.
+    #[getter]
+    fn solution_len(&self) -> usize {
+        self.plan.solution_len()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn slots(&self) -> usize {
+        self.plan.slots()
+    }
+
+    #[getter]
+    fn fill(&self) -> usize {
+        self.plan.fill()
+    }
+
+    /// Linear solver the compiled plan uses: `'direct_sparse'` or `'gmres'`
+    /// (`'auto'` resolves at compile time).
+    #[getter]
+    fn linear_solver(&self) -> &'static str {
+        hb_solver_name(self.plan.linear_solver())
+    }
+
+    #[getter]
+    fn lanes(&self) -> usize {
+        self.plan.lanes()
+    }
+
+    #[getter]
+    fn is_matrix_free(&self) -> bool {
+        self.plan.is_matrix_free()
+    }
+
+    #[getter]
+    fn num_devices(&self) -> usize {
+        self.plan.device_count()
+    }
+
+    #[getter]
+    fn num_charges(&self) -> usize {
+        self.plan.charge_count()
+    }
+
+    #[getter]
+    fn num_waveforms(&self) -> usize {
+        self.plan.waveform_count()
+    }
+
+    #[getter]
+    fn time_step(&self) -> f64 {
+        self.plan.time_step()
+    }
+
+    /// Writes the `num_samples` sample times of one period into `out`.
+    fn sample_times_into(&self, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        let out = output_f64_flat_mut(out, self.plan.num_samples())?;
+        self.plan.sample_times_into(out);
+        Ok(())
+    }
+
+    /// Sample times `m / (M f0)` of one period.
+    fn sample_times(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let mut out = vec![0.0f64; self.plan.num_samples()];
+        self.plan.sample_times_into(&mut out);
+        f64_array(py, &out)
+    }
+
+    /// Solves one periodic steady state and returns its dense spectrum
+    /// (`solution_len` values).
+    #[pyo3(signature = (params=None))]
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let empty = [0.0f64; 0];
+        let params = match params {
+            Some(obj) => input_f64s(obj)?,
+            None => std::borrow::Cow::Borrowed(&empty[..]),
+        };
+        let solution = py
+            .detach(|| self.plan.solve_single(&params))
+            .map_err(map_error)?;
+        f64_array(py, &solution)
+    }
+
+    /// Zero-copy single solve into `out` (`solution_len` values); returns a
+    /// statistics dict.
+    #[pyo3(signature = (params, out))]
+    fn solve_single_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let out = output_f64_flat_mut(out, self.plan.solution_len())?;
+        check_adjoint_aliasing(&[out], &[params.as_ref()])?;
+        let (mut iterations, mut residuals, mut converged) =
+            ([0usize; 1], [f64::INFINITY; 1], [false; 1]);
+        let fallback_cases = py
+            .detach(|| {
+                self.plan.solve_batch_into_with_status(
+                    &params,
+                    1,
+                    out,
+                    &mut iterations,
+                    &mut residuals,
+                    &mut converged,
+                )
+            })
+            .map_err(map_error)?;
+        let result = HbBatchResult::aggregate(
+            1,
+            fallback_cases,
+            1,
+            &iterations,
+            &residuals,
+            &converged,
+            true,
+        );
+        hb_stats(py, &result)
+    }
+
+    /// Zero-copy batch solve: `corners` is a readable f64 buffer
+    /// (`n_corners * num_params`) and `out` a writable f64 buffer
+    /// (`n_corners * solution_len`). Returns a statistics dict with the
+    /// per-corner Newton iterations, residuals and convergence mask.
+    fn solve_batch_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let out = output_f64_flat_mut(out, n_corners * self.plan.solution_len())?;
+        check_adjoint_aliasing(&[out], &[corners.as_ref()])?;
+        let mut iterations = vec![0usize; n_corners];
+        let mut residuals = vec![f64::INFINITY; n_corners];
+        let mut converged = vec![false; n_corners];
+        let fallback_cases = py
+            .detach(|| {
+                self.plan.solve_batch_into_with_status(
+                    &corners,
+                    n_corners,
+                    out,
+                    &mut iterations,
+                    &mut residuals,
+                    &mut converged,
+                )
+            })
+            .map_err(map_error)?;
+        let result = HbBatchResult::aggregate(
+            n_corners,
+            fallback_cases,
+            n_corners.div_ceil(self.plan.lanes()),
+            &iterations,
+            &residuals,
+            &converged,
+            true,
+        );
+        hb_stats(py, &result)
+    }
+
+    /// Allocating batch solve returning `{"solutions", ...stats}`.
+    fn solve_batch(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let (values, result) = py
+            .detach(|| self.plan.solve_batch(&corners, n_corners))
+            .map_err(map_error)?;
+        let stats = hb_stats(py, &result)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("solutions", f64_array(py, &values)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    /// Warm-started 1-D RF sweep into `out` (`n_cases * solution_len`);
+    /// returns a statistics dict with the per-corner Newton arrays.
+    fn solve_sweep_into(
+        &self,
+        py: Python<'_>,
+        param_index: usize,
+        sweep_values: &Bound<'_, PyAny>,
+        base_params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let sweep = input_f64s(sweep_values)?;
+        let base = input_f64s(base_params)?;
+        let out = output_f64_flat_mut(out, sweep.len() * self.plan.solution_len())?;
+        check_adjoint_aliasing(&[out], &[sweep.as_ref(), base.as_ref()])?;
+        let result = py
+            .detach(|| self.plan.solve_sweep_into(param_index, &sweep, &base, out))
+            .map_err(map_error)?;
+        hb_stats(py, &result)
+    }
+
+    /// Allocating warm-started RF sweep returning `{"solutions", ...stats}`.
+    fn solve_sweep(
+        &self,
+        py: Python<'_>,
+        param_index: usize,
+        sweep_values: &Bound<'_, PyAny>,
+        base_params: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let sweep = input_f64s(sweep_values)?;
+        let base = input_f64s(base_params)?;
+        let (values, result) = py
+            .detach(|| self.plan.solve_sweep(param_index, &sweep, &base))
+            .map_err(map_error)?;
+        let stats = hb_stats(py, &result)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("solutions", f64_array(py, &values)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    /// Exact frequency-domain adjoint VJP into caller-owned NumPy buffers
+    /// (zero-copy).
+    ///
+    /// `probes` lists MNA unknowns, `d_loss` is
+    /// `n_corners * (n_probes * spectrum_len)` cotangents in the packed
+    /// `[c_0, c_1, s_1, ..., c_H, s_H]` order, `out_probes` receives the probe
+    /// spectra and `out_param_grads` the gradients
+    /// (`n_corners * num_params`). All buffers pass full aliasing/shape
+    /// checks; a corner that did not converge gets NaN rows.
+    fn solve_batch_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probes: &Bound<'_, PyAny>,
+        d_loss: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let dloss = input_f64s(d_loss)?;
+        let probes = read_usize_indices(probes)?;
+        let n_params = self.plan.param_count();
+        let n_probek = probes.len() * self.plan.spectrum_len();
+        let n_corners = hb_infer_corners(&corners, n_params, dloss.len(), n_probek)?;
+        if dloss.len() < n_corners * n_probek {
+            return Err(value(format!(
+                "d_loss needs {} values, got {}",
+                n_corners * n_probek,
+                dloss.len()
+            )));
+        }
+        let mut probes_out = output_f64_flat_mut(out_probes, n_corners * n_probek)?;
+        let mut grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        check_adjoint_aliasing(&[&probes_out, &grads], &[corners.as_ref(), dloss.as_ref()])?;
+        let result = py
+            .detach(|| {
+                self.plan.solve_batch_vjp_into(
+                    &corners,
+                    &probes,
+                    &dloss,
+                    &mut probes_out,
+                    &mut grads,
+                )
+            })
+            .map_err(map_error)?;
+        hb_stats(py, &result)
+    }
+
+    /// Allocating adjoint VJP returning
+    /// `{"probes", "param_grads", ...stats}`.
+    fn solve_batch_vjp(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probes: &Bound<'_, PyAny>,
+        d_loss: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let dloss = input_f64s(d_loss)?;
+        let probes = read_usize_indices(probes)?;
+        let (probes_out, grads, result) = py
+            .detach(|| self.plan.solve_batch_vjp(&corners, &probes, &dloss))
+            .map_err(map_error)?;
+        let stats = hb_stats(py, &result)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("probes", f64_array(py, &probes_out)?)?;
+        dict.set_item("param_grads", f64_array(py, &grads)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    /// Exact full probe Jacobian `dX_probe / dp` into caller-owned NumPy
+    /// buffers (zero-copy). `out_probes` is
+    /// `n_corners * n_probes * spectrum_len`; `out_sensitivities` is
+    /// `[corner][probe * spectrum_len][param]`.
+    fn solve_batch_sensitivities_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probes: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_sensitivities: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let probes = read_usize_indices(probes)?;
+        let n_params = self.plan.param_count();
+        let n_probek = probes.len() * self.plan.spectrum_len();
+        let n_corners =
+            hb_infer_corners(&corners, n_params, output_f64_len(out_probes)?, n_probek)?;
+        let mut probes_out = output_f64_flat_mut(out_probes, n_corners * n_probek)?;
+        let mut sens = output_f64_flat_mut(out_sensitivities, n_corners * n_probek * n_params)?;
+        check_adjoint_aliasing(&[&probes_out, &sens], &[corners.as_ref()])?;
+        let result = py
+            .detach(|| {
+                self.plan.solve_batch_sensitivities_into(
+                    &corners,
+                    &probes,
+                    &mut probes_out,
+                    &mut sens,
+                )
+            })
+            .map_err(map_error)?;
+        hb_stats(py, &result)
+    }
+
+    /// Allocating full probe Jacobian returning
+    /// `{"probes", "sensitivities", ...stats}`.
+    fn solve_batch_sensitivities(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probes: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let probes = read_usize_indices(probes)?;
+        let (probes_out, sens, result) = py
+            .detach(|| self.plan.solve_batch_sensitivities(&corners, &probes))
+            .map_err(map_error)?;
+        let stats = hb_stats(py, &result)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("probes", f64_array(py, &probes_out)?)?;
+        dict.set_item("sensitivities", f64_array(py, &sens)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    /// Magnitude and phase (radians) of `harmonic` of MNA unknown `probe`.
+    fn harmonic_mag_phase(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        harmonic: usize,
+    ) -> PyResult<(f64, f64)> {
+        let spectrum = input_f64s(spectrum)?;
+        hb_check_spectrum(&self.plan, &spectrum, probe, harmonic)?;
+        Ok(self.plan.harmonic_mag_phase(&spectrum, probe, harmonic))
+    }
+
+    /// Harmonic magnitude in dBm across `r_load` ohms.
+    #[pyo3(signature = (spectrum, probe, harmonic, r_load=50.0))]
+    fn harmonic_dbm(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        harmonic: usize,
+        r_load: f64,
+    ) -> PyResult<f64> {
+        let spectrum = input_f64s(spectrum)?;
+        hb_check_spectrum(&self.plan, &spectrum, probe, harmonic)?;
+        Ok(self.plan.harmonic_dbm(&spectrum, probe, harmonic, r_load))
+    }
+
+    /// Total harmonic distortion of MNA unknown `probe` (NaN without a
+    /// fundamental).
+    fn thd(&self, spectrum: &Bound<'_, PyAny>, probe: usize) -> PyResult<f64> {
+        let spectrum = input_f64s(spectrum)?;
+        hb_check_spectrum(&self.plan, &spectrum, probe, self.plan.num_harmonics())?;
+        Ok(self.plan.thd(&spectrum, probe))
+    }
+
+    /// Reconstructs one period of `probe` into `out` (`num_samples` values).
+    fn reconstruct_waveform_into(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let spectrum = input_f64s(spectrum)?;
+        hb_check_spectrum(&self.plan, &spectrum, probe, 0)?;
+        let out = output_f64_flat_mut(out, self.plan.num_samples())?;
+        check_adjoint_aliasing(&[out], &[spectrum.as_ref()])?;
+        self.plan.reconstruct_waveform_into(&spectrum, probe, out);
+        Ok(())
+    }
+
+    /// Allocating [`HarmonicBalancePlan::reconstruct_waveform_into`].
+    fn reconstruct_waveform(
+        &self,
+        py: Python<'_>,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let spectrum = input_f64s(spectrum)?;
+        hb_check_spectrum(&self.plan, &spectrum, probe, 0)?;
+        let mut out = vec![0.0f64; self.plan.num_samples()];
+        self.plan
+            .reconstruct_waveform_into(&spectrum, probe, &mut out);
+        f64_array(py, &out)
+    }
+
+    /// Writes the Harmonic Balance residual `R(X; p)` of one spectrum into
+    /// `out` (`solution_len` values).
+    fn residual_into(
+        &self,
+        py: Python<'_>,
+        spectrum: &Bound<'_, PyAny>,
+        params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let spectrum = input_f64s(spectrum)?;
+        let params = input_f64s(params)?;
+        let out = output_f64_flat_mut(out, self.plan.solution_len())?;
+        check_adjoint_aliasing(&[out], &[spectrum.as_ref(), params.as_ref()])?;
+        py.detach(|| self.plan.residual_into(&spectrum, &params, out))
+            .map_err(map_error)
+    }
+
+    /// `||R(X; p)||_inf` of one spectrum.
+    fn residual_inf_norm(
+        &self,
+        py: Python<'_>,
+        spectrum: &Bound<'_, PyAny>,
+        params: &Bound<'_, PyAny>,
+    ) -> PyResult<f64> {
+        let spectrum = input_f64s(spectrum)?;
+        let params = input_f64s(params)?;
+        py.detach(|| self.plan.residual_inf_norm(&spectrum, &params))
+            .map_err(map_error)
+    }
+}
+
+// ----------------------------------------------------------------------
 // SPICE frontend
 // ----------------------------------------------------------------------
 
@@ -2290,6 +3078,14 @@ impl PySpiceCircuit {
             PyValueError::new_err(
                 "SpiceCircuit.netlist has already been taken; parse the deck again for a new builder",
             )
+        })
+    }
+
+    /// The deck's `.hb f0 nharm` directive, if any.
+    fn hb_analysis(&self) -> Option<(f64, usize)> {
+        self.analyses.iter().find_map(|analysis| match analysis {
+            zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
+            _ => None,
         })
     }
 }
@@ -2365,8 +3161,9 @@ impl PySpiceCircuit {
     }
 
     /// Parsed analyses as `("op",)`, `("dc", src, start, stop, step)`,
-    /// `("ac", kind, n_points, f_start, f_stop)` and
-    /// `("tran", t_step, t_stop, t_start, uic)` tuples.
+    /// `("ac", kind, n_points, f_start, f_stop)`,
+    /// `("tran", t_step, t_stop, t_start, uic)` and `("hb", f0, nharm)`
+    /// tuples.
     fn analyses(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         use zym_circuit::spice::SpiceAnalysis;
         let list = PyList::empty(py);
@@ -2398,6 +3195,7 @@ impl PySpiceCircuit {
                     t_start,
                     uic,
                 } => list.append(("tran", *t_step, *t_stop, *t_start, *uic))?,
+                SpiceAnalysis::Hb { f0, harmonics } => list.append(("hb", *f0, *harmonics))?,
             }
         }
         Ok(list.into())
@@ -2407,6 +3205,81 @@ impl PySpiceCircuit {
     fn compile_dc_plan(&mut self) -> PyResult<PyNonlinearDcPlan> {
         let plan = NonlinearDcPlan::compile(self.net()?).map_err(map_error)?;
         Ok(PyNonlinearDcPlan { plan })
+    }
+
+    /// Compiles the Harmonic Balance plan without moving the netlist out.
+    ///
+    /// `f0` and `harmonics` default to the deck's `.hb f0 nharm` directive.
+    #[pyo3(signature = (
+        f0=None,
+        harmonics=None,
+        n_samples=None,
+        linear_solver="auto",
+        max_iters=50usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        abs_tol_i=1e-11,
+        max_step_v=2.0,
+        gmin=1e-12,
+        dc_warm_start=true,
+        enable_continuation=true,
+        gmres_tol=1e-9,
+        gmres_max_iters=120usize,
+        mode="auto",
+    ))]
+    fn compile_hb_plan(
+        &mut self,
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        n_samples: Option<usize>,
+        linear_solver: &str,
+        max_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        enable_continuation: bool,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyHarmonicBalancePlan> {
+        let deck = self.hb_analysis();
+        let need_directive = || {
+            value(
+                "compile_hb_plan needs f0 and harmonics, or a `.hb f0 nharm` directive in the deck",
+            )
+        };
+        let f0 = match (f0, deck) {
+            (Some(f0), _) => f0,
+            (None, Some((f0, _))) => f0,
+            (None, None) => return Err(need_directive()),
+        };
+        let harmonics = match (harmonics, deck) {
+            (Some(harmonics), _) => harmonics,
+            (None, Some((_, harmonics))) => harmonics,
+            (None, None) => return Err(need_directive()),
+        };
+        let config = hb_config(
+            f0,
+            harmonics,
+            n_samples,
+            linear_solver,
+            max_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            dc_warm_start,
+            enable_continuation,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let plan = HarmonicBalancePlan::compile(self.net()?, &config).map_err(map_error)?;
+        Ok(PyHarmonicBalancePlan { plan })
     }
 
     /// Compiles the transient plan without moving the netlist out.

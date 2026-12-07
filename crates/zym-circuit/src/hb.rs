@@ -1,0 +1,5059 @@
+//! Compiled Harmonic Balance (HB / periodic steady state) — the RF sibling of
+//! the DC ([`crate::dc_nonlinear`]) and transient ([`crate::transient`]) engines.
+//!
+//! The unknown vector is the real Fourier spectrum of every MNA unknown,
+//! `K = 2H + 1` coefficients per unknown packed as `[c_0, c_1, s_1, ..., c_H,
+//! s_H]`, in the dense layout `x[(u * K + j) * W + lane]`. With
+//! `omega_k = 2 pi k f0` the discrete Harmonic Balance residual is
+//!
+//! ```text
+//! R(X; p) = (Y_lin + Omega M) X + I_nl(X) + Omega Q_nl(X) - b(p) = 0
+//! ```
+//!
+//! where `Omega` differentiates `(c_k, s_k)` into `(omega_k s_k, -omega_k c_k)`
+//! (so the phasor `V = c_k - j s_k` satisfies `dV/dt = j omega_k V`, exactly the
+//! [`crate::SparseAcPlan`] convention), `I_nl` / `Q_nl` are the DFTs of the
+//! nonlinear currents / charges evaluated on `M` uniform time samples, and `b`
+//! is the DFT of the periodic sources. Every operator is the *exact* discrete
+//! matrix implemented by [`crate::hb_fft`], so the residual, the Jacobian and
+//! the adjoint are discrete derivatives of one another to rounding error.
+//!
+//! The Jacobian is assembled two ways from one compiled symbolic core:
+//!
+//! * `DirectSparse` — one Markowitz `SparseLuPlan` over the `N * K` spectrum
+//!   unknowns. Linear entries stay block-diagonal across harmonics, each
+//!   nonlinear port stamps a dense `K x K` **Toeplitz + Hankel** block, and the
+//!   ordering eliminates the purely linear nodes first with zero cross-harmonic
+//!   fill.
+//! * `Gmres` — matrix-free restarted GMRES(30) on the exact Jacobian-vector
+//!   product, right-preconditioned by the harmonic-block-diagonal part of the
+//!   same matrix (the DC averages of the nonlinear derivatives, no FFTs). The
+//!   preconditioner is written in real `(c_k, s_k)` form and replayed on the
+//!   C5 lockstep real LU, so one factorisation serves both the forward and the
+//!   transpose (adjoint) GMRES.
+//!
+//! The fused forward programme (`[I_nl, dI_nl/dv, Q_nl, dQ_nl/dv]`), its
+//! parameter-partial programme and the symbolic source programme are compiled
+//! once with native AVX-512 / AVX2 inline kernels. Newton runs in lockstep over
+//! `W` corners; the fused programme is batched over the `M` time samples of one
+//! corner per call, so a single corner still fills the vector lanes.
+//!
+//! The frequency-domain adjoint solves `J(X*)^T lambda = dL/dX` once per
+//! cotangent (a transpose solve on the converged factorisation, or transpose
+//! GMRES) and contracts `lambda` against the exact parameter partials in the
+//! time domain through `D^T`. All hot loops allocate nothing after warm-up.
+
+use std::collections::{BTreeSet, HashMap};
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+use std::sync::Arc;
+
+use zym_core::{ExprId, RegionKind, SimdMode, SymbolId};
+use zym_jit::FlatProgram;
+use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
+
+use crate::ac_simd::AlignedBuf;
+use crate::adjoint::ParamDeriv;
+use crate::dc_nonlinear::{
+    compile_linear_stamps, LinValue, LinearStamp, NonlinearDcPlan, NonlinearNetlist,
+    ReactiveStamps, RhsStamp, RhsValue,
+};
+use crate::dc_simd::{self, RealKernel, RealSched};
+use crate::hb_fft::RealFftPlan;
+use crate::hb_kernels::{
+    hb_axpy_lane, hb_contract_samples, hb_dot_lane, hb_linear_residual, hb_mac_samples,
+    hb_rotate_transpose, hb_scale_lane, hb_solve_factored, hb_stamp_conversion, HbLinStamp,
+    HbNlBlock, HbNlDeriv,
+};
+use crate::netlist::Element;
+use crate::transient::Waveform;
+use crate::{CircuitError, DcSolveConfig, NodeId, GND};
+
+/// GMRES restart length (`GMRES(30)`).
+const GMRES_RESTART: usize = 30;
+/// RF-drive source-stepping ladder of the cold rescue path.
+const RESCUE_STEPS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, 1.0];
+/// Bisection refinements a cold rescue may insert into the drive ladder.
+const RESCUE_REFINEMENTS: usize = 16;
+/// `Auto` keeps the direct solver while the nonlinear spectrum unknowns fit
+/// one small block system.
+const AUTO_DIRECT_LIMIT: usize = 320;
+
+const NODE_SYM_PREFIX: &str = "__zym_dc_v";
+
+// ----------------------------------------------------------------------
+// Configuration and results
+// ----------------------------------------------------------------------
+
+/// Linear solver used for the Harmonic Balance Newton steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbLinearSolver {
+    /// `DirectSparse` when `n_nl_unknowns * K <= 320`, else `Gmres`.
+    Auto,
+    /// Exact block-sparse HB `SparseLuPlan` (Markowitz eliminates the purely
+    /// linear nodes first, with zero cross-harmonic fill).
+    DirectSparse,
+    /// Matrix-free restarted GMRES(30) with a harmonic-block-diagonal
+    /// preconditioner.
+    Gmres,
+}
+
+/// Configuration of one [`HarmonicBalancePlan`].
+#[derive(Clone, Debug)]
+pub struct HbConfig {
+    /// Fundamental frequency in Hz (`> 0`).
+    pub f0: f64,
+    /// Number of retained harmonics `H >= 1` (`K = 2H + 1` real coefficients
+    /// per unknown).
+    pub harmonics: usize,
+    /// `None` -> alias-free `(4 * H + 2).next_power_of_two().max(8)`. An
+    /// explicit value must be a power of two of at least
+    /// `(2 * H + 2).next_power_of_two().max(8)`.
+    pub n_samples: Option<usize>,
+    pub linear_solver: HbLinearSolver,
+    pub max_iters: usize,
+    pub abs_tol_v: f64,
+    pub rel_tol_v: f64,
+    /// Harmonic KCL residual `||R||_inf` convergence threshold.
+    pub abs_tol_i: f64,
+    pub max_step_v: f64,
+    pub gmin: f64,
+    /// Initialize harmonic `k = 0` from the exact DC operating point.
+    pub dc_warm_start: bool,
+    /// Cold RF-drive source-stepping rescue for corners that fail to converge.
+    pub enable_continuation: bool,
+    /// Forcing tolerance (relative) of Newton-GMRES.
+    pub gmres_tol: f64,
+    pub gmres_max_iters: usize,
+    pub simd: SimdMode,
+}
+
+impl HbConfig {
+    /// Builds a configuration for `harmonics` harmonics of `f0`.
+    pub fn new(f0: f64, harmonics: usize) -> Self {
+        Self {
+            f0,
+            harmonics,
+            ..Self::default()
+        }
+    }
+
+    /// Overrides the linear solver.
+    pub fn with_linear_solver(mut self, solver: HbLinearSolver) -> Self {
+        self.linear_solver = solver;
+        self
+    }
+
+    /// Overrides the SIMD backend.
+    pub fn with_simd(mut self, simd: SimdMode) -> Self {
+        self.simd = simd;
+        self
+    }
+}
+
+impl Default for HbConfig {
+    fn default() -> Self {
+        Self {
+            f0: 1.0e6,
+            harmonics: 7,
+            n_samples: None,
+            linear_solver: HbLinearSolver::Auto,
+            max_iters: 50,
+            abs_tol_v: 1e-9,
+            rel_tol_v: 1e-6,
+            abs_tol_i: 1e-11,
+            max_step_v: 2.0,
+            gmin: 1e-12,
+            dc_warm_start: true,
+            enable_continuation: true,
+            gmres_tol: 1e-9,
+            gmres_max_iters: 120,
+            simd: SimdMode::Auto,
+        }
+    }
+}
+
+/// Aggregate and per-corner status of one batch solve.
+#[derive(Clone, Debug, Default)]
+pub struct HbBatchResult {
+    pub cases: usize,
+    pub converged: usize,
+    pub failed: usize,
+    /// Corners that needed the cold RF-drive source-stepping rescue.
+    pub fallback_cases: usize,
+    /// Lockstep blocks the batch was split into.
+    pub blocks: usize,
+    /// Newton iterations per corner. Empty on the zero-allocation entry points;
+    /// use [`HarmonicBalancePlan::solve_batch_into_with_status`] or
+    /// [`HarmonicBalancePlan::solve_batch`] for the per-corner arrays.
+    pub iterations: Vec<usize>,
+    /// Final `||R||_inf` per corner.
+    pub residuals: Vec<f64>,
+    pub converged_mask: Vec<bool>,
+    pub max_residual: f64,
+    pub avg_iterations: f64,
+}
+
+impl HbBatchResult {
+    /// Whether every corner converged.
+    pub fn all_converged(&self) -> bool {
+        self.failed == 0
+    }
+
+    /// Builds the full status of one batch from per-corner Newton arrays.
+    ///
+    /// With `with_vectors` the three arrays are copied into
+    /// [`HbBatchResult::iterations`], [`HbBatchResult::residuals`] and
+    /// [`HbBatchResult::converged_mask`]; otherwise only the aggregate counts
+    /// are kept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn aggregate(
+        cases: usize,
+        fallback_cases: usize,
+        blocks: usize,
+        iterations: &[usize],
+        residuals: &[f64],
+        converged: &[bool],
+        with_vectors: bool,
+    ) -> Self {
+        let mut result = Self {
+            cases,
+            fallback_cases,
+            blocks,
+            ..Self::default()
+        };
+        if with_vectors {
+            result.iterations = iterations[..cases].to_vec();
+            result.residuals = residuals[..cases].to_vec();
+            result.converged_mask = converged[..cases].to_vec();
+        }
+        let mut total = 0.0f64;
+        for &it in &iterations[..cases] {
+            total += it as f64;
+        }
+        for &ok in &converged[..cases] {
+            if ok {
+                result.converged += 1;
+            }
+        }
+        result.failed = cases - result.converged;
+        let mut max_residual = 0.0f64;
+        for &res in &residuals[..cases] {
+            if res.is_finite() {
+                max_residual = max_residual.max(res);
+            } else {
+                max_residual = f64::INFINITY;
+            }
+        }
+        result.avg_iterations = if cases == 0 {
+            0.0
+        } else {
+            total / cases as f64
+        };
+        result.max_residual = max_residual;
+        result
+    }
+}
+
+// ----------------------------------------------------------------------
+// Compiled-plan building blocks
+// ----------------------------------------------------------------------
+
+/// One input of a compiled time-domain programme.
+#[derive(Clone, Copy, Debug)]
+enum HbInput {
+    /// Time-domain voltage row of an MNA unknown (index into `vt`).
+    Node(u32),
+    Param(u32),
+    Time,
+}
+
+/// One controlling port of a nonlinear device / charge.
+#[derive(Clone, Debug)]
+struct NlPort {
+    /// Index into `derivs`.
+    deriv: u32,
+    /// Time-domain voltage row of the positive / negative terminal.
+    cp_row: Option<u32>,
+    cn_row: Option<u32>,
+    /// MNA unknown of the positive / negative terminal.
+    cp_unk: Option<u32>,
+    cn_unk: Option<u32>,
+}
+
+/// One nonlinear current source or charge stamped into the residual.
+#[derive(Clone, Debug)]
+struct NlSpec {
+    /// Fused-programme output of the current / charge value.
+    value_out: u32,
+    /// `(MNA row, sign)` residual injections.
+    rows: Vec<(u32, f64)>,
+    ports: Vec<NlPort>,
+    /// `true` for a charge: the spectrum is rotated by `Omega`.
+    reactive: bool,
+}
+
+/// One linear slot of the per-Newton Jacobian template, in spectrum index space.
+#[derive(Clone, Copy, Debug)]
+struct BaseEntry {
+    r: usize,
+    c: usize,
+    coeff_idx: u32,
+    /// `1.0` for `Y_lin` entries, `+-omega_k` for the rotated `M` entries.
+    factor: f64,
+}
+
+/// One linear slot resolved to a compiled LU slot.
+#[derive(Clone, Copy, Debug)]
+struct BaseSlot {
+    slot: u32,
+    coeff_idx: u32,
+    factor: f64,
+}
+
+/// `d(value)/dp` bookkeeping of one parametric linear stamp.
+#[derive(Clone, Debug)]
+struct ParamLin {
+    row: u32,
+    col: u32,
+    reactive: bool,
+    sign: f64,
+    derivs: Vec<ParamDeriv>,
+}
+
+#[derive(Clone, Debug)]
+struct StaticSource {
+    row: u32,
+    value: RhsValue,
+    sign: f64,
+}
+
+#[derive(Clone, Debug)]
+struct HostWave {
+    waveform: Waveform,
+    rows: Vec<(u32, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct ExprWave {
+    /// `src_prog` output of the waveform value.
+    value_out: u32,
+    rows: Vec<(u32, f64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SrcPartial {
+    param: u32,
+    /// `src_prog` output of `db/dp`.
+    out_idx: u32,
+    wave: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CurPartial {
+    param: u32,
+    out_idx: u32,
+    /// Index into `nl_specs`.
+    spec: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QPartial {
+    param: u32,
+    out_idx: u32,
+    spec: u32,
+}
+
+/// A compiled multi-output programme with its native kernels.
+#[derive(Clone)]
+struct HbProgram {
+    program: FlatProgram,
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    native_avx2: Option<Arc<zym_jit::NativeKernel>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    native_avx512: Option<Arc<zym_jit::NativeKernel>>,
+}
+
+impl HbProgram {
+    fn empty() -> Self {
+        Self {
+            program: FlatProgram::default(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            native_avx2: None,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            native_avx512: None,
+        }
+    }
+
+    fn compile(
+        arena: &zym_core::Arena,
+        outputs: &[ExprId],
+        input_symbols: &[SymbolId],
+        what: &str,
+    ) -> Result<Self, CircuitError> {
+        if outputs.is_empty() {
+            return Ok(Self::empty());
+        }
+        let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
+        let program = compiler
+            .compile_multi(arena, outputs, input_symbols, &[])
+            .map_err(CircuitError::Jit)?;
+        if program.n_inputs != input_symbols.len() || program.n_outputs() != outputs.len() {
+            return Err(CircuitError::Shape(format!(
+                "harmonic balance {what} programme input/output mismatch"
+            )));
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        let (native_avx2, native_avx512) = {
+            let avx2 = zym_jit::NativeKernel::compile_with_isa(
+                &program,
+                zym_jit::NativeIsa::Avx2,
+                zym_jit::NativeMode::Real,
+            )
+            .ok()
+            .flatten()
+            .map(Arc::new);
+            let avx512 = zym_jit::NativeKernel::compile_with_isa(
+                &program,
+                zym_jit::NativeIsa::Avx512,
+                zym_jit::NativeMode::Real,
+            )
+            .ok()
+            .flatten()
+            .map(Arc::new);
+            (avx2, avx512)
+        };
+        Ok(Self {
+            program,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            native_avx2,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            native_avx512,
+        })
+    }
+
+    fn n_outs(&self) -> usize {
+        self.program.n_outputs()
+    }
+
+    fn run(
+        &self,
+        kernel: RealKernel,
+        var_ptrs: &[*const f64],
+        out_ptrs: &[*mut f64],
+        w: usize,
+    ) -> Result<(), CircuitError> {
+        // Only the x86-64 native kernels dispatch on the lane width.
+        let _ = kernel;
+        if self.program.n_outputs() == 0 {
+            return Ok(());
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        {
+            let native = match kernel {
+                RealKernel::Avx2 => self.native_avx2.as_ref(),
+                RealKernel::Avx512 => self.native_avx512.as_ref(),
+                RealKernel::Scalar => None,
+            };
+            if let Some(native) = native {
+                // SAFETY: the pointer tables address `n_inputs` / `n_outputs`
+                // columns of `w` values each, and `w` equals the lane width of
+                // the compiled kernel.
+                unsafe {
+                    native.run_real(var_ptrs, out_ptrs, std::ptr::null(), 1);
+                }
+                return Ok(());
+            }
+        }
+        zym_jit::eval_multi_real_ptrs_into(&self.program, var_ptrs, &[], out_ptrs, w)
+            .map_err(CircuitError::Jit)
+    }
+}
+
+/// One compiled sparse LU with its flattened replay tables.
+#[derive(Clone)]
+struct LuTables {
+    plan: SparseLuPlan,
+    u_off: Vec<u32>,
+    u_col: Vec<u32>,
+    u_slot: Vec<u32>,
+    l_off: Vec<u32>,
+    l_op: Vec<u32>,
+}
+
+impl LuTables {
+    fn compile(pattern: &[BTreeSet<usize>]) -> Result<Self, CircuitError> {
+        let n = pattern.len();
+        if pattern.iter().any(|row| row.is_empty()) {
+            return Err(CircuitError::Singular);
+        }
+        let ordering = markowitz_order(pattern, n);
+        if ordering.row_perm.len() != n || ordering.col_perm.len() != n {
+            return Err(CircuitError::Singular);
+        }
+        let plan = compile_with_ordering(pattern, &ordering).ok_or(CircuitError::Singular)?;
+        let mut u_off = Vec::with_capacity(n + 1);
+        let mut u_col = Vec::new();
+        let mut u_slot = Vec::new();
+        for row in &plan.u_rows {
+            u_off.push(u_col.len() as u32);
+            for &(c, slot) in row {
+                u_col.push(c as u32);
+                u_slot.push(slot as u32);
+            }
+        }
+        u_off.push(u_col.len() as u32);
+        let (l_off, l_op) = dc_simd::build_l_groups(&plan);
+        Ok(Self {
+            plan,
+            u_off,
+            u_col,
+            u_slot,
+            l_off,
+            l_op,
+        })
+    }
+
+    fn slot_of(&self) -> HashMap<(usize, usize), usize> {
+        self.plan
+            .input_map
+            .iter()
+            .map(|&(r, c, slot)| ((r, c), slot))
+            .collect()
+    }
+
+    fn sched(&self) -> RealSched<'_> {
+        RealSched {
+            n: self.plan.n,
+            pivot_slots: &self.plan.pivot_slots,
+            pivot_ops: &self.plan.pivot_ops,
+            ops: &self.plan.ops,
+            src_slots: &self.plan.src_slots,
+            dst_slots: &self.plan.dst_slots,
+            u_off: &self.u_off,
+            u_col: &self.u_col,
+            u_slot: &self.u_slot,
+            l_off: &self.l_off,
+            l_op: &self.l_op,
+            row_perm: &self.plan.row_perm,
+            col_perm: &self.plan.col_perm,
+        }
+    }
+}
+
+/// The harmonic-block-diagonal GMRES preconditioner.
+#[derive(Clone)]
+struct Preconditioner {
+    tables: LuTables,
+    base_slots: Vec<BaseSlot>,
+}
+
+/// Compiled Harmonic Balance plan for one netlist and [`HbConfig`].
+#[derive(Clone)]
+pub struct HarmonicBalancePlan {
+    cfg: HbConfig,
+    solver: HbLinearSolver,
+    n: usize,
+    n_nodes: usize,
+    h: usize,
+    k: usize,
+    m: usize,
+    n_hb: usize,
+    n_nl_unknowns: usize,
+    omega: Vec<f64>,
+    kernel: RealKernel,
+    w: usize,
+    fft: RealFftPlan,
+    fft_scalar: RealFftPlan,
+    // -- linear -----------------------------------------------------------
+    lin_stamps: Vec<HbLinStamp>,
+    lin_stamps_t: Vec<HbLinStamp>,
+    /// `(value, sign)` per linear stamp.
+    lin_values: Vec<(LinValue, f64)>,
+    n_lin: usize,
+    base_slots: Vec<BaseSlot>,
+    param_lin: Vec<ParamLin>,
+    // -- nonlinear --------------------------------------------------------
+    /// MNA unknowns with a time-domain voltage row (row index = position).
+    nl_nodes: Vec<u32>,
+    inputs: Vec<HbInput>,
+    nl_prog: HbProgram,
+    nl_specs: Vec<NlSpec>,
+    blocks: Vec<HbNlBlock>,
+    derivs: Vec<HbNlDeriv>,
+    // -- sources ----------------------------------------------------------
+    static_sources: Vec<StaticSource>,
+    host_waves: Vec<HostWave>,
+    expr_waves: Vec<ExprWave>,
+    src_inputs: Vec<HbInput>,
+    src_prog: HbProgram,
+    src_n_values: usize,
+    src_partials: Vec<SrcPartial>,
+    // -- adjoint ----------------------------------------------------------
+    n_params: usize,
+    param_names: Vec<String>,
+    param_symbols: Vec<SymbolId>,
+    pt_prog: HbProgram,
+    cur_partials: Vec<CurPartial>,
+    q_partials: Vec<QPartial>,
+    // -- linear algebra ---------------------------------------------------
+    lu: Option<LuTables>,
+    pre: Option<Preconditioner>,
+    dc: Option<NonlinearDcPlan>,
+    /// HB parameter index of every DC-plan parameter, so the warm start sees
+    /// exactly the HB corner vector whatever order the DC plan discovered
+    /// its parameters in.
+    dc_param_map: Vec<u32>,
+}
+
+impl std::fmt::Debug for HarmonicBalancePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarmonicBalancePlan")
+            .field("f0", &self.cfg.f0)
+            .field("harmonics", &self.h)
+            .field("n_samples", &self.m)
+            .field("unknowns", &self.n)
+            .field("spectrum_unknowns", &self.n_hb)
+            .field("solver", &self.solver)
+            .field("kernel", &self.kernel)
+            .field("lanes", &self.w)
+            .field("nonlinear_devices", &self.device_count())
+            .field("nonlinear_charges", &self.charge_count())
+            .field("params", &self.n_params)
+            .field("slots", &self.lu.as_ref().map_or(0, |t| t.plan.n_slots))
+            .field("fill", &self.lu.as_ref().map_or(0, |t| t.plan.fill))
+            .finish()
+    }
+}
+
+// ----------------------------------------------------------------------
+// Small free helpers
+// ----------------------------------------------------------------------
+
+fn hb_env_mode() -> SimdMode {
+    static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| SimdMode::from_env("ZYM_HB_SIMD"))
+}
+
+fn hb_kernel(mode: SimdMode) -> RealKernel {
+    let requested = if mode == SimdMode::Auto {
+        hb_env_mode()
+    } else {
+        mode
+    };
+    let kernel = match requested {
+        SimdMode::Off => RealKernel::Scalar,
+        SimdMode::Auto => dc_simd::auto_kernel(),
+        SimdMode::Avx2 => RealKernel::Avx2,
+        SimdMode::Avx512 => RealKernel::Avx512,
+    };
+    if dc_simd::available(kernel) {
+        kernel
+    } else {
+        RealKernel::Scalar
+    }
+}
+
+#[inline]
+fn lane_mask(real: usize) -> u32 {
+    if real >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << real) - 1
+    }
+}
+
+#[inline]
+fn inf_norm(w: usize, n: usize, v: &[f64]) -> [f64; 8] {
+    let mut out = [0.0f64; 8];
+    for i in 0..n {
+        let base = i * w;
+        for lane in 0..w {
+            out[lane] = out[lane].max(v[base + lane].abs());
+        }
+    }
+    out
+}
+
+#[inline]
+fn lane_sqrt(v: [f64; 8]) -> [f64; 8] {
+    let mut out = [0.0f64; 8];
+    for lane in 0..8 {
+        out[lane] = v[lane].sqrt();
+    }
+    out
+}
+
+#[inline]
+fn resolve_lin(value: LinValue, params: &[f64]) -> f64 {
+    match value {
+        LinValue::Static(v) => v,
+        LinValue::Param { index, inverse } => {
+            let v = params[index as usize];
+            if inverse {
+                1.0 / v
+            } else {
+                v
+            }
+        }
+        LinValue::Pair { a, b, inverse } => {
+            let v = params[a as usize] * params[b as usize];
+            if inverse {
+                1.0 / v
+            } else {
+                v
+            }
+        }
+    }
+}
+
+/// `d(value)/dp` of a hoisted linear stamp, exactly as the DC adjoint
+/// evaluates it (`p`, `1/p`, `p q` or `1/(p q)`).
+#[inline]
+fn param_deriv_factor(deriv: &ParamDeriv, params: &[f64]) -> f64 {
+    let p = params[deriv.param as usize];
+    let v = if deriv.other == u32::MAX {
+        if deriv.inverse {
+            1.0 / p
+        } else {
+            p
+        }
+    } else {
+        let product = p * params[deriv.other as usize];
+        if deriv.inverse {
+            1.0 / product
+        } else {
+            product
+        }
+    };
+    if deriv.inverse {
+        -v / p
+    } else {
+        v / p
+    }
+}
+
+fn param_derivs(value: LinValue) -> Vec<ParamDeriv> {
+    match value {
+        LinValue::Static(_) => Vec::new(),
+        LinValue::Param { index, inverse } => vec![ParamDeriv {
+            param: index,
+            inverse,
+            other: u32::MAX,
+        }],
+        LinValue::Pair { a, b, inverse } => vec![
+            ParamDeriv {
+                param: a,
+                inverse,
+                other: b,
+            },
+            ParamDeriv {
+                param: b,
+                inverse,
+                other: a,
+            },
+        ],
+    }
+}
+
+fn port_voltage(netlist: &NonlinearNetlist, cp: NodeId, cn: NodeId) -> ExprId {
+    if cp == cn {
+        ExprId::ZERO
+    } else {
+        netlist.sub(netlist.node_expr(cp), netlist.node_expr(cn))
+    }
+}
+
+fn output_rows(netlist: &NonlinearNetlist, out_p: NodeId, out_n: NodeId) -> Vec<(u32, f64)> {
+    let mut rows = Vec::new();
+    if let Some(row) = netlist.net().node_unknown(out_p) {
+        rows.push((row as u32, 1.0));
+    }
+    if let Some(row) = netlist.net().node_unknown(out_n) {
+        rows.push((row as u32, -1.0));
+    }
+    rows
+}
+
+fn unknown_of(netlist: &NonlinearNetlist, node: NodeId) -> Option<u32> {
+    netlist.net().node_unknown(node).map(|u| u as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_param(
+    sym: SymbolId,
+    arena: &zym_core::Arena,
+    lookup: &mut HashMap<u32, u32>,
+    names: &mut Vec<String>,
+    symbols: &mut Vec<SymbolId>,
+) {
+    if lookup.contains_key(&sym.0) {
+        return;
+    }
+    let index = names.len() as u32;
+    names.push(arena.symbols.name(sym).to_string());
+    symbols.push(sym);
+    lookup.insert(sym.0, index);
+}
+
+/// Checks that a host-evaluated waveform is periodic with the HB period.
+fn validate_waveform(wave: &Waveform, f0: f64, period: f64) -> Result<(), CircuitError> {
+    let near_integer = |ratio: f64| {
+        ratio.is_finite() && ratio > 0.0 && (ratio - ratio.round()).abs() <= 1e-9 * ratio
+    };
+    match wave {
+        Waveform::Dc(_) => {}
+        Waveform::Sine {
+            freq_hz,
+            t_delay,
+            damping,
+            ..
+        } => {
+            if !freq_hz.is_finite() || *freq_hz <= 0.0 {
+                return Err(CircuitError::Shape(
+                    "harmonic balance SINE frequency must be finite and positive".into(),
+                ));
+            }
+            if *t_delay != 0.0 || *damping != 0.0 {
+                return Err(CircuitError::Unsupported(
+                    "periodic steady state needs an undamped SINE without delay; use a \
+                     Waveform::Expr source for t_delay / damping"
+                        .into(),
+                ));
+            }
+            if !near_integer(freq_hz / f0) {
+                return Err(CircuitError::Unsupported(format!(
+                    "SINE frequency {freq_hz} Hz is not a harmonic of the HB fundamental \
+                     {f0} Hz"
+                )));
+            }
+        }
+        Waveform::Pulse {
+            t_delay,
+            period: pulse_period,
+            ..
+        } => {
+            if *t_delay != 0.0 {
+                return Err(CircuitError::Unsupported(
+                    "periodic steady state needs a PULSE without delay".into(),
+                ));
+            }
+            if !near_integer(period / pulse_period) {
+                return Err(CircuitError::Unsupported(
+                    "PULSE period must be finite, positive and divide the HB period".into(),
+                ));
+            }
+        }
+        Waveform::Pwl(points) => {
+            if points.is_empty() {
+                return Err(CircuitError::Unsupported(
+                    "harmonic balance needs a non-empty PWL source".into(),
+                ));
+            }
+            if points[points.len() - 1].0 < period * (1.0 - 1e-9) {
+                return Err(CircuitError::Unsupported(
+                    "PWL source must span one HB period".into(),
+                ));
+            }
+        }
+        Waveform::Expr { .. } => {}
+    }
+    Ok(())
+}
+
+/// Expands the linear stamps into spectrum-index slot entries.
+fn base_entries(lin_stamps: &[HbLinStamp], k: usize, h: usize, omega: &[f64]) -> Vec<BaseEntry> {
+    let mut out = Vec::new();
+    for stamp in lin_stamps {
+        let (r, c) = (stamp.row as usize, stamp.col as usize);
+        if !stamp.reactive {
+            for j in 0..k {
+                out.push(BaseEntry {
+                    r: r * k + j,
+                    c: c * k + j,
+                    coeff_idx: stamp.coeff_idx,
+                    factor: 1.0,
+                });
+            }
+        } else {
+            for kk in 1..=h {
+                out.push(BaseEntry {
+                    r: r * k + 2 * kk - 1,
+                    c: c * k + 2 * kk,
+                    coeff_idx: stamp.coeff_idx,
+                    factor: omega[kk],
+                });
+                out.push(BaseEntry {
+                    r: r * k + 2 * kk,
+                    c: c * k + 2 * kk - 1,
+                    coeff_idx: stamp.coeff_idx,
+                    factor: -omega[kk],
+                });
+            }
+        }
+    }
+    out
+}
+
+fn resolve_base_slots(
+    entries: &[BaseEntry],
+    slot_of: &HashMap<(usize, usize), usize>,
+    what: &str,
+) -> Result<Vec<BaseSlot>, CircuitError> {
+    entries
+        .iter()
+        .map(|entry| {
+            let slot = slot_of.get(&(entry.r, entry.c)).copied().ok_or_else(|| {
+                CircuitError::Shape(format!(
+                    "harmonic balance {what} stamp ({}, {}) outside compiled pattern",
+                    entry.r, entry.c
+                ))
+            })?;
+            Ok(BaseSlot {
+                slot: slot as u32,
+                coeff_idx: entry.coeff_idx,
+                factor: entry.factor,
+            })
+        })
+        .collect()
+}
+
+/// `R[row] += sign * (spectrum, or `Omega * spectrum` for reactive rows)`.
+#[allow(clippy::too_many_arguments)]
+fn stamp_spectrum(
+    k: usize,
+    w: usize,
+    omega: &[f64],
+    r: &mut [f64],
+    rows: &[(u32, f64)],
+    spec: &[f64],
+    reactive: bool,
+) {
+    for &(row, sign) in rows {
+        let base = row as usize * k * w;
+        if !reactive {
+            for i in 0..k * w {
+                r[base + i] += sign * spec[i];
+            }
+        } else {
+            for kk in 1..=(k - 1) / 2 {
+                let wk = omega[kk];
+                let c = base + (2 * kk - 1) * w;
+                let s = base + 2 * kk * w;
+                for lane in 0..w {
+                    r[c + lane] += sign * wk * spec[2 * kk * w + lane];
+                    r[s + lane] -= sign * wk * spec[(2 * kk - 1) * w + lane];
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates one time-domain programme over all `M` samples of `real` corners.
+///
+/// The programme is batched over the time samples: every call evaluates `w`
+/// consecutive samples of one corner, so `n_pts` always fills the vector lanes
+/// regardless of the corner count. `tout` receives `[output][sample][W]`.
+#[allow(clippy::too_many_arguments)]
+fn eval_time_prog(
+    prog: &HbProgram,
+    kernel: RealKernel,
+    w: usize,
+    m: usize,
+    dt: f64,
+    inputs: &[HbInput],
+    vt: &[f64],
+    n_params: usize,
+    params_pad: &[f64],
+    real: usize,
+    vars: &mut [f64],
+    outs: &mut [f64],
+    var_ptrs: &[*const f64],
+    out_ptrs: &[*mut f64],
+    tout: &mut [f64],
+) -> Result<(), CircuitError> {
+    let n_outs = prog.n_outs();
+    if n_outs == 0 {
+        return Ok(());
+    }
+    for lane in 0..real {
+        let mut g = 0usize;
+        while g < m {
+            let pts = w.min(m - g);
+            for (i, input) in inputs.iter().enumerate() {
+                let base = i * w;
+                match *input {
+                    HbInput::Node(row) => {
+                        let src = row as usize * m * w;
+                        for q in 0..pts {
+                            vars[base + q] = vt[src + (g + q) * w + lane];
+                        }
+                    }
+                    HbInput::Param(p) => {
+                        let v = params_pad[lane * n_params + p as usize];
+                        for q in 0..pts {
+                            vars[base + q] = v;
+                        }
+                    }
+                    HbInput::Time => {
+                        for q in 0..pts {
+                            vars[base + q] = (g + q) as f64 * dt;
+                        }
+                    }
+                }
+            }
+            prog.run(kernel, var_ptrs, out_ptrs, pts)?;
+            for o in 0..n_outs {
+                let dst = o * m * w;
+                let src = o * w;
+                for q in 0..pts {
+                    tout[dst + (g + q) * w + lane] = outs[src + q];
+                }
+            }
+            g += pts;
+        }
+    }
+    Ok(())
+}
+
+/// Rebuilds a JIT pointer table (`count` columns of stride `w`).
+fn set_ptrs(ptrs: &mut Vec<*const f64>, base: *const f64, count: usize, w: usize) {
+    ptrs.clear();
+    ptrs.reserve(count);
+    for i in 0..count {
+        // SAFETY: the caller sized the backing buffer to `count * w` values.
+        ptrs.push(unsafe { base.add(i * w) });
+    }
+}
+
+/// Rebuilds a JIT output pointer table (`count` columns of stride `w`).
+fn set_out_ptrs(ptrs: &mut Vec<*mut f64>, base: *mut f64, count: usize, w: usize) {
+    ptrs.clear();
+    ptrs.reserve(count);
+    for i in 0..count {
+        // SAFETY: the caller sized the backing buffer to `count * w` values.
+        ptrs.push(unsafe { base.add(i * w) });
+    }
+}
+
+#[inline]
+fn givens(a: f64, b: f64) -> (f64, f64) {
+    if b == 0.0 {
+        (1.0, 0.0)
+    } else if a.abs() > b.abs() {
+        let t = b / a;
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        (c, c * t)
+    } else {
+        let t = a / b;
+        let s = 1.0 / (1.0 + t * t).sqrt();
+        (s * t, s)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Per-thread scratch
+// ----------------------------------------------------------------------
+
+/// Reusable per-thread scratch. Grown once per shape, then reused forever.
+#[derive(Default)]
+struct HbWorker {
+    x: AlignedBuf,
+    x_save: AlignedBuf,
+    x_prev: AlignedBuf,
+    r: AlignedBuf,
+    dx: AlignedBuf,
+    lambda: AlignedBuf,
+    rhs_t: AlignedBuf,
+    grad: AlignedBuf,
+    vals: AlignedBuf,
+    rhs: AlignedBuf,
+    x_perm: AlignedBuf,
+    inv: AlignedBuf,
+    tmp: AlignedBuf,
+    template: AlignedBuf,
+    pre_vals: AlignedBuf,
+    pre_rhs: AlignedBuf,
+    pre_xperm: AlignedBuf,
+    pre_inv: AlignedBuf,
+    pre_template: AlignedBuf,
+    b_hat: AlignedBuf,
+    b_dc: AlignedBuf,
+    b_ac: AlignedBuf,
+    lin_coeff: AlignedBuf,
+    params_pad: AlignedBuf,
+    corner_rows: AlignedBuf,
+    x_dc: AlignedBuf,
+    vt: AlignedBuf,
+    dvt: AlignedBuf,
+    tout: AlignedBuf,
+    ptout: AlignedBuf,
+    stout: AlignedBuf,
+    zero: AlignedBuf,
+    sample: AlignedBuf,
+    sample2: AlignedBuf,
+    spec: AlignedBuf,
+    spec2: AlignedBuf,
+    g0: AlignedBuf,
+    gc: AlignedBuf,
+    gs: AlignedBuf,
+    w_nl: AlignedBuf,
+    jit_vars: AlignedBuf,
+    jit_outs: AlignedBuf,
+    src_vars: AlignedBuf,
+    src_outs: AlignedBuf,
+    pt_vars: AlignedBuf,
+    pt_outs: AlignedBuf,
+    var_ptrs: Vec<*const f64>,
+    out_ptrs: Vec<*mut f64>,
+    src_var_ptrs: Vec<*const f64>,
+    src_out_ptrs: Vec<*mut f64>,
+    pt_var_ptrs: Vec<*const f64>,
+    pt_out_ptrs: Vec<*mut f64>,
+    // -- GMRES ------------------------------------------------------------
+    gm_v: AlignedBuf,
+    gm_h: AlignedBuf,
+    gm_cs: AlignedBuf,
+    gm_sn: AlignedBuf,
+    gm_g: AlignedBuf,
+    gm_y: AlignedBuf,
+    gm_z: AlignedBuf,
+    gm_w: AlignedBuf,
+    gm_r: AlignedBuf,
+    gm_u: AlignedBuf,
+    // -- lane scratch -----------------------------------------------------
+    la: AlignedBuf,
+    lb: AlignedBuf,
+    dc_iters: Vec<usize>,
+    dc_res: Vec<f64>,
+    dc_conv: Vec<bool>,
+}
+
+#[derive(Default)]
+struct StatusBufs {
+    iterations: Vec<usize>,
+    residuals: Vec<f64>,
+    converged: Vec<bool>,
+}
+
+thread_local! {
+    static HB_WORKER: std::cell::RefCell<HbWorker> =
+        std::cell::RefCell::new(HbWorker::default());
+    static HB_STATUS: std::cell::RefCell<StatusBufs> =
+        std::cell::RefCell::new(StatusBufs::default());
+}
+
+fn with_worker<R>(f: impl FnOnce(&mut HbWorker) -> R) -> R {
+    HB_WORKER.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// Raw pointer that may be shared with the worker pool (each block owns a
+/// disjoint range of the target arrays).
+struct SendPtr<T>(*mut T);
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
+impl<T> SendPtr<T> {
+    /// `self` advanced by `offset` elements.
+    fn offset(self, offset: usize) -> Self {
+        // SAFETY: callers only ever offset into the disjoint range they own.
+        unsafe { Self(self.0.add(offset)) }
+    }
+}
+// SAFETY: every task writes a disjoint corner range.
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+struct NewtonOutcome {
+    iterations: [usize; 8],
+    residuals: [f64; 8],
+    converged: u32,
+    bad: u32,
+}
+
+/// How the Newton iteration of one block is initialized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HbStart {
+    Zero,
+    DcOp,
+    Warm,
+}
+
+/// Buffers touched by the matrix-free Jacobian products.
+struct TimeCtx<'a> {
+    dvt: &'a mut AlignedBuf,
+    sample: &'a mut AlignedBuf,
+    sample2: &'a mut AlignedBuf,
+    spec: &'a mut AlignedBuf,
+    spec2: &'a mut AlignedBuf,
+    w_nl: &'a mut AlignedBuf,
+    tout: &'a AlignedBuf,
+    zero: &'a AlignedBuf,
+}
+
+// ----------------------------------------------------------------------
+// Compilation
+// ----------------------------------------------------------------------
+
+/// Registers `(row, col)` as a dense nonlinear port block and returns its index.
+#[allow(clippy::too_many_arguments)]
+fn register_block(
+    row: u32,
+    col: u32,
+    k: usize,
+    blocks: &mut Vec<HbNlBlock>,
+    block_of: &mut HashMap<(u32, u32), usize>,
+    pattern: &mut [BTreeSet<usize>],
+    unknowns: &mut BTreeSet<u32>,
+) -> usize {
+    unknowns.insert(row);
+    unknowns.insert(col);
+    if let Some(&index) = block_of.get(&(row, col)) {
+        return index;
+    }
+    for i in 0..k {
+        for j in 0..k {
+            pattern[row as usize * k + i].insert(col as usize * k + j);
+        }
+    }
+    let index = blocks.len();
+    block_of.insert((row, col), index);
+    blocks.push(HbNlBlock {
+        row,
+        col,
+        slots: Vec::new(),
+        pre_diag: Vec::new(),
+        pre_cs: Vec::new(),
+        pre_sc: Vec::new(),
+        cur_targets: Vec::new(),
+        q_targets: Vec::new(),
+    });
+    index
+}
+
+/// Interns a float (exactly rational when representable, else a `Float` leaf).
+fn number_expr(arena: &zym_core::Arena, value: f64) -> ExprId {
+    if value.is_finite() {
+        if let Some((num, den)) = crate::netlist::rationalize_f64(value) {
+            if num.abs() <= i64::MAX as i128 && den > 0 && den <= i64::MAX as i128 {
+                let approx = num as f64 / den as f64;
+                if (approx - value).abs() <= value.abs().max(1e-300) * 1e-15 {
+                    return arena.rat(RegionKind::Base, num as i64, den as i64);
+                }
+            }
+        }
+    }
+    arena.intern_ext(
+        RegionKind::Base,
+        zym_core::ExtNode::with_aux_u64(zym_core::ExtKind::Float, 0, value.to_bits()),
+        &[],
+    )
+}
+
+impl HarmonicBalancePlan {
+    /// Compiles the plan for `netlist`.
+    pub fn compile(netlist: &NonlinearNetlist, config: &HbConfig) -> Result<Self, CircuitError> {
+        let n = netlist.unknowns();
+        if n == 0 {
+            return Err(CircuitError::Empty);
+        }
+        if !config.f0.is_finite() || config.f0 <= 0.0 {
+            return Err(CircuitError::Shape(
+                "harmonic balance fundamental frequency must be finite and positive".into(),
+            ));
+        }
+        if config.harmonics == 0 {
+            return Err(CircuitError::Shape(
+                "harmonic balance needs at least one harmonic".into(),
+            ));
+        }
+        if config.max_iters == 0 || config.gmres_max_iters == 0 {
+            return Err(CircuitError::Shape(
+                "harmonic balance iteration limits must be positive".into(),
+            ));
+        }
+        if !(config.abs_tol_i >= 0.0)
+            || !(config.gmres_tol > 0.0)
+            || !(config.max_step_v > 0.0)
+            || !(config.gmin >= 0.0)
+        {
+            return Err(CircuitError::Shape(
+                "harmonic balance tolerances are invalid".into(),
+            ));
+        }
+        let h = config.harmonics;
+        let k = 2 * h + 1;
+        let n_hb = n * k;
+        let n_nodes = netlist.nodes() as usize - 1;
+        let fft = RealFftPlan::new(h, config.n_samples, config.simd)?;
+        let m = fft.num_samples();
+        let kernel = hb_kernel(config.simd);
+        let w = kernel.width();
+        let fft_scalar = RealFftPlan::new(h, Some(m), SimdMode::Off)?;
+        let omega: Vec<f64> = (0..=h)
+            .map(|kk| std::f64::consts::TAU * kk as f64 * config.f0)
+            .collect();
+        let period = 1.0 / config.f0;
+
+        // -- linear stamps --------------------------------------------------
+        // Every linear slot is expanded into spectrum space below, so the
+        // stamp passes run with a no-op pattern closure. That keeps a
+        // structurally zero diagonal (an open capacitor at DC, an inductor's
+        // `s L` branch entry) out of the LU pattern.
+        let elements = netlist.net().elements();
+        let mut skip_rhs = vec![false; elements.len()];
+        for &(element_index, _) in netlist.waveforms() {
+            if element_index < skip_rhs.len() {
+                skip_rhs[element_index] = true;
+            }
+        }
+        let mut pattern: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_hb];
+        let mut linear: Vec<LinearStamp> = Vec::new();
+        let mut rhs_stamps: Vec<RhsStamp> = Vec::new();
+        let mut reactive = ReactiveStamps::default();
+        {
+            let mut no_pattern = |_row: usize, _col: usize| {};
+            compile_linear_stamps(
+                netlist,
+                &mut linear,
+                &mut rhs_stamps,
+                None,
+                &skip_rhs,
+                &mut no_pattern,
+            )?;
+            compile_linear_stamps(
+                netlist,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(&mut reactive),
+                &skip_rhs,
+                &mut no_pattern,
+            )?;
+        }
+        let mut lin_stamps: Vec<HbLinStamp> = Vec::new();
+        let mut lin_values: Vec<(LinValue, f64)> = Vec::new();
+        {
+            let mut push_lin = |row: u32, col: u32, value: LinValue, sign: f64, reactive: bool| {
+                lin_stamps.push(HbLinStamp {
+                    row,
+                    col,
+                    coeff_idx: lin_values.len() as u32,
+                    reactive,
+                });
+                lin_values.push((value, sign));
+            };
+            for stamp in &linear {
+                push_lin(stamp.row, stamp.col, stamp.value, stamp.sign, false);
+            }
+            for cap in &reactive.caps {
+                for term in cap.terms.iter().take(cap.n_terms as usize) {
+                    let (row, col, sign) = *term;
+                    if (row as usize) < n && (col as usize) < n {
+                        push_lin(row, col, cap.value, sign, true);
+                    }
+                }
+            }
+            for ind in &reactive.inductors {
+                // Branch equation `V_p - V_n - L di/dt = 0`: `M(b, b) = -L`.
+                if (ind.diag_row as usize) < n {
+                    push_lin(ind.diag_row, ind.diag_row, ind.value, -1.0, true);
+                }
+            }
+            // A zero `gmin` stays out of the pattern altogether: a
+            // structurally present but numerically zero diagonal could be
+            // picked as a pivot by the symbolic ordering.
+            if config.gmin > 0.0 {
+                for u in 0..n_nodes {
+                    push_lin(
+                        u as u32,
+                        u as u32,
+                        LinValue::Static(config.gmin),
+                        1.0,
+                        false,
+                    );
+                }
+            }
+        }
+        let n_lin = lin_values.len();
+        let lin_stamps_t: Vec<HbLinStamp> = lin_stamps
+            .iter()
+            .map(|stamp| HbLinStamp {
+                row: stamp.col,
+                col: stamp.row,
+                coeff_idx: stamp.coeff_idx + n_lin as u32,
+                reactive: stamp.reactive,
+            })
+            .collect();
+        let param_lin: Vec<ParamLin> = lin_stamps
+            .iter()
+            .zip(lin_values.iter())
+            .filter_map(|(stamp, &(value, sign))| {
+                let derivs = param_derivs(value);
+                if derivs.is_empty() {
+                    None
+                } else {
+                    Some(ParamLin {
+                        row: stamp.row,
+                        col: stamp.col,
+                        reactive: stamp.reactive,
+                        sign,
+                        derivs,
+                    })
+                }
+            })
+            .collect();
+        let entries = base_entries(&lin_stamps, k, h, &omega);
+        for entry in &entries {
+            pattern[entry.r].insert(entry.c);
+        }
+
+        // -- nonlinear ports and time-domain node rows ----------------------
+        let arena = netlist.arena();
+        let raw_sources: Vec<(ExprId, &[(NodeId, NodeId)], NodeId, NodeId, bool)> = netlist
+            .devices()
+            .iter()
+            .map(|d| (d.current, d.ports.as_slice(), d.out_p, d.out_n, false))
+            .chain(
+                netlist
+                    .charges()
+                    .iter()
+                    .map(|q| (q.charge, q.ports.as_slice(), q.out_p, q.out_n, true)),
+            )
+            .collect();
+        let mut node_ids: BTreeSet<u32> = BTreeSet::new();
+        for &(source, ports, ..) in &raw_sources {
+            for &(cp, cn) in ports {
+                if cp != GND {
+                    node_ids.insert(cp.0);
+                }
+                if cn != GND {
+                    node_ids.insert(cn.0);
+                }
+            }
+            for sym in zym_rules::free_symbols(arena, source) {
+                if let Some(node) = arena
+                    .symbols
+                    .name(sym)
+                    .strip_prefix(NODE_SYM_PREFIX)
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    if netlist.net().node_unknown(NodeId(node)).is_some() {
+                        node_ids.insert(node);
+                    }
+                }
+            }
+        }
+        let node_ids: Vec<u32> = node_ids
+            .into_iter()
+            .filter(|&id| netlist.net().node_unknown(NodeId(id)).is_some())
+            .collect();
+        let mut node_row = vec![u32::MAX; netlist.nodes() as usize];
+        let mut nl_nodes: Vec<u32> = Vec::with_capacity(node_ids.len());
+        let mut input_symbols: Vec<SymbolId> = Vec::new();
+        let mut inputs: Vec<HbInput> = Vec::new();
+        for (row, &id) in node_ids.iter().enumerate() {
+            node_row[id as usize] = row as u32;
+            nl_nodes.push(netlist.net().node_unknown(NodeId(id)).unwrap() as u32);
+            input_symbols.push(netlist.node_symbol(NodeId(id)));
+            inputs.push(HbInput::Node(row as u32));
+        }
+
+        // -- parameters (netlist order first, then first use in the outputs,
+        //    exactly like the DC plan so its corner layout stays a prefix) --
+        let mut param_names = netlist.param_names().to_vec();
+        let mut param_symbols = netlist.param_symbols().to_vec();
+        let mut param_lookup: HashMap<u32, u32> = param_symbols
+            .iter()
+            .enumerate()
+            .map(|(index, &sym)| (sym.0, index as u32))
+            .collect();
+
+        // -- fused nonlinear programme --------------------------------------
+        let mut outputs: Vec<ExprId> = Vec::new();
+        let mut nl_specs: Vec<NlSpec> = Vec::new();
+        let mut derivs: Vec<HbNlDeriv> = Vec::new();
+        let mut blocks: Vec<HbNlBlock> = Vec::new();
+        let mut block_of: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut nl_unknowns: BTreeSet<u32> = BTreeSet::new();
+        for &(source, ports, out_p, out_n, reactive) in &raw_sources {
+            let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(ports.len());
+            for &(cp, cn) in ports {
+                pairs.push((
+                    netlist.port_symbol(pairs.len()),
+                    port_voltage(netlist, cp, cn),
+                ));
+            }
+            let value = zym_rules::simplify_fast(arena, zym_rules::subs(arena, source, &pairs));
+            let value_out = outputs.len() as u32;
+            outputs.push(value);
+            let rows = output_rows(netlist, out_p, out_n);
+            let mut spec_ports: Vec<NlPort> = Vec::new();
+            for (j, &(cp, cn)) in ports.iter().enumerate() {
+                let raw = zym_rules::diff(arena, source, netlist.port_symbol(j));
+                let raw = zym_rules::simplify_fast(arena, raw);
+                let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                let out_idx = outputs.len() as u32;
+                outputs.push(deriv);
+                let mut targets: Vec<(u32, f64)> = Vec::new();
+                let rows_of = [
+                    (unknown_of(netlist, out_p), 1.0),
+                    (unknown_of(netlist, out_n), -1.0),
+                ];
+                let cols_of = [
+                    (unknown_of(netlist, cp), 1.0),
+                    (unknown_of(netlist, cn), -1.0),
+                ];
+                for (row, row_sign) in rows_of {
+                    let Some(row) = row else { continue };
+                    for (col, col_sign) in cols_of {
+                        let Some(col) = col else { continue };
+                        let index = register_block(
+                            row,
+                            col,
+                            k,
+                            &mut blocks,
+                            &mut block_of,
+                            &mut pattern,
+                            &mut nl_unknowns,
+                        );
+                        let sign = row_sign * col_sign;
+                        targets.push((index as u32, sign));
+                        let tag = (derivs.len() as u32, sign);
+                        if reactive {
+                            blocks[index].q_targets.push(tag);
+                        } else {
+                            blocks[index].cur_targets.push(tag);
+                        }
+                    }
+                }
+                let deriv_index = derivs.len() as u32;
+                derivs.push(HbNlDeriv {
+                    out_idx,
+                    targets,
+                    reactive,
+                });
+                let row_of = |node: NodeId| -> Option<u32> {
+                    let row = node_row[node.0 as usize];
+                    (row != u32::MAX).then_some(row)
+                };
+                spec_ports.push(NlPort {
+                    deriv: deriv_index,
+                    cp_row: row_of(cp),
+                    cn_row: row_of(cn),
+                    cp_unk: unknown_of(netlist, cp),
+                    cn_unk: unknown_of(netlist, cn),
+                });
+            }
+            nl_specs.push(NlSpec {
+                value_out,
+                rows,
+                ports: spec_ports,
+                reactive,
+            });
+        }
+        for out in &outputs {
+            for sym in zym_rules::free_symbols(arena, *out) {
+                if arena.symbols.name(sym).starts_with(NODE_SYM_PREFIX) {
+                    continue;
+                }
+                register_param(
+                    sym,
+                    arena,
+                    &mut param_lookup,
+                    &mut param_names,
+                    &mut param_symbols,
+                );
+            }
+        }
+
+        // -- sources ---------------------------------------------------------
+        let static_sources: Vec<StaticSource> = rhs_stamps
+            .iter()
+            .map(|stamp| StaticSource {
+                row: stamp.row,
+                value: stamp.value,
+                sign: stamp.sign,
+            })
+            .collect();
+        let mut host_waves: Vec<HostWave> = Vec::new();
+        let mut expr_waves: Vec<ExprWave> = Vec::new();
+        let mut src_outputs: Vec<ExprId> = Vec::new();
+        let mut time_syms: Vec<SymbolId> = Vec::new();
+        for &(element_index, ref waveform) in netlist.waveforms() {
+            let Some(element) = elements.get(element_index) else {
+                return Err(CircuitError::Shape(format!(
+                    "waveform attached to missing element {element_index}"
+                )));
+            };
+            let rows = match element {
+                Element::Vsrc { branch, .. } => {
+                    vec![(netlist.net().branch_unknown(*branch) as u32, 1.0)]
+                }
+                Element::Isrc { p, n: neg, .. } => {
+                    let mut rows = Vec::new();
+                    if let Some(i) = netlist.net().node_unknown(*p) {
+                        rows.push((i as u32, 1.0));
+                    }
+                    if let Some(i) = netlist.net().node_unknown(*neg) {
+                        rows.push((i as u32, -1.0));
+                    }
+                    rows
+                }
+                _ => {
+                    return Err(CircuitError::Unsupported(
+                        "waveforms are only supported on Vsrc / Isrc elements".into(),
+                    ))
+                }
+            };
+            match waveform {
+                Waveform::Expr { expr, time_sym } => {
+                    if !time_syms.contains(time_sym) {
+                        time_syms.push(*time_sym);
+                    }
+                    for sym in zym_rules::free_symbols(arena, *expr) {
+                        if time_syms.contains(&sym) {
+                            continue;
+                        }
+                        register_param(
+                            sym,
+                            arena,
+                            &mut param_lookup,
+                            &mut param_names,
+                            &mut param_symbols,
+                        );
+                    }
+                    let value_out = src_outputs.len() as u32;
+                    src_outputs.push(*expr);
+                    expr_waves.push(ExprWave { value_out, rows });
+                }
+                other => {
+                    validate_waveform(other, config.f0, period)?;
+                    host_waves.push(HostWave {
+                        waveform: other.clone(),
+                        rows,
+                    });
+                }
+            }
+        }
+
+        // -- programmes ------------------------------------------------------
+        let n_params = param_symbols.len();
+        for (index, &sym) in param_symbols.iter().enumerate() {
+            input_symbols.push(sym);
+            inputs.push(HbInput::Param(index as u32));
+        }
+        let nl_prog = HbProgram::compile(arena, &outputs, &input_symbols, "nonlinear")?;
+
+        let src_n_values = src_outputs.len();
+        let value_exprs: Vec<ExprId> = src_outputs.clone();
+        let mut src_partials: Vec<SrcPartial> = Vec::new();
+        for (wi, &expr) in value_exprs.iter().enumerate() {
+            for (param, raw) in crate::adjoint::param_partials(arena, expr, &param_symbols) {
+                let out_idx = src_outputs.len() as u32;
+                src_outputs.push(raw);
+                src_partials.push(SrcPartial {
+                    param,
+                    out_idx,
+                    wave: wi as u32,
+                });
+            }
+        }
+        let mut src_input_symbols: Vec<SymbolId> = param_symbols.clone();
+        let mut src_inputs: Vec<HbInput> = (0..n_params as u32).map(HbInput::Param).collect();
+        for &time in &time_syms {
+            src_input_symbols.push(time);
+            src_inputs.push(HbInput::Time);
+        }
+        let src_prog = HbProgram::compile(arena, &src_outputs, &src_input_symbols, "source")?;
+
+        let mut partial_outputs: Vec<ExprId> = Vec::new();
+        let mut cur_partials: Vec<CurPartial> = Vec::new();
+        let mut q_partials: Vec<QPartial> = Vec::new();
+        for (si, &(source, ports, .., reactive)) in raw_sources.iter().enumerate() {
+            let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(ports.len());
+            for &(cp, cn) in ports {
+                pairs.push((
+                    netlist.port_symbol(pairs.len()),
+                    port_voltage(netlist, cp, cn),
+                ));
+            }
+            for (param, raw) in crate::adjoint::param_partials(arena, source, &param_symbols) {
+                let substituted =
+                    zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                if substituted == ExprId::ZERO {
+                    continue;
+                }
+                let out_idx = partial_outputs.len() as u32;
+                partial_outputs.push(substituted);
+                if reactive {
+                    q_partials.push(QPartial {
+                        param,
+                        out_idx,
+                        spec: si as u32,
+                    });
+                } else {
+                    cur_partials.push(CurPartial {
+                        param,
+                        out_idx,
+                        spec: si as u32,
+                    });
+                }
+            }
+        }
+        let pt_prog =
+            HbProgram::compile(arena, &partial_outputs, &input_symbols, "parameter partial")?;
+
+        // -- linear algebra --------------------------------------------------
+        let solver = match config.linear_solver {
+            HbLinearSolver::Auto => {
+                if nl_unknowns.len() * k <= AUTO_DIRECT_LIMIT {
+                    HbLinearSolver::DirectSparse
+                } else {
+                    HbLinearSolver::Gmres
+                }
+            }
+            other => other,
+        };
+        let (lu, pre, base_slots) = match solver {
+            HbLinearSolver::DirectSparse => {
+                let tables = LuTables::compile(&pattern)?;
+                let slot_of = tables.slot_of();
+                let base_slots = resolve_base_slots(&entries, &slot_of, "Jacobian")?;
+                for block in &mut blocks {
+                    let (row, col) = (block.row as usize * k, block.col as usize * k);
+                    let mut slots = Vec::with_capacity(k * k);
+                    for i in 0..k {
+                        for j in 0..k {
+                            let slot =
+                                slot_of.get(&(row + i, col + j)).copied().ok_or_else(|| {
+                                    CircuitError::Shape(
+                                        "harmonic balance nonlinear block outside compiled pattern"
+                                            .into(),
+                                    )
+                                })?;
+                            slots.push(slot as u32);
+                        }
+                    }
+                    block.slots = slots;
+                }
+                (Some(tables), None, base_slots)
+            }
+            HbLinearSolver::Gmres => {
+                let mut pre_pattern: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_hb];
+                for entry in &entries {
+                    pre_pattern[entry.r].insert(entry.c);
+                }
+                for block in &blocks {
+                    let (row, col) = (block.row as usize * k, block.col as usize * k);
+                    for j in 0..k {
+                        pre_pattern[row + j].insert(col + j);
+                    }
+                    for kk in 1..=h {
+                        pre_pattern[row + 2 * kk - 1].insert(col + 2 * kk);
+                        pre_pattern[row + 2 * kk].insert(col + 2 * kk - 1);
+                    }
+                }
+                let tables = LuTables::compile(&pre_pattern)?;
+                let slot_of = tables.slot_of();
+                let base_slots = resolve_base_slots(&entries, &slot_of, "preconditioner")?;
+                for block in &mut blocks {
+                    let (row, col) = (block.row as usize * k, block.col as usize * k);
+                    let pick = |r: usize, c: usize| -> Result<u32, CircuitError> {
+                        slot_of
+                            .get(&(r, c))
+                            .copied()
+                            .map(|slot| slot as u32)
+                            .ok_or_else(|| {
+                                CircuitError::Shape(
+                                    "harmonic balance preconditioner block outside compiled \
+                                     pattern"
+                                        .into(),
+                                )
+                            })
+                    };
+                    block.pre_diag = (0..k)
+                        .map(|j| pick(row + j, col + j))
+                        .collect::<Result<_, _>>()?;
+                    block.pre_cs = (1..=h)
+                        .map(|kk| pick(row + 2 * kk - 1, col + 2 * kk))
+                        .collect::<Result<_, _>>()?;
+                    block.pre_sc = (1..=h)
+                        .map(|kk| pick(row + 2 * kk, col + 2 * kk - 1))
+                        .collect::<Result<_, _>>()?;
+                }
+                (
+                    None,
+                    Some(Preconditioner { tables, base_slots }),
+                    Vec::new(),
+                )
+            }
+            HbLinearSolver::Auto => unreachable!("resolved above"),
+        };
+
+        let (dc, dc_param_map) = if config.dc_warm_start {
+            match NonlinearDcPlan::compile(netlist) {
+                Ok(dc) => {
+                    let map: Option<Vec<u32>> = dc
+                        .param_symbols()
+                        .iter()
+                        .map(|sym| param_lookup.get(&sym.0).copied())
+                        .collect();
+                    match map {
+                        Some(map) => (Some(dc), map),
+                        None => (None, Vec::new()),
+                    }
+                }
+                Err(_) => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
+        };
+
+        Ok(Self {
+            cfg: config.clone(),
+            solver,
+            n,
+            n_nodes,
+            h,
+            k,
+            m,
+            n_hb,
+            n_nl_unknowns: nl_unknowns.len(),
+            omega,
+            kernel,
+            w,
+            fft,
+            fft_scalar,
+            lin_stamps,
+            lin_stamps_t,
+            lin_values,
+            n_lin,
+            base_slots,
+            param_lin,
+            nl_nodes,
+            inputs,
+            nl_prog,
+            nl_specs,
+            blocks,
+            derivs,
+            static_sources,
+            host_waves,
+            expr_waves,
+            src_inputs,
+            src_prog,
+            src_n_values,
+            src_partials,
+            n_params,
+            param_names,
+            param_symbols,
+            pt_prog,
+            cur_partials,
+            q_partials,
+            lu,
+            pre,
+            dc,
+            dc_param_map,
+        })
+    }
+}
+
+// ----------------------------------------------------------------------
+// Introspection and RF metrics
+// ----------------------------------------------------------------------
+
+/// `(cos, sin)` coefficients of one harmonic of one probe in a dense spectrum.
+///
+/// Layout: `spectrum[(probe_idx * spectrum_len) + j]`, `j = 0` the DC value and
+/// `j = 2k - 1 / 2k` the cosine / sine coefficients of harmonic `k`.
+#[inline]
+fn harmonic_coeffs(
+    spectrum: &[f64],
+    spectrum_len: usize,
+    probe_idx: usize,
+    harmonic: usize,
+) -> (f64, f64) {
+    assert!(
+        spectrum_len >= 1 && spectrum_len % 2 == 1,
+        "spectrum length must be 2H + 1"
+    );
+    assert!(
+        harmonic * 2 < spectrum_len,
+        "harmonic {harmonic} exceeds the {} retained harmonics",
+        (spectrum_len - 1) / 2
+    );
+    assert!(
+        (probe_idx + 1) * spectrum_len <= spectrum.len(),
+        "probe {probe_idx} is outside the {}-value spectrum",
+        spectrum.len()
+    );
+    let base = probe_idx * spectrum_len;
+    if harmonic == 0 {
+        (spectrum[base], 0.0)
+    } else {
+        (
+            spectrum[base + 2 * harmonic - 1],
+            spectrum[base + 2 * harmonic],
+        )
+    }
+}
+
+/// Magnitude and phase (radians) of harmonic `harmonic` of probe `probe_idx`.
+///
+/// The phasor is `V = c_k - j s_k` (the [`crate::SparseAcPlan`] convention), so
+/// the phase is `atan2(-s_k, c_k)`; the DC level is reported with phase `0`.
+pub fn harmonic_mag_phase(
+    spectrum: &[f64],
+    spectrum_len: usize,
+    probe_idx: usize,
+    harmonic: usize,
+) -> (f64, f64) {
+    let (c, s) = harmonic_coeffs(spectrum, spectrum_len, probe_idx, harmonic);
+    if harmonic == 0 {
+        return (c.abs(), 0.0);
+    }
+    (c.hypot(s), (-s).atan2(c))
+}
+
+/// Harmonic magnitude in dBm across `r_load` ohms (`P = |V|^2 / (2 R)`).
+pub fn harmonic_dbm(
+    spectrum: &[f64],
+    spectrum_len: usize,
+    probe_idx: usize,
+    harmonic: usize,
+    r_load: f64,
+) -> f64 {
+    let (magnitude, _) = harmonic_mag_phase(spectrum, spectrum_len, probe_idx, harmonic);
+    10.0 * (magnitude * magnitude / (2.0 * r_load) / 1e-3).log10()
+}
+
+/// Total harmonic distortion `sqrt(sum_{k>=2} |V_k|^2) / |V_1|` of one probe.
+pub fn thd(spectrum: &[f64], spectrum_len: usize, probe_idx: usize) -> f64 {
+    let (c, s) = harmonic_coeffs(spectrum, spectrum_len, probe_idx, 1);
+    let fundamental = c.hypot(s);
+    let mut power = 0.0;
+    for harmonic in 2..=(spectrum_len - 1) / 2 {
+        let (c, s) = harmonic_coeffs(spectrum, spectrum_len, probe_idx, harmonic);
+        power += c * c + s * s;
+    }
+    if fundamental == 0.0 {
+        return f64::NAN;
+    }
+    power.sqrt() / fundamental
+}
+
+impl HarmonicBalancePlan {
+    /// The configuration this plan was compiled with.
+    pub fn config(&self) -> &HbConfig {
+        &self.cfg
+    }
+
+    /// Number of MNA unknowns `N` (the DC / transient unknown count).
+    pub fn unknowns(&self) -> usize {
+        self.n
+    }
+
+    /// Real coefficients per unknown, `K = 2H + 1`.
+    pub fn spectrum_len(&self) -> usize {
+        self.k
+    }
+
+    /// Retained harmonics `H`.
+    pub fn num_harmonics(&self) -> usize {
+        self.h
+    }
+
+    /// Time samples per period `M`.
+    pub fn num_samples(&self) -> usize {
+        self.m
+    }
+
+    /// Fundamental frequency in Hz.
+    pub fn fundamental(&self) -> f64 {
+        self.cfg.f0
+    }
+
+    /// Values per corner in a solution: `N * K`.
+    pub fn solution_len(&self) -> usize {
+        self.n_hb
+    }
+
+    /// MNA unknowns touched by a nonlinear port.
+    pub fn nonlinear_unknowns(&self) -> usize {
+        self.n_nl_unknowns
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.n_params
+    }
+
+    pub fn param_names(&self) -> &[String] {
+        &self.param_names
+    }
+
+    pub fn param_name(&self, index: usize) -> Option<&str> {
+        self.param_names.get(index).map(String::as_str)
+    }
+
+    /// Symbol of parameter `index`.
+    pub fn param_symbol(&self, index: usize) -> Option<SymbolId> {
+        self.param_symbols.get(index).copied()
+    }
+
+    /// Every parameter symbol, in corner order.
+    pub fn param_symbols(&self) -> &[SymbolId] {
+        &self.param_symbols
+    }
+
+    /// The resolved linear solver (`Auto` is decided at compile time).
+    pub fn linear_solver(&self) -> HbLinearSolver {
+        self.solver
+    }
+
+    /// Lockstep lane width `W` of the compiled backend.
+    pub fn lanes(&self) -> usize {
+        self.w
+    }
+
+    /// True when Newton runs the matrix-free solver.
+    pub fn is_matrix_free(&self) -> bool {
+        self.lu.is_none()
+    }
+
+    /// Values per corner: `spectrum_len() * unknowns()`.
+    pub fn values_per_corner(&self) -> usize {
+        self.n_hb
+    }
+
+    pub fn slots(&self) -> usize {
+        self.lu.as_ref().map_or(0, |t| t.plan.n_slots)
+    }
+
+    pub fn fill(&self) -> usize {
+        self.lu.as_ref().map_or(0, |t| t.plan.fill)
+    }
+
+    /// The compiled Jacobian `SparseLuPlan` (`DirectSparse` only).
+    pub fn sparse_plan(&self) -> Option<&SparseLuPlan> {
+        self.lu.as_ref().map(|t| &t.plan)
+    }
+
+    /// The compiled harmonic-block-diagonal preconditioner plan (`Gmres` only).
+    pub fn preconditioner_plan(&self) -> Option<&SparseLuPlan> {
+        self.pre.as_ref().map(|p| &p.tables.plan)
+    }
+
+    /// The fused forward programme (`[I_nl, dI_nl/dv, Q_nl, dQ_nl/dv]`).
+    pub fn program(&self) -> &FlatProgram {
+        &self.nl_prog.program
+    }
+
+    /// The fused parameter-partial programme (`[dI_nl/dp, dQ_nl/dp]`).
+    pub fn partial_program(&self) -> &FlatProgram {
+        &self.pt_prog.program
+    }
+
+    /// The symbolic source programme (`[b(t), db/dp(t)]`).
+    pub fn source_program(&self) -> &FlatProgram {
+        &self.src_prog.program
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.nl_specs.iter().filter(|spec| !spec.reactive).count()
+    }
+
+    pub fn charge_count(&self) -> usize {
+        self.nl_specs.iter().filter(|spec| spec.reactive).count()
+    }
+
+    /// Fused forward programme outputs.
+    pub fn output_count(&self) -> usize {
+        self.nl_prog.n_outs()
+    }
+
+    pub fn waveform_count(&self) -> usize {
+        self.host_waves.len() + self.expr_waves.len()
+    }
+
+    /// Dense nonlinear `K x K` port blocks of the Jacobian.
+    pub fn nonlinear_block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Sample spacing `1 / (M f0)` in seconds.
+    pub fn time_step(&self) -> f64 {
+        1.0 / (self.m as f64 * self.cfg.f0)
+    }
+
+    /// Writes the `M` sample times `m / (M f0)` of one period into `out`.
+    pub fn sample_times_into(&self, out: &mut [f64]) {
+        let dt = self.time_step();
+        for (s, slot) in out.iter_mut().enumerate().take(self.m) {
+            *slot = s as f64 * dt;
+        }
+    }
+
+    /// Magnitude and phase (radians) of harmonic `harmonic` of probe `probe_idx`.
+    pub fn harmonic_mag_phase(
+        &self,
+        spectrum: &[f64],
+        probe_idx: usize,
+        harmonic: usize,
+    ) -> (f64, f64) {
+        harmonic_mag_phase(spectrum, self.k, probe_idx, harmonic)
+    }
+
+    /// Harmonic magnitude in dBm across `r_load` ohms.
+    pub fn harmonic_dbm(
+        &self,
+        spectrum: &[f64],
+        probe_idx: usize,
+        harmonic: usize,
+        r_load: f64,
+    ) -> f64 {
+        harmonic_dbm(spectrum, self.k, probe_idx, harmonic, r_load)
+    }
+
+    /// Total harmonic distortion of probe `probe_idx`.
+    pub fn thd(&self, spectrum: &[f64], probe_idx: usize) -> f64 {
+        thd(spectrum, self.k, probe_idx)
+    }
+
+    /// Reconstructs one period of probe `probe_idx` into `out_time` (`M` values).
+    pub fn reconstruct_waveform_into(
+        &self,
+        spectrum: &[f64],
+        probe_idx: usize,
+        out_time: &mut [f64],
+    ) {
+        assert!(
+            (probe_idx + 1) * self.k <= spectrum.len(),
+            "probe {probe_idx} is outside the spectrum"
+        );
+        assert!(out_time.len() >= self.m, "waveform buffer is too short");
+        let src = &spectrum[probe_idx * self.k..][..self.k];
+        self.fft_scalar.idft_to_time(src, &mut out_time[..self.m]);
+    }
+
+    /// Writes the discrete Harmonic Balance residual `R(X; p)` of one spectrum
+    /// into `out` (`N * K` values), evaluated on the exact scalar path.
+    pub fn residual_into(
+        &self,
+        spectrum: &[f64],
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if spectrum.len() < self.n_hb {
+            return Err(CircuitError::Shape(
+                "HB spectrum buffer is too short".into(),
+            ));
+        }
+        if params.len() < self.n_params {
+            return Err(CircuitError::Shape(format!(
+                "expected {} parameter values, got {}",
+                self.n_params,
+                params.len()
+            )));
+        }
+        if out.len() < self.n_hb {
+            return Err(CircuitError::Shape(
+                "HB residual buffer is too short".into(),
+            ));
+        }
+        let corner_rows = &params[..self.n_params];
+        with_worker(|wk| -> Result<(), CircuitError> {
+            self.ensure_worker(wk, 1);
+            self.prepare_block(&self.fft_scalar, RealKernel::Scalar, 1, 1, corner_rows, wk)?;
+            wk.x.as_mut_slice()[..self.n_hb].copy_from_slice(&spectrum[..self.n_hb]);
+            self.residual(&self.fft_scalar, RealKernel::Scalar, 1, 1, wk)?;
+            out[..self.n_hb].copy_from_slice(&wk.r.as_slice()[..self.n_hb]);
+            Ok(())
+        })
+    }
+
+    /// `||R(X; p)||_inf` of one spectrum.
+    pub fn residual_inf_norm(&self, spectrum: &[f64], params: &[f64]) -> Result<f64, CircuitError> {
+        let mut out = vec![0.0f64; self.n_hb];
+        self.residual_into(spectrum, params, &mut out)?;
+        Ok(out.iter().fold(0.0f64, |acc, v| acc.max(v.abs())))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Block runtime: preparation, residual, Jacobian, Jacobian-vector products
+// ----------------------------------------------------------------------
+
+impl HarmonicBalancePlan {
+    #[inline]
+    fn dt(&self) -> f64 {
+        1.0 / (self.m as f64 * self.cfg.f0)
+    }
+
+    #[inline]
+    fn direct(&self) -> bool {
+        self.lu.is_some()
+    }
+
+    /// Sizes every scratch buffer for `w` lanes and rebuilds the JIT pointer
+    /// tables. Only grows; never allocates once warm.
+    fn ensure_worker(&self, wk: &mut HbWorker, w: usize) {
+        let n = self.n_hb;
+        let m = self.m * w;
+        let n_slots = self.lu.as_ref().map_or(1, |t| t.plan.n_slots);
+        let pre_slots = self.pre.as_ref().map_or(1, |p| p.tables.plan.n_slots);
+        let restart = GMRES_RESTART;
+        let n_nl_outs = self.nl_prog.n_outs().max(1);
+        let n_pt_outs = self.pt_prog.n_outs().max(1);
+        let n_src_outs = (self.src_n_values + self.src_partials.len()).max(1);
+        let n_specs = self.nl_specs.len().max(1);
+        let n_params = self.n_params.max(1);
+        let n_inputs = self.inputs.len().max(1);
+        let n_src_inputs = self.src_inputs.len().max(1);
+        wk.x.ensure(n * w);
+        wk.x_save.ensure(n * w);
+        wk.x_prev.ensure(n * w);
+        wk.r.ensure(n * w);
+        wk.dx.ensure(n * w);
+        wk.lambda.ensure(n * w);
+        wk.rhs_t.ensure(n * w);
+        wk.grad.ensure(n_params * w);
+        wk.vals.ensure(n_slots * w);
+        wk.rhs.ensure(n * w);
+        wk.x_perm.ensure(n * w);
+        wk.inv.ensure(n * w);
+        wk.tmp.ensure(n * w);
+        wk.template.ensure(n_slots * w);
+        wk.pre_vals.ensure(pre_slots * w);
+        wk.pre_rhs.ensure(n * w);
+        wk.pre_xperm.ensure(n * w);
+        wk.pre_inv.ensure(n * w);
+        wk.pre_template.ensure(pre_slots * w);
+        wk.b_hat.ensure(n * w);
+        wk.b_dc.ensure(n * w);
+        wk.b_ac.ensure(n * w);
+        wk.lin_coeff.ensure(2 * self.n_lin.max(1) * w);
+        wk.params_pad.ensure(n_params * w);
+        wk.corner_rows.ensure(n_params * w);
+        wk.x_dc.ensure(n * w);
+        wk.vt.ensure(self.nl_nodes.len().max(1) * m);
+        wk.dvt.ensure(self.nl_nodes.len().max(1) * m);
+        wk.tout.ensure(n_nl_outs * m);
+        wk.ptout.ensure(n_pt_outs * m);
+        wk.stout.ensure(n_src_outs * m);
+        wk.zero.ensure(m);
+        wk.sample.ensure(m);
+        wk.sample2.ensure(m);
+        wk.spec.ensure(self.k * w);
+        wk.spec2.ensure(self.k * w);
+        wk.g0.ensure(w);
+        wk.gc.ensure((2 * self.h + 1) * w);
+        wk.gs.ensure((2 * self.h + 1) * w);
+        wk.w_nl.ensure(n_specs * m);
+        wk.jit_vars.ensure(n_inputs * w);
+        wk.jit_outs.ensure(n_nl_outs * w);
+        wk.src_vars.ensure(n_src_inputs * w);
+        wk.src_outs.ensure(n_src_outs * w);
+        wk.pt_vars.ensure(n_inputs * w);
+        wk.pt_outs.ensure(n_pt_outs * w);
+        wk.gm_v.ensure((restart + 1) * n * w);
+        wk.gm_h.ensure((restart + 1) * restart * w);
+        wk.gm_cs.ensure(restart * w);
+        wk.gm_sn.ensure(restart * w);
+        wk.gm_g.ensure((restart + 1) * w);
+        wk.gm_y.ensure(restart * w);
+        wk.gm_z.ensure(n * w);
+        wk.gm_w.ensure(n * w);
+        wk.gm_r.ensure(n * w);
+        wk.gm_u.ensure(n * w);
+        wk.la.ensure(16);
+        wk.lb.ensure(16);
+        let lanes = w.max(8);
+        wk.dc_iters.resize(lanes, 0);
+        wk.dc_res.resize(lanes, 0.0);
+        wk.dc_conv.resize(lanes, false);
+        let base = wk.jit_vars.as_mut_slice().as_ptr();
+        set_ptrs(&mut wk.var_ptrs, base, n_inputs, w);
+        let base = wk.jit_outs.as_mut_slice().as_mut_ptr();
+        set_out_ptrs(&mut wk.out_ptrs, base, n_nl_outs, w);
+        let base = wk.src_vars.as_mut_slice().as_ptr();
+        set_ptrs(&mut wk.src_var_ptrs, base, n_src_inputs, w);
+        let base = wk.src_outs.as_mut_slice().as_mut_ptr();
+        set_out_ptrs(&mut wk.src_out_ptrs, base, n_src_outs, w);
+        let base = wk.pt_vars.as_mut_slice().as_ptr();
+        set_ptrs(&mut wk.pt_var_ptrs, base, n_inputs, w);
+        let base = wk.pt_outs.as_mut_slice().as_mut_ptr();
+        set_out_ptrs(&mut wk.pt_out_ptrs, base, n_pt_outs, w);
+    }
+
+    /// `template = sum factor * lin_coeff[coeff_idx]` over the base slots.
+    fn fill_template(
+        coeff: &[f64],
+        slots: &[BaseSlot],
+        template: &mut [f64],
+        len: usize,
+        w: usize,
+    ) {
+        template[..len].fill(0.0);
+        for slot in slots {
+            let src = slot.coeff_idx as usize * w;
+            let dst = slot.slot as usize * w;
+            for lane in 0..w {
+                template[dst + lane] += slot.factor * coeff[src + lane];
+            }
+        }
+    }
+
+    /// Per-corner parameters, linear coefficients, Jacobian templates and the
+    /// periodic source spectrum of one block. Runs once per block.
+    fn prepare_block(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        corner_rows: &[f64],
+        wk: &mut HbWorker,
+    ) -> Result<(), CircuitError> {
+        let n_params = self.n_params;
+        {
+            let pad = wk.params_pad.as_mut_slice();
+            for lane in 0..w {
+                let src = lane.min(real - 1) * n_params;
+                let dst = lane * n_params;
+                pad[dst..dst + n_params].copy_from_slice(&corner_rows[src..src + n_params]);
+            }
+        }
+        {
+            let coeff = wk.lin_coeff.as_mut_slice();
+            let pad = wk.params_pad.as_slice();
+            for (i, &(value, sign)) in self.lin_values.iter().enumerate() {
+                let reactive = self.lin_stamps[i].reactive;
+                for lane in 0..w {
+                    let row = &pad[lane * n_params..(lane + 1) * n_params];
+                    let v = sign * resolve_lin(value, row);
+                    coeff[i * w + lane] = v;
+                    coeff[(self.n_lin + i) * w + lane] = if reactive { -v } else { v };
+                }
+            }
+        }
+        if let Some(lu) = &self.lu {
+            Self::fill_template(
+                wk.lin_coeff.as_slice(),
+                &self.base_slots,
+                &mut wk.template.as_mut_slice()[..lu.plan.n_slots * w],
+                lu.plan.n_slots * w,
+                w,
+            );
+        }
+        if let Some(pre) = &self.pre {
+            Self::fill_template(
+                wk.lin_coeff.as_slice(),
+                &pre.base_slots,
+                &mut wk.pre_template.as_mut_slice()[..pre.tables.plan.n_slots * w],
+                pre.tables.plan.n_slots * w,
+                w,
+            );
+        }
+        self.build_source_spectrum(fft, kernel, w, real, wk)
+    }
+
+    /// Samples every source on the `M` time grid and transforms it into `b_hat`.
+    fn build_source_spectrum(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        wk: &mut HbWorker,
+    ) -> Result<(), CircuitError> {
+        let (k, m, n_params) = (self.k, self.m, self.n_params);
+        let dt = self.dt();
+        {
+            let b = wk.b_hat.as_mut_slice();
+            b[..self.n_hb * w].fill(0.0);
+            let pad = wk.params_pad.as_slice();
+            for source in &self.static_sources {
+                let base = source.row as usize * k * w;
+                for lane in 0..w {
+                    let v = match source.value {
+                        RhsValue::Static(v) => v,
+                        RhsValue::Param(index) => pad[lane * n_params + index as usize],
+                    };
+                    b[base + lane] += source.sign * v;
+                }
+            }
+        }
+        for wave in &self.host_waves {
+            if let Waveform::Dc(v) = &wave.waveform {
+                // A pure DC source stamps directly into harmonic 0 (0 FFTs).
+                let b = wk.b_hat.as_mut_slice();
+                for &(row, sign) in &wave.rows {
+                    let base = row as usize * k * w;
+                    for lane in 0..w {
+                        b[base + lane] += sign * v;
+                    }
+                }
+                continue;
+            }
+            {
+                let time = wk.sample.as_mut_slice();
+                for s in 0..m {
+                    let value = wave.waveform.eval(s as f64 * dt);
+                    for lane in 0..w {
+                        time[s * w + lane] = value;
+                    }
+                }
+                let spec = wk.spec.as_mut_slice();
+                fft.dft_from_time(&time[..m * w], &mut spec[..k * w]);
+            }
+            let b = wk.b_hat.as_mut_slice();
+            let spec = wk.spec.as_slice();
+            for &(row, sign) in &wave.rows {
+                let base = row as usize * k * w;
+                for i in 0..k * w {
+                    b[base + i] += sign * spec[i];
+                }
+            }
+        }
+        if self.expr_waves.is_empty() {
+            return Ok(());
+        }
+        self.eval_sources(kernel, w, real, wk)?;
+        for wave in &self.expr_waves {
+            {
+                let stout = wk.stout.as_slice();
+                let src = &stout[wave.value_out as usize * m * w..][..m * w];
+                let spec = wk.spec.as_mut_slice();
+                fft.dft_from_time(src, &mut spec[..k * w]);
+            }
+            let b = wk.b_hat.as_mut_slice();
+            let spec = wk.spec.as_slice();
+            for &(row, sign) in &wave.rows {
+                let base = row as usize * k * w;
+                for i in 0..k * w {
+                    b[base + i] += sign * spec[i];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates the symbolic source programme over one period per corner into
+    /// `stout = [value / partial][sample][W]`.
+    fn eval_sources(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        wk: &mut HbWorker,
+    ) -> Result<(), CircuitError> {
+        eval_time_prog(
+            &self.src_prog,
+            kernel,
+            w,
+            self.m,
+            self.dt(),
+            &self.src_inputs,
+            &[],
+            self.n_params,
+            &wk.params_pad.as_slice(),
+            real,
+            &mut wk.src_vars.as_mut_slice()[..],
+            &mut wk.src_outs.as_mut_slice()[..],
+            &wk.src_var_ptrs,
+            &wk.src_out_ptrs,
+            &mut wk.stout.as_mut_slice()[..],
+        )
+    }
+
+    /// Solves the DC operating point of every lane for the warm start.
+    fn dc_warm_start(&self, real: usize, wk: &mut HbWorker) -> bool {
+        let Some(dc) = &self.dc else {
+            return false;
+        };
+        let ndc = self.dc_param_map.len();
+        debug_assert_eq!(ndc, dc.param_count());
+        let n_params = self.n_params;
+        {
+            let rows = wk.corner_rows.as_mut_slice();
+            let pad = wk.params_pad.as_slice();
+            for lane in 0..real {
+                for (p, &q) in self.dc_param_map.iter().enumerate() {
+                    rows[lane * ndc + p] = pad[lane * n_params + q as usize];
+                }
+            }
+        }
+        wk.dc_conv[..real].fill(false);
+        let n = self.n;
+        let ok = dc.solve_batch_into_with_status(
+            &wk.corner_rows.as_slice()[..real * ndc],
+            real,
+            None,
+            &mut wk.x_dc.as_mut_slice()[..real * n],
+            &mut wk.dc_iters[..real],
+            &mut wk.dc_res[..real],
+            &mut wk.dc_conv[..real],
+            &DcSolveConfig::default(),
+            self.cfg.simd,
+        );
+        match ok {
+            Ok(_) => wk.dc_conv[..real].iter().all(|&c| c),
+            Err(_) => false,
+        }
+    }
+
+    /// Initializes the block spectrum from `start` and pads the unused lanes.
+    fn init_x(&self, real: usize, w: usize, start: HbStart, wk: &mut HbWorker) {
+        let (k, n) = (self.k, self.n);
+        if start != HbStart::Warm {
+            let x = wk.x.as_mut_slice();
+            x[..self.n_hb * w].fill(0.0);
+            if start == HbStart::DcOp {
+                let xdc = wk.x_dc.as_slice();
+                for lane in 0..real {
+                    if !wk.dc_conv[lane] {
+                        continue;
+                    }
+                    for u in 0..n {
+                        x[u * k * w + lane] = xdc[lane * n + u];
+                    }
+                }
+            }
+        }
+        let x = wk.x.as_mut_slice();
+        for i in 0..self.n_hb {
+            let src = i * w + real - 1;
+            for lane in real..w {
+                x[i * w + lane] = x[src];
+            }
+        }
+    }
+
+    /// Time-domain voltages of the nonlinear control nodes and the fused
+    /// programme outputs at the current spectrum.
+    fn eval_time_state(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        wk: &mut HbWorker,
+    ) -> Result<(), CircuitError> {
+        {
+            let x = wk.x.as_slice();
+            for (i, &unknown) in self.nl_nodes.iter().enumerate() {
+                let src = &x[unknown as usize * self.k * w..][..self.k * w];
+                let dst = &mut wk.vt.as_mut_slice()[i * self.m * w..][..self.m * w];
+                fft.idft_to_time(src, dst);
+            }
+        }
+        eval_time_prog(
+            &self.nl_prog,
+            kernel,
+            w,
+            self.m,
+            self.dt(),
+            &self.inputs,
+            &wk.vt.as_slice(),
+            self.n_params,
+            &wk.params_pad.as_slice(),
+            real,
+            &mut wk.jit_vars.as_mut_slice()[..],
+            &mut wk.jit_outs.as_mut_slice()[..],
+            &wk.var_ptrs,
+            &wk.out_ptrs,
+            &mut wk.tout.as_mut_slice()[..],
+        )
+    }
+
+    /// Discrete Harmonic Balance residual `R(X; p)` of the current spectrum.
+    fn residual(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        wk: &mut HbWorker,
+    ) -> Result<(), CircuitError> {
+        let (k, m) = (self.k, self.m);
+        {
+            let r = wk.r.as_mut_slice();
+            let x = wk.x.as_slice();
+            let coeff = wk.lin_coeff.as_slice();
+            r[..self.n_hb * w].fill(0.0);
+            hb_linear_residual(kernel, w, k, &self.lin_stamps, coeff, &self.omega, x, r);
+        }
+        if !self.nl_specs.is_empty() {
+            self.eval_time_state(fft, kernel, w, real, wk)?;
+            for nl in &self.nl_specs {
+                {
+                    let tout = wk.tout.as_slice();
+                    let src = &tout[nl.value_out as usize * m * w..][..m * w];
+                    let spec = wk.spec.as_mut_slice();
+                    fft.dft_from_time(src, &mut spec[..k * w]);
+                }
+                stamp_spectrum(
+                    k,
+                    w,
+                    &self.omega,
+                    &mut wk.r.as_mut_slice()[..self.n_hb * w],
+                    &nl.rows,
+                    &wk.spec.as_slice()[..k * w],
+                    nl.reactive,
+                );
+            }
+        }
+        {
+            let r = wk.r.as_mut_slice();
+            let b = wk.b_hat.as_slice();
+            for i in 0..self.n_hb * w {
+                r[i] -= b[i];
+            }
+        }
+        Ok(())
+    }
+
+    /// Stamps the exact Harmonic Balance Jacobian into the compiled LU slots:
+    /// the linear template plus one Toeplitz + Hankel block per nonlinear
+    /// derivative (one real FFT per derivative).
+    fn assemble_jacobian(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        wk: &mut HbWorker,
+    ) {
+        let Some(lu) = &self.lu else {
+            return;
+        };
+        let n_slots = lu.plan.n_slots * w;
+        {
+            let vals = wk.vals.as_mut_slice();
+            let template = wk.template.as_slice();
+            vals[..n_slots].copy_from_slice(&template[..n_slots]);
+        }
+        let m = self.m;
+        let spectrum = (2 * self.h + 1) * w;
+        for deriv in &self.derivs {
+            {
+                let tout = wk.tout.as_slice();
+                let src = &tout[deriv.out_idx as usize * m * w..][..m * w];
+                let g0 = &mut wk.g0.as_mut_slice()[..w];
+                let gc = &mut wk.gc.as_mut_slice()[..spectrum];
+                let gs = &mut wk.gs.as_mut_slice()[..spectrum];
+                fft.dft_for_conversion(src, g0, gc, gs);
+            }
+            hb_stamp_conversion(
+                kernel,
+                w,
+                self.h,
+                &wk.g0.as_slice()[..w],
+                &wk.gc.as_slice()[..spectrum],
+                &wk.gs.as_slice()[..spectrum],
+                &self.omega,
+                &self.blocks,
+                &deriv.targets,
+                deriv.reactive,
+                &mut wk.vals.as_mut_slice()[..n_slots],
+            );
+        }
+    }
+
+    /// `acc[lane] += sign * mean(g)` over the time samples.
+    fn accum_mean(acc: &mut [f64], values: &[f64], sign: f64, m: usize, w: usize) {
+        let mut sum = [0.0f64; 8];
+        for s in 0..m {
+            for lane in 0..w {
+                sum[lane] += values[s * w + lane];
+            }
+        }
+        let inv = sign / m as f64;
+        for lane in 0..w {
+            acc[lane] += inv * sum[lane];
+        }
+    }
+
+    /// Factors the harmonic-block-diagonal preconditioner from the DC averages
+    /// of the current nonlinear derivatives (no FFTs).
+    fn build_preconditioner(&self, kernel: RealKernel, w: usize, wk: &mut HbWorker) -> u32 {
+        let Some(pre) = &self.pre else {
+            return 0;
+        };
+        let n_slots = pre.tables.plan.n_slots * w;
+        {
+            let vals = wk.pre_vals.as_mut_slice();
+            let template = wk.pre_template.as_slice();
+            vals[..n_slots].copy_from_slice(&template[..n_slots]);
+        }
+        let m = self.m;
+        {
+            let (la, lb) = (
+                &mut wk.la.as_mut_slice()[..16],
+                &mut wk.lb.as_mut_slice()[..16],
+            );
+            for block in &self.blocks {
+                la.fill(0.0);
+                lb.fill(0.0);
+                let tout = wk.tout.as_slice();
+                for &(di, sign) in &block.cur_targets {
+                    let out = self.derivs[di as usize].out_idx as usize * m * w;
+                    Self::accum_mean(la, &tout[out..out + m * w], sign, m, w);
+                }
+                for &(di, sign) in &block.q_targets {
+                    let out = self.derivs[di as usize].out_idx as usize * m * w;
+                    Self::accum_mean(lb, &tout[out..out + m * w], sign, m, w);
+                }
+                let vals = wk.pre_vals.as_mut_slice();
+                for &slot in &block.pre_diag {
+                    let base = slot as usize * w;
+                    for lane in 0..w {
+                        vals[base + lane] += la[lane];
+                    }
+                }
+                for kk in 1..=self.h {
+                    let wk_ = self.omega[kk];
+                    let cs = block.pre_cs[kk - 1] as usize * w;
+                    let sc = block.pre_sc[kk - 1] as usize * w;
+                    for lane in 0..w {
+                        vals[cs + lane] += wk_ * lb[lane];
+                        vals[sc + lane] -= wk_ * lb[lane];
+                    }
+                }
+            }
+        }
+        dc_simd::factor_block(
+            kernel,
+            &pre.tables.sched(),
+            &mut wk.pre_vals.as_mut_slice()[..n_slots],
+            &mut wk.pre_inv.as_mut_slice()[..self.n_hb * w],
+        )
+    }
+
+    /// Applies the preconditioner (or its transpose) on the current factorisation.
+    #[allow(clippy::too_many_arguments)]
+    fn pre_apply(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        transpose: bool,
+        y: &[f64],
+        x: &mut [f64],
+        vals: &[f64],
+        inv: &[f64],
+        rhs: &mut [f64],
+        x_perm: &mut [f64],
+    ) {
+        let pre = self.pre.as_ref().expect("harmonic balance preconditioner");
+        let sched = pre.tables.sched();
+        let n = self.n_hb * w;
+        // `vals` is slot-major and holds every factor slot; only the vectors
+        // are `n` long.
+        let n_vals = pre.tables.plan.n_slots * w;
+        if transpose {
+            dc_simd::lu_solve_transpose_block(
+                kernel,
+                &sched,
+                &vals[..n_vals],
+                &inv[..n],
+                &y[..n],
+                &mut x[..n],
+                &mut rhs[..n],
+                w,
+            );
+            return;
+        }
+        for (i, &row) in pre.tables.plan.row_perm.iter().enumerate() {
+            for lane in 0..w {
+                rhs[i * w + lane] = y[row * w + lane];
+            }
+        }
+        hb_solve_factored(
+            kernel,
+            &sched,
+            &vals[..n_vals],
+            &inv[..n],
+            &mut rhs[..n],
+            &mut x_perm[..n],
+            w,
+        );
+        for (i, &col) in pre.tables.plan.col_perm.iter().enumerate() {
+            for lane in 0..w {
+                x[col * w + lane] = x_perm[i * w + lane];
+            }
+        }
+    }
+
+    /// Time-domain adjoint weights `w = D^T (Omega^T lambda_row)` of every
+    /// nonlinear current / charge output, written to `w_nl[spec][sample][W]`.
+    fn adjoint_time_weights(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        lambda: &[f64],
+        time: &mut TimeCtx<'_>,
+    ) {
+        let (k, m) = (self.k, self.m);
+        for (si, nl) in self.nl_specs.iter().enumerate() {
+            {
+                let spec2 = time.spec2.as_mut_slice();
+                spec2[..k * w].fill(0.0);
+                for &(row, sign) in &nl.rows {
+                    let base = row as usize * k * w;
+                    for i in 0..k * w {
+                        spec2[i] += sign * lambda[base + i];
+                    }
+                }
+            }
+            if nl.reactive {
+                // `Omega^T = -Omega`.
+                hb_rotate_transpose(
+                    kernel,
+                    w,
+                    self.h,
+                    &self.omega,
+                    &time.spec2.as_slice()[..k * w],
+                    &mut time.spec.as_mut_slice()[..k * w],
+                );
+            } else {
+                time.spec.as_mut_slice()[..k * w].copy_from_slice(&time.spec2.as_slice()[..k * w]);
+            }
+            let dst = &mut time.w_nl.as_mut_slice()[si * m * w..][..m * w];
+            fft.dft_transpose_to_time(&time.spec.as_slice()[..k * w], dst);
+        }
+    }
+
+    /// Exact Jacobian-vector product `y = J x` (or `y = J^T x`) on the dense
+    /// spectrum layout. The nonlinear derivative cache `tout` must belong to
+    /// the linearisation point.
+    #[allow(clippy::too_many_arguments)]
+    fn jvp(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        transpose: bool,
+        x: &[f64],
+        y: &mut [f64],
+        time: &mut TimeCtx<'_>,
+        lin_coeff: &[f64],
+    ) {
+        let (k, m) = (self.k, self.m);
+        y[..self.n_hb * w].fill(0.0);
+        // The transposed stamps already index the second half of `lin_coeff`.
+        if transpose {
+            hb_linear_residual(
+                kernel,
+                w,
+                k,
+                &self.lin_stamps_t,
+                lin_coeff,
+                &self.omega,
+                x,
+                y,
+            );
+        } else {
+            hb_linear_residual(
+                kernel,
+                w,
+                k,
+                &self.lin_stamps,
+                &lin_coeff[..self.n_lin * w],
+                &self.omega,
+                x,
+                y,
+            );
+        }
+        if self.nl_specs.is_empty() {
+            return;
+        }
+        if !transpose {
+            {
+                let dvt = time.dvt.as_mut_slice();
+                for (i, &unknown) in self.nl_nodes.iter().enumerate() {
+                    let src = &x[unknown as usize * k * w..][..k * w];
+                    let dst = &mut dvt[i * m * w..][..m * w];
+                    fft.idft_to_time(src, dst);
+                }
+            }
+            for nl in &self.nl_specs {
+                {
+                    let sample = time.sample.as_mut_slice();
+                    sample[..m * w].fill(0.0);
+                }
+                let dvt = time.dvt.as_slice();
+                for port in &nl.ports {
+                    let out = self.derivs[port.deriv as usize].out_idx as usize * m * w;
+                    let g = &time.tout.as_slice()[out..out + m * w];
+                    let va = port.cp_row.map_or(&time.zero.as_slice()[..m * w], |r| {
+                        &dvt[r as usize * m * w..][..m * w]
+                    });
+                    match port.cn_row {
+                        Some(r) => hb_mac_samples(
+                            kernel,
+                            w,
+                            m,
+                            time.sample.as_mut_slice(),
+                            g,
+                            va,
+                            Some(&dvt[r as usize * m * w..][..m * w]),
+                        ),
+                        None => {
+                            hb_mac_samples(kernel, w, m, time.sample.as_mut_slice(), g, va, None)
+                        }
+                    }
+                }
+                {
+                    let sample = time.sample.as_slice();
+                    let spec = time.spec.as_mut_slice();
+                    fft.dft_from_time(&sample[..m * w], &mut spec[..k * w]);
+                }
+                stamp_spectrum(
+                    k,
+                    w,
+                    &self.omega,
+                    y,
+                    &nl.rows,
+                    &time.spec.as_slice()[..k * w],
+                    nl.reactive,
+                );
+            }
+        } else {
+            self.adjoint_time_weights(fft, kernel, w, x, time);
+            for (si, nl) in self.nl_specs.iter().enumerate() {
+                for port in &nl.ports {
+                    let out = self.derivs[port.deriv as usize].out_idx as usize * m * w;
+                    {
+                        let g = &time.tout.as_slice()[out..out + m * w];
+                        let weights = &time.w_nl.as_slice()[si * m * w..][..m * w];
+                        let product = &mut time.sample2.as_mut_slice()[..m * w];
+                        for i in 0..m * w {
+                            product[i] = g[i] * weights[i];
+                        }
+                    }
+                    {
+                        let product = time.sample2.as_slice();
+                        let spec = time.spec.as_mut_slice();
+                        fft.dft_from_time(&product[..m * w], &mut spec[..k * w]);
+                        // The column map is `E^T diag(g) D^T`, and
+                        // `E^T = D diag(M, M/2, ..., M/2)`: drop the analysis
+                        // weights (exact: `M` is a power of two).
+                        let half = m / 2;
+                        for lane in 0..w {
+                            spec[lane] *= m as f64;
+                        }
+                        for i in w..k * w {
+                            spec[i] *= half as f64;
+                        }
+                    }
+                    let spec = &time.spec.as_slice()[..k * w];
+                    for (unknown, sign) in [(port.cp_unk, 1.0), (port.cn_unk, -1.0)] {
+                        let Some(unknown) = unknown else {
+                            continue;
+                        };
+                        let base = unknown as usize * k * w;
+                        for i in 0..k * w {
+                            y[base + i] += sign * spec[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Newton iteration: GMRES, lockstep Newton, continuation
+// ----------------------------------------------------------------------
+
+impl HarmonicBalancePlan {
+    /// Restarted right-preconditioned GMRES on the exact Jacobian (or its
+    /// transpose). `gm_r` holds the right-hand side on entry and `gm_u`
+    /// receives the solution. Returns the lane mask that reached `gmres_tol`.
+    ///
+    /// All `W` lanes run their own Krylov space in lockstep. A lane that
+    /// reaches the tolerance is frozen by turning its later Arnoldi columns
+    /// into identity columns, which leaves its least-squares solution and its
+    /// (zero) estimated residual unchanged. Zero heap allocation.
+    fn gmres(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        transpose: bool,
+        wk: &mut HbWorker,
+    ) -> u32 {
+        let n = self.n_hb;
+        let restart = GMRES_RESTART;
+        let tol = self.cfg.gmres_tol;
+        let max_iters = self.cfg.gmres_max_iters;
+        let full = lane_mask(real);
+        let HbWorker {
+            lin_coeff,
+            gm_v,
+            gm_h,
+            gm_cs,
+            gm_sn,
+            gm_g,
+            gm_y,
+            gm_z,
+            gm_w,
+            gm_r,
+            gm_u,
+            la,
+            lb,
+            dvt,
+            tout,
+            sample,
+            sample2,
+            spec,
+            spec2,
+            w_nl,
+            zero,
+            pre_vals,
+            pre_inv,
+            pre_rhs,
+            pre_xperm,
+            ..
+        } = wk;
+        let nv = n * w;
+        let x = gm_u.as_mut_slice();
+        let r = gm_r.as_mut_slice();
+        let mut time = TimeCtx {
+            dvt,
+            sample,
+            sample2,
+            spec,
+            spec2,
+            w_nl,
+            tout,
+            zero,
+        };
+        let coeff = lin_coeff.as_slice();
+        let la = la.as_mut_slice();
+        let lb = lb.as_mut_slice();
+        x[..nv].fill(0.0);
+        let bnorm = lane_sqrt(hb_dot_lane(kernel, w, n, &r[..nv], &r[..nv]));
+        let mut converged: u32 = 0;
+        for lane in 0..real {
+            if bnorm[lane] == 0.0 {
+                converged |= 1 << lane;
+            }
+        }
+        if converged & full == full {
+            return full;
+        }
+        let mut total = 0usize;
+        loop {
+            let beta = lane_sqrt(hb_dot_lane(kernel, w, n, &r[..nv], &r[..nv]));
+            for lane in 0..w {
+                la[lane] = if beta[lane] > 0.0 {
+                    1.0 / beta[lane]
+                } else {
+                    0.0
+                };
+            }
+            let v = gm_v.as_mut_slice();
+            hb_scale_lane(kernel, w, n, &la[..w], &r[..nv], &mut v[..nv]);
+            let g = gm_g.as_mut_slice();
+            g[..(restart + 1) * w].fill(0.0);
+            for lane in 0..w {
+                g[lane] = beta[lane];
+            }
+            let h = gm_h.as_mut_slice();
+            let cs = gm_cs.as_mut_slice();
+            let sn = gm_sn.as_mut_slice();
+            let mut inner = converged;
+            let mut cols = restart;
+            for j in 0..restart {
+                cols = j + 1;
+                total += 1;
+                // z = P^-1 v_j
+                self.pre_apply(
+                    kernel,
+                    w,
+                    transpose,
+                    &v[j * nv..(j + 1) * nv],
+                    gm_z.as_mut_slice(),
+                    pre_vals.as_slice(),
+                    pre_inv.as_slice(),
+                    pre_rhs.as_mut_slice(),
+                    pre_xperm.as_mut_slice(),
+                );
+                // w = A z
+                let wtmp = gm_w.as_mut_slice();
+                self.jvp(
+                    fft,
+                    kernel,
+                    w,
+                    transpose,
+                    &gm_z.as_slice()[..nv],
+                    &mut wtmp[..nv],
+                    &mut time,
+                    coeff,
+                );
+                // Modified Gram-Schmidt against the basis.
+                for i in 0..=j {
+                    let hij = hb_dot_lane(kernel, w, n, &wtmp[..nv], &v[i * nv..(i + 1) * nv]);
+                    la[..w].copy_from_slice(&hij[..w]);
+                    h[(i * restart + j) * w..(i * restart + j) * w + w].copy_from_slice(&hij[..w]);
+                    hb_axpy_lane(
+                        kernel,
+                        w,
+                        n,
+                        &la[..w],
+                        &v[i * nv..(i + 1) * nv],
+                        &mut wtmp[..nv],
+                    );
+                }
+                let mut hip = lane_sqrt(hb_dot_lane(kernel, w, n, &wtmp[..nv], &wtmp[..nv]));
+                // Frozen lanes: identity column, zero next basis vector.
+                for lane in 0..w {
+                    if inner & (1 << lane) != 0 {
+                        for i in 0..j {
+                            h[(i * restart + j) * w + lane] = 0.0;
+                        }
+                        h[(j * restart + j) * w + lane] = 1.0;
+                        hip[lane] = 0.0;
+                    }
+                }
+                h[((j + 1) * restart + j) * w..((j + 1) * restart + j) * w + w]
+                    .copy_from_slice(&hip[..w]);
+                for lane in 0..w {
+                    la[lane] = if hip[lane] > 0.0 {
+                        1.0 / hip[lane]
+                    } else {
+                        0.0
+                    };
+                }
+                hb_scale_lane(
+                    kernel,
+                    w,
+                    n,
+                    &la[..w],
+                    &wtmp[..nv],
+                    &mut v[(j + 1) * nv..(j + 2) * nv],
+                );
+                // Givens rotations and the residual estimate, per lane.
+                for lane in 0..w {
+                    let bit = 1u32 << lane;
+                    if inner & bit != 0 {
+                        cs[j * w + lane] = 1.0;
+                        sn[j * w + lane] = 0.0;
+                        g[(j + 1) * w + lane] = 0.0;
+                        continue;
+                    }
+                    for i in 0..j {
+                        let hi = (i * restart + j) * w + lane;
+                        let hi1 = ((i + 1) * restart + j) * w + lane;
+                        let temp = cs[i * w + lane] * h[hi] + sn[i * w + lane] * h[hi1];
+                        h[hi1] = -sn[i * w + lane] * h[hi] + cs[i * w + lane] * h[hi1];
+                        h[hi] = temp;
+                    }
+                    let hj = (j * restart + j) * w + lane;
+                    let hj1 = ((j + 1) * restart + j) * w + lane;
+                    let (c, s) = givens(h[hj], h[hj1]);
+                    h[hj] = c * h[hj] + s * h[hj1];
+                    h[hj1] = 0.0;
+                    cs[j * w + lane] = c;
+                    sn[j * w + lane] = s;
+                    g[(j + 1) * w + lane] = -s * g[j * w + lane];
+                    g[j * w + lane] = c * g[j * w + lane];
+                    if g[(j + 1) * w + lane].abs() <= tol * bnorm[lane] {
+                        inner |= bit;
+                    }
+                }
+                if inner & full == full || total >= max_iters {
+                    break;
+                }
+            }
+            // y = H^-1 g, then x += P^-1 (V y).
+            let y = gm_y.as_mut_slice();
+            for lane in 0..w {
+                for i in (0..cols).rev() {
+                    let mut sum = g[i * w + lane];
+                    for l in i + 1..cols {
+                        sum -= h[(i * restart + l) * w + lane] * y[l * w + lane];
+                    }
+                    y[i * w + lane] = sum / h[(i * restart + i) * w + lane];
+                }
+            }
+            let wtmp = gm_w.as_mut_slice();
+            wtmp[..nv].fill(0.0);
+            for j in 0..cols {
+                for lane in 0..w {
+                    lb[lane] = -y[j * w + lane];
+                }
+                hb_axpy_lane(
+                    kernel,
+                    w,
+                    n,
+                    &lb[..w],
+                    &v[j * nv..(j + 1) * nv],
+                    &mut wtmp[..nv],
+                );
+            }
+            self.pre_apply(
+                kernel,
+                w,
+                transpose,
+                &wtmp[..nv],
+                gm_z.as_mut_slice(),
+                pre_vals.as_slice(),
+                pre_inv.as_slice(),
+                pre_rhs.as_mut_slice(),
+                pre_xperm.as_mut_slice(),
+            );
+            {
+                let z = gm_z.as_slice();
+                for i in 0..nv {
+                    x[i] += z[i];
+                }
+            }
+            // True residual: r -= A (x_new - x_old).
+            let wtmp = gm_w.as_mut_slice();
+            self.jvp(
+                fft,
+                kernel,
+                w,
+                transpose,
+                &gm_z.as_slice()[..nv],
+                &mut wtmp[..nv],
+                &mut time,
+                coeff,
+            );
+            for i in 0..nv {
+                r[i] -= wtmp[i];
+            }
+            let resn = lane_sqrt(hb_dot_lane(kernel, w, n, &r[..nv], &r[..nv]));
+            for lane in 0..real {
+                if converged & (1 << lane) == 0 && resn[lane] <= tol * bnorm[lane] {
+                    converged |= 1 << lane;
+                }
+            }
+            if converged & full == full || total >= max_iters {
+                break;
+            }
+        }
+        converged & full
+    }
+
+    /// Lockstep damped Newton on the exact Harmonic Balance residual.
+    fn newton_block(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        wk: &mut HbWorker,
+    ) -> Result<NewtonOutcome, CircuitError> {
+        let (n, k, n_hb) = (self.n, self.k, self.n_hb);
+        let cfg = &self.cfg;
+        let full = lane_mask(real);
+        let direct = self.direct();
+        let mut active = full;
+        let mut bad: u32 = 0;
+        let mut step = [f64::INFINITY; 8];
+        let mut iterations = [0usize; 8];
+        let mut residuals = [f64::NAN; 8];
+        let mut iter = 0usize;
+        while iter < cfg.max_iters && active != 0 {
+            self.residual(fft, kernel, w, real, wk)?;
+            let res = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
+            let mut xmax = [0.0f64; 8];
+            {
+                let x = wk.x.as_slice();
+                for u in 0..self.n_nodes {
+                    for j in 0..k {
+                        let base = (u * k + j) * w;
+                        for lane in 0..w {
+                            xmax[lane] = xmax[lane].max(x[base + lane].abs());
+                        }
+                    }
+                }
+            }
+            // A lane converges once its last step and its residual are small.
+            for lane in 0..real {
+                let bit = 1u32 << lane;
+                if active & bit == 0 {
+                    continue;
+                }
+                if step[lane] <= cfg.abs_tol_v + cfg.rel_tol_v * xmax[lane]
+                    && res[lane] <= cfg.abs_tol_i
+                {
+                    active &= !bit;
+                    iterations[lane] = iter;
+                    residuals[lane] = res[lane];
+                }
+            }
+            if active == 0 {
+                break;
+            }
+            self.eval_time_state(fft, kernel, w, real, wk)?;
+            if direct {
+                let lu = self.lu.as_ref().expect("direct Harmonic Balance solver");
+                self.assemble_jacobian(fft, kernel, w, wk);
+                dc_simd::permute_rhs(
+                    kernel,
+                    &lu.plan.row_perm,
+                    &wk.r.as_slice()[..n_hb * w],
+                    &mut wk.rhs.as_mut_slice()[..n_hb * w],
+                    w,
+                );
+                let bad_mask = dc_simd::solve_block(
+                    kernel,
+                    &lu.sched(),
+                    &mut wk.vals.as_mut_slice()[..lu.plan.n_slots * w],
+                    &mut wk.rhs.as_mut_slice()[..n_hb * w],
+                    &mut wk.x_perm.as_mut_slice()[..n_hb * w],
+                    &mut wk.inv.as_mut_slice()[..n_hb * w],
+                );
+                if bad_mask != 0 {
+                    // Only lanes that are still solving can become newly bad.
+                    let newly_bad = bad_mask & active;
+                    bad |= newly_bad;
+                    active &= !newly_bad;
+                }
+                if active == 0 {
+                    break;
+                }
+                let x_perm = wk.x_perm.as_slice();
+                let dx = wk.dx.as_mut_slice();
+                for (i, &col) in lu.plan.col_perm.iter().enumerate() {
+                    for lane in 0..w {
+                        dx[col * w + lane] = x_perm[i * w + lane];
+                    }
+                }
+            } else {
+                self.build_preconditioner(kernel, w, wk);
+                {
+                    let r = wk.r.as_slice();
+                    let gm = wk.gm_r.as_mut_slice();
+                    for i in 0..n_hb * w {
+                        gm[i] = -r[i];
+                    }
+                }
+                self.gmres(fft, kernel, w, real, false, wk);
+                let u = wk.gm_u.as_slice();
+                let dx = wk.dx.as_mut_slice();
+                dx[..n_hb * w].copy_from_slice(&u[..n_hb * w]);
+            }
+            // Damped update: node harmonics are clamped, branch unknowns are not.
+            {
+                let x = wk.x.as_mut_slice();
+                let dx = wk.dx.as_slice();
+                for lane in 0..real {
+                    if active & (1 << lane) != 0 {
+                        step[lane] = 0.0;
+                    }
+                }
+                for u in 0..n {
+                    for j in 0..k {
+                        let base = (u * k + j) * w;
+                        for lane in 0..real {
+                            let bit = 1u32 << lane;
+                            if active & bit == 0 {
+                                continue;
+                            }
+                            let mut d = dx[base + lane];
+                            if !d.is_finite() {
+                                bad |= bit;
+                                active &= !bit;
+                                continue;
+                            }
+                            if u < self.n_nodes {
+                                d = d.clamp(-cfg.max_step_v, cfg.max_step_v);
+                                step[lane] = step[lane].max(d.abs());
+                            }
+                            x[base + lane] += d;
+                        }
+                    }
+                }
+            }
+            iter += 1;
+        }
+        if active != 0 {
+            self.residual(fft, kernel, w, real, wk)?;
+            let res = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
+            for lane in 0..real {
+                if active & (1 << lane) != 0 {
+                    iterations[lane] = cfg.max_iters;
+                    residuals[lane] = res[lane];
+                }
+            }
+        }
+        for lane in 0..real {
+            if bad & (1 << lane) != 0 {
+                residuals[lane] = f64::NAN;
+            }
+        }
+        Ok(NewtonOutcome {
+            iterations,
+            residuals,
+            converged: full & !active & !bad,
+            bad,
+        })
+    }
+
+    /// Cold scalar rescue of one corner: RF-drive source stepping over the
+    /// ladder `alpha in {0.1, 0.25, 0.5, 0.75, 1.0}`, ramping the harmonics
+    /// `k >= 1` while keeping the DC bias intact. Every stage warm-starts from
+    /// the converged spectrum of the previous one.
+    ///
+    /// Plain Newton on an exponential junction walks the overdrive down by
+    /// only about `n Vt` per iteration, so a stage can exhaust the iteration
+    /// budget. A failed stage is therefore refined by bisection against the
+    /// last converged drive (up to [`RESCUE_REFINEMENTS`] times), restarting
+    /// from that converged spectrum. Returns the total iterations and the
+    /// final residual, or `None` when the drive could not be ramped to `1.0`.
+    #[cold]
+    fn rescue_lane(
+        &self,
+        corner_row: &[f64],
+        wk: &mut HbWorker,
+    ) -> Result<Option<(usize, f64)>, CircuitError> {
+        let fft = &self.fft_scalar;
+        let kernel = RealKernel::Scalar;
+        let w = 1usize;
+        let n_hb = self.n_hb;
+        self.ensure_worker(wk, w);
+        self.prepare_block(fft, kernel, w, 1, corner_row, wk)?;
+        let dc_ok = self.cfg.dc_warm_start && self.dc_warm_start(1, wk);
+        {
+            let b = wk.b_hat.as_slice();
+            let b_dc = wk.b_dc.as_mut_slice();
+            let b_ac = wk.b_ac.as_mut_slice();
+            b_dc[..n_hb].fill(0.0);
+            for u in 0..self.n {
+                b_dc[u * self.k] = b[u * self.k];
+            }
+            for i in 0..n_hb {
+                b_ac[i] = b[i] - b_dc[i];
+            }
+        }
+        // The ladder lives on the stack: the fixed stages plus room for the
+        // bisection refinements (zero heap allocation).
+        let mut ladder = [0.0f64; RESCUE_STEPS.len() + RESCUE_REFINEMENTS];
+        ladder[..RESCUE_STEPS.len()].copy_from_slice(&RESCUE_STEPS);
+        let mut stages = RESCUE_STEPS.len();
+        let mut stage = 0usize;
+        let mut alpha_prev = 0.0f64;
+        let mut refinements = 0usize;
+        let mut total_iters = 0usize;
+        let mut last_residual = f64::NAN;
+        let cold_start = if dc_ok { HbStart::DcOp } else { HbStart::Zero };
+        let mut start = cold_start;
+        while stage < stages {
+            let alpha = ladder[stage];
+            {
+                let b = wk.b_hat.as_mut_slice();
+                let b_dc = wk.b_dc.as_slice();
+                let b_ac = wk.b_ac.as_slice();
+                for i in 0..n_hb {
+                    b[i] = b_dc[i] + alpha * b_ac[i];
+                }
+            }
+            self.init_x(1, w, start, wk);
+            let outcome = self.newton_block(fft, kernel, w, 1, wk)?;
+            total_iters += outcome.iterations[0];
+            if outcome.converged & 1 != 0 {
+                last_residual = outcome.residuals[0];
+                alpha_prev = alpha;
+                let x_prev = wk.x_prev.as_mut_slice();
+                let x = wk.x.as_slice();
+                x_prev[..n_hb].copy_from_slice(&x[..n_hb]);
+                stage += 1;
+                start = HbStart::Warm;
+                continue;
+            }
+            // Bisect the drive between the last converged point and the
+            // failed stage, then restart from that converged spectrum.
+            if refinements == RESCUE_REFINEMENTS {
+                return Ok(None);
+            }
+            let mid = 0.5 * (alpha_prev + alpha);
+            if !(mid > alpha_prev && mid < alpha) {
+                return Ok(None);
+            }
+            ladder.copy_within(stage..stages, stage + 1);
+            ladder[stage] = mid;
+            stages += 1;
+            refinements += 1;
+            if alpha_prev > 0.0 {
+                let x = wk.x.as_mut_slice();
+                let x_prev = wk.x_prev.as_slice();
+                x[..n_hb].copy_from_slice(&x_prev[..n_hb]);
+                start = HbStart::Warm;
+            } else {
+                start = cold_start;
+            }
+        }
+        Ok(Some((total_iters, last_residual)))
+    }
+
+    /// Runs the cold rescue for every lane that failed to converge and
+    /// restores the block state afterwards.
+    fn rescue_lanes(
+        &self,
+        w: usize,
+        real: usize,
+        corner_rows: &[f64],
+        outcome: &mut NewtonOutcome,
+        wk: &mut HbWorker,
+    ) -> Result<usize, CircuitError> {
+        let full = lane_mask(real);
+        if outcome.converged & full == full || !self.cfg.enable_continuation {
+            return Ok(0);
+        }
+        let n_hb = self.n_hb;
+        {
+            let saved = wk.x_save.as_mut_slice();
+            let x = wk.x.as_slice();
+            saved[..n_hb * w].copy_from_slice(&x[..n_hb * w]);
+        }
+        let mut fallbacks = 0usize;
+        for lane in 0..real {
+            let bit = 1u32 << lane;
+            if outcome.converged & bit != 0 {
+                continue;
+            }
+            fallbacks += 1;
+            let row = &corner_rows[lane * self.n_params..(lane + 1) * self.n_params];
+            let rescued = self.rescue_lane(row, wk)?;
+            // The rescue ran with one lane; restore the block's view before
+            // touching the wide buffers again (the data itself is untouched).
+            self.ensure_worker(wk, w);
+            if let Some((iters, residual)) = rescued {
+                let saved = wk.x_save.as_mut_slice();
+                let x = wk.x.as_slice();
+                for i in 0..n_hb {
+                    saved[i * w + lane] = x[i];
+                }
+                outcome.converged |= bit;
+                outcome.bad &= !bit;
+                outcome.iterations[lane] += iters;
+                outcome.residuals[lane] = residual;
+            }
+        }
+        self.ensure_worker(wk, w);
+        self.prepare_block(&self.fft, self.kernel, w, real, corner_rows, wk)?;
+        {
+            let x = wk.x.as_mut_slice();
+            let saved = wk.x_save.as_slice();
+            x[..n_hb * w].copy_from_slice(&saved[..n_hb * w]);
+        }
+        Ok(fallbacks)
+    }
+
+    /// Forward solve of one block: preparation, warm start, Newton, rescue.
+    fn forward_block(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        corner_rows: &[f64],
+        start: HbStart,
+        wk: &mut HbWorker,
+    ) -> Result<(NewtonOutcome, usize), CircuitError> {
+        self.prepare_block(&self.fft, kernel, w, real, corner_rows, wk)?;
+        let dc_ok =
+            start == HbStart::DcOp && self.cfg.dc_warm_start && self.dc_warm_start(real, wk);
+        let first = if dc_ok {
+            HbStart::DcOp
+        } else if start == HbStart::Warm {
+            HbStart::Warm
+        } else {
+            HbStart::Zero
+        };
+        self.init_x(real, w, first, wk);
+        let mut outcome = self.newton_block(&self.fft, kernel, w, real, wk)?;
+        let fallbacks = self.rescue_lanes(w, real, corner_rows, &mut outcome, wk)?;
+        Ok((outcome, fallbacks))
+    }
+
+    /// Copies the block solution into the caller's row-major buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn extract(
+        &self,
+        real: usize,
+        w: usize,
+        outcome: &NewtonOutcome,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        wk: &mut HbWorker,
+    ) {
+        let x = wk.x.as_slice();
+        for lane in 0..real {
+            for i in 0..self.n_hb {
+                out[lane * self.n_hb + i] = x[i * w + lane];
+            }
+            let bit = 1u32 << lane;
+            let ok = outcome.converged & bit != 0;
+            iterations[lane] = outcome.iterations[lane];
+            residuals[lane] = if outcome.bad & bit != 0 {
+                f64::NAN
+            } else {
+                outcome.residuals[lane]
+            };
+            converged[lane] = ok;
+        }
+    }
+
+    /// Forward solve of one block into caller buffers. `warm` (lane-strided
+    /// `N * K * W`) seeds every lane before a [`HbStart::Warm`] solve.
+    #[allow(clippy::too_many_arguments)]
+    fn run_block(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        corner_rows: &[f64],
+        start: HbStart,
+        warm: Option<&[f64]>,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        wk: &mut HbWorker,
+    ) -> Result<usize, CircuitError> {
+        self.ensure_worker(wk, w);
+        if let Some(warm) = warm {
+            let n = self.n_hb * w;
+            wk.x.as_mut_slice()[..n].copy_from_slice(&warm[..n]);
+        }
+        let (outcome, fallbacks) = self.forward_block(kernel, w, real, corner_rows, start, wk)?;
+        self.extract(real, w, &outcome, out, iterations, residuals, converged, wk);
+        Ok(fallbacks)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Frequency-domain adjoint
+// ----------------------------------------------------------------------
+
+impl HarmonicBalancePlan {
+    /// Solves `J^T lambda = rhs_t` on the factorisation at the converged
+    /// spectrum. Returns the lane mask with a usable solution.
+    fn solve_lambda(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        bad: u32,
+        wk: &mut HbWorker,
+    ) -> u32 {
+        let n = self.n_hb * w;
+        if let Some(lu) = &self.lu {
+            dc_simd::lu_solve_transpose_block(
+                kernel,
+                &lu.sched(),
+                &wk.vals.as_slice()[..lu.plan.n_slots * w],
+                &wk.inv.as_slice()[..n],
+                &wk.rhs_t.as_slice()[..n],
+                &mut wk.lambda.as_mut_slice()[..n],
+                &mut wk.tmp.as_mut_slice()[..n],
+                w,
+            );
+            return lane_mask(real) & !bad;
+        }
+        {
+            let rhs = wk.rhs_t.as_slice();
+            let gm = wk.gm_r.as_mut_slice();
+            gm[..n].copy_from_slice(&rhs[..n]);
+        }
+        let mask = self.gmres(fft, kernel, w, real, true, wk);
+        {
+            let u = wk.gm_u.as_slice();
+            let lambda = wk.lambda.as_mut_slice();
+            lambda[..n].copy_from_slice(&u[..n]);
+        }
+        mask & !bad
+    }
+
+    /// Accumulates `grad = -lambda^T dR/dp`: the hoisted linear / reactive
+    /// stamps, the time-domain nonlinear partials and the source partials.
+    fn gradient(&self, fft: &RealFftPlan, kernel: RealKernel, w: usize, wk: &mut HbWorker) {
+        let (k, m, h) = (self.k, self.m, self.h);
+        wk.grad.as_mut_slice()[..self.n_params.max(1) * w].fill(0.0);
+        if self.n_params == 0 {
+            return;
+        }
+        // (a) linear and reactive parameters.
+        {
+            let lambda = wk.lambda.as_slice();
+            let x = wk.x.as_slice();
+            let pad = wk.params_pad.as_slice();
+            let grad = wk.grad.as_mut_slice();
+            for pl in &self.param_lin {
+                let mut acc = [0.0f64; 8];
+                let rb = pl.row as usize * k * w;
+                let cb = pl.col as usize * k * w;
+                if !pl.reactive {
+                    for j in 0..k {
+                        let rj = rb + j * w;
+                        let cj = cb + j * w;
+                        for lane in 0..w {
+                            acc[lane] += lambda[rj + lane] * x[cj + lane];
+                        }
+                    }
+                } else {
+                    for kk in 1..=h {
+                        let wk_ = self.omega[kk];
+                        let c = rb + (2 * kk - 1) * w;
+                        let s = rb + 2 * kk * w;
+                        let xc = cb + (2 * kk - 1) * w;
+                        let xs = cb + 2 * kk * w;
+                        for lane in 0..w {
+                            acc[lane] += wk_
+                                * (lambda[c + lane] * x[xs + lane]
+                                    - lambda[s + lane] * x[xc + lane]);
+                        }
+                    }
+                }
+                for deriv in &pl.derivs {
+                    for lane in 0..w {
+                        let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                        let dval = param_deriv_factor(deriv, row);
+                        grad[deriv.param as usize * w + lane] -= pl.sign * acc[lane] * dval;
+                    }
+                }
+            }
+        }
+        // (b) nonlinear current and charge parameters.
+        if !self.nl_specs.is_empty() && self.pt_prog.n_outs() > 0 {
+            {
+                let lambda = wk.lambda.as_slice();
+                let mut time = TimeCtx {
+                    dvt: &mut wk.dvt,
+                    sample: &mut wk.sample,
+                    sample2: &mut wk.sample2,
+                    spec: &mut wk.spec,
+                    spec2: &mut wk.spec2,
+                    w_nl: &mut wk.w_nl,
+                    tout: &wk.tout,
+                    zero: &wk.zero,
+                };
+                self.adjoint_time_weights(fft, kernel, w, lambda, &mut time);
+            }
+            let w_nl = wk.w_nl.as_slice();
+            let ptout = wk.ptout.as_slice();
+            for cp in &self.cur_partials {
+                let weights = &w_nl[cp.spec as usize * m * w..][..m * w];
+                let values = &ptout[cp.out_idx as usize * m * w..][..m * w];
+                hb_contract_samples(
+                    kernel,
+                    w,
+                    m,
+                    cp.param,
+                    -1.0,
+                    weights,
+                    values,
+                    wk.grad.as_mut_slice(),
+                );
+            }
+            for qp in &self.q_partials {
+                let weights = &w_nl[qp.spec as usize * m * w..][..m * w];
+                let values = &ptout[qp.out_idx as usize * m * w..][..m * w];
+                hb_contract_samples(
+                    kernel,
+                    w,
+                    m,
+                    qp.param,
+                    -1.0,
+                    weights,
+                    values,
+                    wk.grad.as_mut_slice(),
+                );
+            }
+        }
+        // (c) sources: `R = ... - b`, so the partial enters with `+lambda`.
+        {
+            let lambda = wk.lambda.as_slice();
+            let grad = wk.grad.as_mut_slice();
+            for source in &self.static_sources {
+                if let RhsValue::Param(index) = source.value {
+                    let base = source.row as usize * k * w;
+                    for lane in 0..w {
+                        grad[index as usize * w + lane] += lambda[base + lane] * source.sign;
+                    }
+                }
+            }
+        }
+        for (wi, wave) in self.expr_waves.iter().enumerate() {
+            if !self
+                .src_partials
+                .iter()
+                .any(|partial| partial.wave as usize == wi)
+            {
+                continue;
+            }
+            {
+                let lambda = wk.lambda.as_slice();
+                let spec2 = wk.spec2.as_mut_slice();
+                spec2[..k * w].fill(0.0);
+                for &(row, sign) in &wave.rows {
+                    let base = row as usize * k * w;
+                    for i in 0..k * w {
+                        spec2[i] += sign * lambda[base + i];
+                    }
+                }
+                let sample = wk.sample.as_mut_slice();
+                fft.dft_transpose_to_time(&wk.spec2.as_slice()[..k * w], &mut sample[..m * w]);
+            }
+            let sample = wk.sample.as_slice();
+            let stout = wk.stout.as_slice();
+            for partial in self
+                .src_partials
+                .iter()
+                .filter(|partial| partial.wave as usize == wi)
+            {
+                let values = &stout[partial.out_idx as usize * m * w..][..m * w];
+                hb_contract_samples(
+                    kernel,
+                    w,
+                    m,
+                    partial.param,
+                    1.0,
+                    &sample[..m * w],
+                    values,
+                    wk.grad.as_mut_slice(),
+                );
+            }
+        }
+    }
+
+    /// Forward solve plus the frequency-domain adjoint of one block.
+    ///
+    /// With `d_loss` the VJP runs one cotangent per lane; without it the full
+    /// probe Jacobian `[lane][probe * K][param]` is produced, one transpose
+    /// solve per probe harmonic on a single factorisation. Returns the number
+    /// of converged lanes, the number of rescued lanes and the largest finite
+    /// residual.
+    #[allow(clippy::too_many_arguments)]
+    fn adjoint_block(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        corner_rows: &[f64],
+        probes: &[usize],
+        d_loss: Option<&[f64]>,
+        out_probes: &mut [f64],
+        mut out_grads: Option<&mut [f64]>,
+        mut out_sens: Option<&mut [f64]>,
+        wk: &mut HbWorker,
+    ) -> Result<(usize, usize, f64), CircuitError> {
+        let (k, n_params) = (self.k, self.n_params);
+        let n_probek = probes.len() * k;
+        let fft = &self.fft;
+        self.ensure_worker(wk, w);
+        let (outcome, fallbacks) =
+            self.forward_block(kernel, w, real, corner_rows, HbStart::DcOp, wk)?;
+        let summary = |converged: u32, fallbacks: usize| {
+            let count = converged.count_ones() as usize;
+            let mut max_res = 0.0f64;
+            for lane in 0..real {
+                if converged & (1 << lane) != 0 {
+                    max_res = max_res.max(outcome.residuals[lane]);
+                }
+            }
+            (count, fallbacks, max_res)
+        };
+        let full = lane_mask(real);
+        let converged = outcome.converged & full;
+        {
+            let x = wk.x.as_slice();
+            for lane in 0..real {
+                // A corner that did not converge has no steady state to
+                // report: its probes are NaN like its gradients.
+                if converged & (1 << lane) == 0 {
+                    out_probes[lane * n_probek..(lane + 1) * n_probek].fill(f64::NAN);
+                    continue;
+                }
+                for i in 0..n_probek {
+                    let (probe, harmonic) = (i / k, i % k);
+                    out_probes[lane * n_probek + i] = x[(probes[probe] * k + harmonic) * w + lane];
+                }
+            }
+        }
+        // Anything the adjoint does not overwrite stays NaN.
+        if let Some(out_grads) = out_grads.as_deref_mut() {
+            out_grads[..real * n_params].fill(f64::NAN);
+        }
+        if let Some(out_sens) = out_sens.as_deref_mut() {
+            out_sens[..real * n_probek * n_params].fill(f64::NAN);
+        }
+        if converged == 0 || n_params == 0 {
+            return Ok(summary(converged, fallbacks));
+        }
+        self.eval_time_state(fft, kernel, w, real, wk)?;
+        let mut bad = full & !converged;
+        if let Some(lu) = &self.lu {
+            self.assemble_jacobian(fft, kernel, w, wk);
+            let mask = dc_simd::factor_block(
+                kernel,
+                &lu.sched(),
+                &mut wk.vals.as_mut_slice()[..lu.plan.n_slots * w],
+                &mut wk.inv.as_mut_slice()[..self.n_hb * w],
+            );
+            bad |= mask;
+        } else {
+            self.build_preconditioner(kernel, w, wk);
+        }
+        if self.pt_prog.n_outs() > 0 {
+            eval_time_prog(
+                &self.pt_prog,
+                kernel,
+                w,
+                self.m,
+                self.dt(),
+                &self.inputs,
+                &wk.vt.as_slice(),
+                n_params,
+                &wk.params_pad.as_slice(),
+                real,
+                &mut wk.pt_vars.as_mut_slice()[..],
+                &mut wk.pt_outs.as_mut_slice()[..],
+                &wk.pt_var_ptrs,
+                &wk.pt_out_ptrs,
+                &mut wk.ptout.as_mut_slice()[..],
+            )?;
+        }
+        let vjp = d_loss.is_some();
+        let n_cotangents = if vjp { 1 } else { n_probek };
+        for c in 0..n_cotangents {
+            {
+                let rhs = wk.rhs_t.as_mut_slice();
+                rhs[..self.n_hb * w].fill(0.0);
+                if let Some(d_loss) = d_loss {
+                    for lane in 0..real {
+                        for i in 0..n_probek {
+                            let (probe, harmonic) = (i / k, i % k);
+                            rhs[(probes[probe] * k + harmonic) * w + lane] =
+                                d_loss[lane * n_probek + i];
+                        }
+                    }
+                } else {
+                    let (probe, harmonic) = (c / k, c % k);
+                    for lane in 0..w {
+                        rhs[(probes[probe] * k + harmonic) * w + lane] = 1.0;
+                    }
+                }
+            }
+            let ok = self.solve_lambda(fft, kernel, w, real, bad, wk);
+            self.gradient(fft, kernel, w, wk);
+            let grad = wk.grad.as_slice();
+            for lane in 0..real {
+                let valid = ok & (1 << lane) != 0;
+                if let Some(out_grads) = out_grads.as_deref_mut() {
+                    for q in 0..n_params {
+                        out_grads[lane * n_params + q] =
+                            if valid { grad[q * w + lane] } else { f64::NAN };
+                    }
+                }
+                if let Some(out_sens) = out_sens.as_deref_mut() {
+                    let base = (lane * n_probek + c) * n_params;
+                    for q in 0..n_params {
+                        out_sens[base + q] = if valid { grad[q * w + lane] } else { f64::NAN };
+                    }
+                }
+            }
+        }
+        Ok(summary(converged, fallbacks))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Public solve entry points
+// ----------------------------------------------------------------------
+
+impl HarmonicBalancePlan {
+    fn check_corners(&self, corners: &[f64], n_corners: usize) -> Result<(), CircuitError> {
+        if corners.len() != n_corners * self.n_params {
+            return Err(CircuitError::Shape(format!(
+                "expected {} parameter values, got {}",
+                n_corners * self.n_params,
+                corners.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_probes(&self, probes: &[usize]) -> Result<(), CircuitError> {
+        for &probe in probes {
+            if probe >= self.n {
+                return Err(CircuitError::Shape(format!(
+                    "probe {probe} is outside the {} MNA unknowns",
+                    self.n
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn infer_corners(
+        &self,
+        corners: &[f64],
+        aux_len: usize,
+        aux_unit: usize,
+    ) -> Result<usize, CircuitError> {
+        if self.n_params > 0 {
+            if corners.len() % self.n_params != 0 {
+                return Err(CircuitError::Shape(format!(
+                    "expected a whole number of {}-value corner rows, got {}",
+                    self.n_params,
+                    corners.len()
+                )));
+            }
+            Ok(corners.len() / self.n_params)
+        } else {
+            if aux_unit == 0 || aux_len % aux_unit != 0 {
+                return Err(CircuitError::Shape(
+                    "cannot infer the corner count from the cotangent length".into(),
+                ));
+            }
+            Ok(aux_len / aux_unit)
+        }
+    }
+
+    /// Zero-allocation batch solve into caller-owned status buffers.
+    ///
+    /// `corners` is row-major (`n_corners * param_count()`), `out` receives
+    /// the row-major spectra (`n_corners * N * K`, unknown-major with `K`
+    /// harmonics per unknown). Returns the number of corners that needed the
+    /// cold RF-drive source-stepping rescue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_batch_into_with_status(
+        &self,
+        corners: &[f64],
+        n_corners: usize,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+    ) -> Result<usize, CircuitError> {
+        if n_corners == 0 {
+            return Ok(0);
+        }
+        self.check_corners(corners, n_corners)?;
+        if out.len() < n_corners * self.n_hb {
+            return Err(CircuitError::Shape("HB output buffer is too short".into()));
+        }
+        if iterations.len() < n_corners
+            || residuals.len() < n_corners
+            || converged.len() < n_corners
+        {
+            return Err(CircuitError::Shape("HB status buffer is too short".into()));
+        }
+        let (kernel, w) = (self.kernel, self.w);
+        let n_blocks = n_corners.div_ceil(w);
+        iterations[..n_corners].fill(0);
+        residuals[..n_corners].fill(f64::INFINITY);
+        converged[..n_corners].fill(false);
+        let mut fallback_cases = 0usize;
+        let parallel = n_blocks > 1 && n_corners >= 2 * w && !cfg!(target_arch = "wasm32");
+        if !parallel {
+            for block in 0..n_blocks {
+                let case0 = block * w;
+                let real = (n_corners - case0).min(w);
+                let rows = &corners[case0 * self.n_params..(case0 + real) * self.n_params];
+                fallback_cases += with_worker(|wk| {
+                    self.run_block(
+                        kernel,
+                        w,
+                        real,
+                        rows,
+                        HbStart::DcOp,
+                        None,
+                        &mut out[case0 * self.n_hb..(case0 + real) * self.n_hb],
+                        &mut iterations[case0..case0 + real],
+                        &mut residuals[case0..case0 + real],
+                        &mut converged[case0..case0 + real],
+                        wk,
+                    )
+                })?;
+            }
+        } else {
+            let out_ptr = SendPtr(out.as_mut_ptr());
+            let it_ptr = SendPtr(iterations.as_mut_ptr());
+            let res_ptr = SendPtr(residuals.as_mut_ptr());
+            let conv_ptr = SendPtr(converged.as_mut_ptr());
+            let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
+            let fallback_total = std::sync::atomic::AtomicUsize::new(0);
+            let this = self;
+            zym_core::for_each(n_blocks, |block| {
+                if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                    return;
+                }
+                let case0 = block * w;
+                let real = (n_corners - case0).min(w);
+                let rows = &corners[case0 * this.n_params..(case0 + real) * this.n_params];
+                // SAFETY: every block owns a disjoint corner range of every
+                // output array.
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.offset(case0 * this.n_hb).0,
+                        real * this.n_hb,
+                    )
+                };
+                let it_slice =
+                    unsafe { std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real) };
+                let res_slice =
+                    unsafe { std::slice::from_raw_parts_mut(res_ptr.offset(case0).0, real) };
+                let conv_slice =
+                    unsafe { std::slice::from_raw_parts_mut(conv_ptr.offset(case0).0, real) };
+                let run = with_worker(|wk| {
+                    this.run_block(
+                        kernel,
+                        w,
+                        real,
+                        rows,
+                        HbStart::DcOp,
+                        None,
+                        out_slice,
+                        it_slice,
+                        res_slice,
+                        conv_slice,
+                        wk,
+                    )
+                });
+                match run {
+                    Ok(count) => {
+                        fallback_total.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        if let Ok(mut slot) = failure.lock() {
+                            slot.get_or_insert(error);
+                        }
+                    }
+                }
+            });
+            if let Some(error) = failure.into_inner().unwrap_or(None) {
+                return Err(error);
+            }
+            fallback_cases = fallback_total.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(fallback_cases)
+    }
+
+    /// Zero-allocation batch solve. `out` receives `n_corners * N * K` values.
+    ///
+    /// The per-corner status arrays of the result are empty on this entry
+    /// point; use [`HarmonicBalancePlan::solve_batch_into_with_status`] or
+    /// [`HarmonicBalancePlan::solve_batch`] for those.
+    pub fn solve_batch_into(
+        &self,
+        corners: &[f64],
+        n_corners: usize,
+        out: &mut [f64],
+    ) -> Result<HbBatchResult, CircuitError> {
+        let n_blocks = n_corners.div_ceil(self.w);
+        let fallback_cases = HB_STATUS.with(|cell| {
+            let mut status = cell.borrow_mut();
+            let status = &mut *status;
+            status.iterations.resize(n_corners.max(1), 0);
+            status.residuals.resize(n_corners.max(1), f64::INFINITY);
+            status.converged.resize(n_corners.max(1), false);
+            self.solve_batch_into_with_status(
+                corners,
+                n_corners,
+                out,
+                &mut status.iterations,
+                &mut status.residuals,
+                &mut status.converged,
+            )
+        })?;
+        let result = HB_STATUS.with(|cell| {
+            let status = cell.borrow();
+            HbBatchResult::aggregate(
+                n_corners,
+                fallback_cases,
+                n_blocks,
+                &status.iterations,
+                &status.residuals,
+                &status.converged,
+                false,
+            )
+        });
+        Ok(result)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Adjoint entry points
+// ----------------------------------------------------------------------
+
+impl HarmonicBalancePlan {
+    /// Shared driver of both adjoint entry points.
+    ///
+    /// `out_probes` receives `[corner][probe * K]`; either `out_grads`
+    /// (`[corner][param]`, one cotangent per corner) or `out_sens`
+    /// (`[corner][probe * K][param]`, the full probe Jacobian) is filled.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_adjoint_batch(
+        &self,
+        corners: &[f64],
+        n_corners: usize,
+        probes: &[usize],
+        d_loss: Option<&[f64]>,
+        out_probes: &mut [f64],
+        out_grads: Option<&mut [f64]>,
+        out_sens: Option<&mut [f64]>,
+    ) -> Result<HbBatchResult, CircuitError> {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+        let (n_params, n_probek) = (self.n_params, probes.len() * self.k);
+        self.check_corners(corners, n_corners)?;
+        self.check_probes(probes)?;
+        if out_probes.len() < n_corners * n_probek {
+            return Err(CircuitError::Shape(
+                "HB probe output buffer is too short".into(),
+            ));
+        }
+        if let Some(dl) = d_loss {
+            if dl.len() < n_corners * n_probek {
+                return Err(CircuitError::Shape(
+                    "HB cotangent buffer is too short".into(),
+                ));
+            }
+        }
+        if let Some(grads) = out_grads.as_ref() {
+            if grads.len() < n_corners * n_params {
+                return Err(CircuitError::Shape(
+                    "HB gradient output buffer is too short".into(),
+                ));
+            }
+        }
+        if let Some(sens) = out_sens.as_ref() {
+            if sens.len() < n_corners * n_probek * n_params {
+                return Err(CircuitError::Shape(
+                    "HB sensitivity output buffer is too short".into(),
+                ));
+            }
+        }
+        let (kernel, w) = (self.kernel, self.w);
+        let n_blocks = n_corners.div_ceil(w);
+        if n_corners == 0 {
+            return Ok(HbBatchResult {
+                cases: 0,
+                blocks: 0,
+                ..HbBatchResult::default()
+            });
+        }
+        let parallel = n_blocks > 1 && n_corners >= 2 * w && !cfg!(target_arch = "wasm32");
+        let out_ptr = SendPtr(out_probes.as_mut_ptr());
+        let grads_ptr = out_grads.as_ref().map(|g| SendPtr(g.as_ptr() as *mut f64));
+        let sens_ptr = out_sens.as_ref().map(|s| SendPtr(s.as_ptr() as *mut f64));
+        let fallback_total = AtomicUsize::new(0);
+        let converged_total = AtomicUsize::new(0);
+        let max_res_bits = AtomicU64::new(0);
+        let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
+        let this = self;
+        let run = |block: usize| {
+            if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                return;
+            }
+            let case0 = block * w;
+            let real = (n_corners - case0).min(w);
+            let rows = &corners[case0 * n_params..(case0 + real) * n_params];
+            let dl = d_loss.map(|dl| &dl[case0 * n_probek..(case0 + real) * n_probek]);
+            // SAFETY: every block owns a disjoint corner range of every output
+            // array.
+            let probes_out = unsafe {
+                std::slice::from_raw_parts_mut(out_ptr.offset(case0 * n_probek).0, real * n_probek)
+            };
+            let grads = grads_ptr.map(|ptr| unsafe {
+                std::slice::from_raw_parts_mut(ptr.0.add(case0 * n_params), real * n_params)
+            });
+            let sens = sens_ptr.map(|ptr| unsafe {
+                std::slice::from_raw_parts_mut(
+                    ptr.0.add(case0 * n_probek * n_params),
+                    real * n_probek * n_params,
+                )
+            });
+            let run = with_worker(|wk| {
+                this.adjoint_block(
+                    kernel, w, real, rows, probes, dl, probes_out, grads, sens, wk,
+                )
+            });
+            match run {
+                Ok((converged, fallbacks, max_res)) => {
+                    fallback_total.fetch_add(fallbacks, Relaxed);
+                    converged_total.fetch_add(converged, Relaxed);
+                    max_res_bits.fetch_max(max_res.to_bits(), Relaxed);
+                }
+                Err(error) => {
+                    if let Ok(mut slot) = failure.lock() {
+                        slot.get_or_insert(error);
+                    }
+                }
+            }
+        };
+        if parallel {
+            zym_core::for_each(n_blocks, run);
+        } else {
+            for block in 0..n_blocks {
+                run(block);
+            }
+        }
+        if let Some(error) = failure.into_inner().unwrap_or(None) {
+            return Err(error);
+        }
+        let converged = converged_total.load(Relaxed);
+        Ok(HbBatchResult {
+            cases: n_corners,
+            converged,
+            failed: n_corners - converged,
+            fallback_cases: fallback_total.load(Relaxed),
+            blocks: n_blocks,
+            iterations: Vec::new(),
+            residuals: Vec::new(),
+            converged_mask: Vec::new(),
+            max_residual: f64::from_bits(max_res_bits.load(Relaxed)),
+            avg_iterations: 0.0,
+        })
+    }
+
+    /// Exact adjoint VJP of the converged periodic steady state.
+    ///
+    /// `corners` is `n_corners * param_count`, `probes` lists MNA unknowns,
+    /// `d_loss` is `n_corners * (probes.len() * K)` cotangents in the packed
+    /// `[c_0, c_1, s_1, ..., c_H, s_H]` order, `out_probes` receives the probe
+    /// spectra (`n_corners * probes.len() * K`) and `out_grads` the parameter
+    /// gradients (`n_corners * param_count`). The corner count is inferred
+    /// from the buffer lengths. One transpose solve per corner; no heap
+    /// allocation once the thread-local scratch is warm.
+    ///
+    /// The returned status carries `cases`, `converged` and `failed` only
+    /// (the per-corner arrays stay empty); a corner whose forward solve did
+    /// not converge writes NaN into its probe and gradient rows.
+    pub fn solve_batch_vjp_into(
+        &self,
+        corners: &[f64],
+        probes: &[usize],
+        d_loss: &[f64],
+        out_probes: &mut [f64],
+        out_grads: &mut [f64],
+    ) -> Result<HbBatchResult, CircuitError> {
+        let n_corners = self.infer_corners(corners, d_loss.len(), probes.len() * self.k)?;
+        self.solve_adjoint_batch(
+            corners,
+            n_corners,
+            probes,
+            Some(d_loss),
+            out_probes,
+            Some(out_grads),
+            None,
+        )
+    }
+
+    /// Exact full probe Jacobian `dX_probe / dp` of the periodic steady state.
+    ///
+    /// The output layout is `[corner][probe * K][param]`. `J(X*)` is factored
+    /// once per block and reused by one transpose solve per probe harmonic, so
+    /// the cost is `O(probes * K)` transpose solves and independent of the
+    /// parameter count.
+    pub fn solve_batch_sensitivities_into(
+        &self,
+        corners: &[f64],
+        probes: &[usize],
+        out_probes: &mut [f64],
+        out_sensitivities: &mut [f64],
+    ) -> Result<HbBatchResult, CircuitError> {
+        let n_corners = self.infer_corners(corners, out_probes.len(), probes.len() * self.k)?;
+        self.solve_adjoint_batch(
+            corners,
+            n_corners,
+            probes,
+            None,
+            out_probes,
+            None,
+            Some(out_sensitivities),
+        )
+    }
+
+    /// Allocating [`Self::solve_batch_vjp_into`] wrapper.
+    pub fn solve_batch_vjp(
+        &self,
+        corners: &[f64],
+        probes: &[usize],
+        d_loss: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>, HbBatchResult), CircuitError> {
+        let n_probek = probes.len() * self.k;
+        let n_corners = self.infer_corners(corners, d_loss.len(), n_probek)?;
+        let mut out_probes = vec![0.0; n_corners * n_probek];
+        let mut grads = vec![0.0; n_corners * self.n_params];
+        let result =
+            self.solve_batch_vjp_into(corners, probes, d_loss, &mut out_probes, &mut grads)?;
+        Ok((out_probes, grads, result))
+    }
+
+    /// Allocating [`Self::solve_batch_sensitivities_into`] wrapper.
+    pub fn solve_batch_sensitivities(
+        &self,
+        corners: &[f64],
+        probes: &[usize],
+    ) -> Result<(Vec<f64>, Vec<f64>, HbBatchResult), CircuitError> {
+        let n_probek = probes.len() * self.k;
+        let n_corners = self.infer_corners(corners, 0, n_probek)?;
+        let mut out_probes = vec![0.0; n_corners * n_probek];
+        let mut sens = vec![0.0; n_corners * n_probek * self.n_params];
+        let result =
+            self.solve_batch_sensitivities_into(corners, probes, &mut out_probes, &mut sens)?;
+        Ok((out_probes, sens, result))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Allocating wrappers and the warm-started RF sweep
+// ----------------------------------------------------------------------
+
+impl HarmonicBalancePlan {
+    /// Allocating batch solve: the dense spectra (`n_corners * N * K`) plus
+    /// the per-corner Newton status.
+    pub fn solve_batch(
+        &self,
+        corners: &[f64],
+        n_corners: usize,
+    ) -> Result<(Vec<f64>, HbBatchResult), CircuitError> {
+        let mut out = vec![0.0; n_corners * self.n_hb];
+        let mut iterations = vec![0usize; n_corners];
+        let mut residuals = vec![f64::INFINITY; n_corners];
+        let mut converged = vec![false; n_corners];
+        let fallback_cases = self.solve_batch_into_with_status(
+            corners,
+            n_corners,
+            &mut out,
+            &mut iterations,
+            &mut residuals,
+            &mut converged,
+        )?;
+        let result = HbBatchResult::aggregate(
+            n_corners,
+            fallback_cases,
+            n_corners.div_ceil(self.w),
+            &iterations,
+            &residuals,
+            &converged,
+            true,
+        );
+        Ok((out, result))
+    }
+
+    /// Solves one periodic steady state and returns its dense spectrum.
+    pub fn solve_single(&self, params: &[f64]) -> Result<Vec<f64>, CircuitError> {
+        let mut out = vec![0.0; self.n_hb];
+        self.solve_single_into(params, &mut out)?;
+        Ok(out)
+    }
+
+    /// Solves one periodic steady state into a caller buffer (`N * K` values).
+    pub fn solve_single_into(
+        &self,
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<HbBatchResult, CircuitError> {
+        if params.len() != self.n_params {
+            return Err(CircuitError::Shape(format!(
+                "expected {} parameter values, got {}",
+                self.n_params,
+                params.len()
+            )));
+        }
+        self.solve_batch_into(params, 1, out)
+    }
+
+    /// One parallel chunk of a warm-started RF sweep. The slices start at the
+    /// first case of chunk block `first_block`.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_chunk(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        first_block: usize,
+        end_block: usize,
+        n_cases: usize,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+    ) -> Result<usize, CircuitError> {
+        let (n_params, n_hb) = (self.n_params, self.n_hb);
+        let case0 = first_block * w;
+        let mut corners = vec![0.0f64; w * n_params];
+        let mut warm = vec![0.0f64; n_hb * w];
+        let mut fallbacks = 0usize;
+        with_worker(|wk| {
+            for block in first_block..end_block {
+                let block_case0 = block * w;
+                let real = (n_cases - block_case0).min(w);
+                for lane in 0..real {
+                    let row = &mut corners[lane * n_params..(lane + 1) * n_params];
+                    row.copy_from_slice(base_params);
+                    row[param_index] = sweep_values[block_case0 + lane];
+                }
+                let first = block == first_block;
+                let offset = (block_case0 - case0) * n_hb;
+                fallbacks += self.run_block(
+                    kernel,
+                    w,
+                    real,
+                    &corners[..real * n_params],
+                    if first { HbStart::DcOp } else { HbStart::Warm },
+                    if first { None } else { Some(&warm[..]) },
+                    &mut out[offset..offset + real * n_hb],
+                    &mut iterations[block_case0 - case0..block_case0 - case0 + real],
+                    &mut residuals[block_case0 - case0..block_case0 - case0 + real],
+                    &mut converged[block_case0 - case0..block_case0 - case0 + real],
+                    wk,
+                )?;
+                // The next block starts from the last converged case of this
+                // block, broadcast to every lane.
+                let local = (0..real)
+                    .rev()
+                    .find(|&lane| converged[block_case0 - case0 + lane]);
+                if let Some(lane) = local {
+                    let last = (block_case0 - case0 + lane) * n_hb;
+                    let row = &out[last..last + n_hb];
+                    for dest in 0..w {
+                        for (i, &value) in row.iter().enumerate() {
+                            warm[i * w + dest] = value;
+                        }
+                    }
+                }
+            }
+            Ok(fallbacks)
+        })
+    }
+
+    /// Warm-started 1-D RF sweep: `sweep_values[i]` replaces parameter
+    /// `param_index` while all other parameters stay at `base_params`.
+    ///
+    /// Consecutive lockstep blocks warm-start from the last converged case of
+    /// the previous block (broadcast to every lane), and the sweep is split
+    /// into as many independent chunks as there are workers. `out` receives
+    /// the dense spectra (`n_cases * N * K`).
+    pub fn solve_sweep_into(
+        &self,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+        out: &mut [f64],
+    ) -> Result<HbBatchResult, CircuitError> {
+        if param_index >= self.n_params {
+            return Err(CircuitError::Shape(format!(
+                "sweep parameter {param_index} out of range ({} parameters)",
+                self.n_params
+            )));
+        }
+        if base_params.len() != self.n_params {
+            return Err(CircuitError::Shape(format!(
+                "expected {} base parameters, got {}",
+                self.n_params,
+                base_params.len()
+            )));
+        }
+        let n_cases = sweep_values.len();
+        if out.len() < n_cases * self.n_hb {
+            return Err(CircuitError::Shape(
+                "HB sweep output buffer is too short".into(),
+            ));
+        }
+        let (kernel, w) = (self.kernel, self.w);
+        let n_blocks = n_cases.div_ceil(w);
+        let n_hb = self.n_hb;
+        let mut iterations = vec![0usize; n_cases];
+        let mut residuals = vec![f64::INFINITY; n_cases];
+        let mut converged = vec![false; n_cases];
+        let n_chunks = if n_blocks <= 1 || cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            crate::dc_nonlinear::chunk_count(n_blocks)
+        };
+        let blocks_per_chunk = n_blocks.div_ceil(n_chunks);
+        let fallback_cases: usize;
+        if n_chunks <= 1 {
+            fallback_cases = self.sweep_chunk(
+                kernel,
+                w,
+                0,
+                n_blocks,
+                n_cases,
+                param_index,
+                sweep_values,
+                base_params,
+                out,
+                &mut iterations,
+                &mut residuals,
+                &mut converged,
+            )?;
+        } else {
+            let out_ptr = SendPtr(out.as_mut_ptr());
+            let it_ptr = SendPtr(iterations.as_mut_ptr());
+            let res_ptr = SendPtr(residuals.as_mut_ptr());
+            let conv_ptr = SendPtr(converged.as_mut_ptr());
+            let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
+            let fallback_total = std::sync::atomic::AtomicUsize::new(0);
+            let this = self;
+            zym_core::for_each(n_chunks, |chunk| {
+                if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                    return;
+                }
+                let first = chunk * blocks_per_chunk;
+                let end = ((chunk + 1) * blocks_per_chunk).min(n_blocks);
+                if first >= end {
+                    return;
+                }
+                let case0 = first * w;
+                let real_end = (end * w).min(n_cases);
+                // SAFETY: every chunk owns a disjoint case range.
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.offset(case0 * n_hb).0,
+                        (real_end - case0) * n_hb,
+                    )
+                };
+                let it_slice = unsafe {
+                    std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real_end - case0)
+                };
+                let res_slice = unsafe {
+                    std::slice::from_raw_parts_mut(res_ptr.offset(case0).0, real_end - case0)
+                };
+                let conv_slice = unsafe {
+                    std::slice::from_raw_parts_mut(conv_ptr.offset(case0).0, real_end - case0)
+                };
+                match this.sweep_chunk(
+                    kernel,
+                    w,
+                    first,
+                    end,
+                    n_cases,
+                    param_index,
+                    sweep_values,
+                    base_params,
+                    out_slice,
+                    it_slice,
+                    res_slice,
+                    conv_slice,
+                ) {
+                    Ok(count) => {
+                        fallback_total.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        if let Ok(mut slot) = failure.lock() {
+                            slot.get_or_insert(error);
+                        }
+                    }
+                }
+            });
+            if let Some(error) = failure.into_inner().unwrap_or(None) {
+                return Err(error);
+            }
+            fallback_cases = fallback_total.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(HbBatchResult::aggregate(
+            n_cases,
+            fallback_cases,
+            n_blocks,
+            &iterations,
+            &residuals,
+            &converged,
+            true,
+        ))
+    }
+
+    /// Allocating [`Self::solve_sweep_into`] wrapper.
+    pub fn solve_sweep(
+        &self,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+    ) -> Result<(Vec<f64>, HbBatchResult), CircuitError> {
+        let mut out = vec![0.0; sweep_values.len() * self.n_hb];
+        let result = self.solve_sweep_into(param_index, sweep_values, base_params, &mut out)?;
+        Ok((out, result))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Netlist entry points
+// ----------------------------------------------------------------------
+
+/// Builds the symbolic SPICE SIN `v_offset + v_amp * sin(2 pi f t)` as a
+/// [`Waveform::Expr`] over the netlist time symbol.
+fn sine_wave_expr(
+    netlist: &NonlinearNetlist,
+    v_offset: ExprId,
+    v_amp: ExprId,
+    freq_hz: f64,
+) -> Waveform {
+    let arena = netlist.arena();
+    let rk = RegionKind::Base;
+    let time = netlist.time_symbol();
+    let time_expr = arena.intern_sym(rk, time);
+    let rate = number_expr(arena, std::f64::consts::TAU * freq_hz);
+    let angle = arena.mul(rk, &[time_expr, rate]);
+    let sine = arena.intern_fun(rk, zym_core::FunKind::Sin, &[angle]);
+    let value = arena.add(rk, &[v_offset, arena.mul(rk, &[v_amp, sine])]);
+    Waveform::Expr {
+        expr: value,
+        time_sym: time,
+    }
+}
+
+/// DC value of a symbolic sine offset: zero, a bare parameter symbol or a
+/// constant reach the DC plan exactly; a compound expression holds `0`
+/// because the DC plan takes `Sym` or a number.
+fn sine_offset_dc(netlist: &NonlinearNetlist, v_offset: ExprId) -> crate::netlist::ElemValue {
+    let arena = netlist.arena();
+    let node = arena.node(v_offset);
+    if node.op() == zym_core::Op::Sym {
+        return crate::netlist::ElemValue::Sym(SymbolId(node.payload));
+    }
+    match zym_jit::eval_f64(arena, v_offset) {
+        Ok(value) if value.is_finite() => crate::netlist::ElemValue::Numeric(value),
+        _ => crate::netlist::ElemValue::Numeric(0.0),
+    }
+}
+
+impl NonlinearNetlist {
+    /// Compiles a Harmonic Balance plan for `harmonics` harmonics of `f0`
+    /// (default [`HbConfig`]).
+    pub fn compile_hb_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+    ) -> Result<HarmonicBalancePlan, CircuitError> {
+        HarmonicBalancePlan::compile(self, &HbConfig::new(f0, harmonics))
+    }
+
+    /// Compiles a Harmonic Balance plan from a full configuration.
+    pub fn compile_hb_plan_with_config(
+        &self,
+        config: &HbConfig,
+    ) -> Result<HarmonicBalancePlan, CircuitError> {
+        HarmonicBalancePlan::compile(self, config)
+    }
+
+    /// Adds a SPICE SIN voltage source `v_offset + v_amp * sin(2 pi f t)` with
+    /// symbolic offset / amplitude expressions (per-corner parameters).
+    ///
+    /// The source has no closed-form waveform, so it is driven through one
+    /// compiled [`Waveform::Expr`] whose parameter partials feed the adjoint.
+    /// At DC the element holds `v_offset` (zero, a bare parameter symbol or a
+    /// constant exactly; a compound expression holds `0`), so the DC plan and
+    /// the HB warm start see the right bias.
+    pub fn add_vsrc_sine_expr(
+        &mut self,
+        p: NodeId,
+        n: NodeId,
+        v_offset: ExprId,
+        v_amp: ExprId,
+        freq_hz: f64,
+    ) -> usize {
+        let dc = sine_offset_dc(self, v_offset);
+        let index = self.add_vsrc(p, n, dc);
+        self.push_waveform(index, sine_wave_expr(self, v_offset, v_amp, freq_hz));
+        index
+    }
+
+    /// Adds a SPICE SIN current source `i_offset + i_amp * sin(2 pi f t)` with
+    /// symbolic offset / amplitude expressions; the DC value follows the same
+    /// rule as [`NonlinearNetlist::add_vsrc_sine_expr`].
+    pub fn add_isrc_sine_expr(
+        &mut self,
+        p: NodeId,
+        n: NodeId,
+        i_offset: ExprId,
+        i_amp: ExprId,
+        freq_hz: f64,
+    ) -> usize {
+        let dc = sine_offset_dc(self, i_offset);
+        let index = self.add_isrc(p, n, dc);
+        self.push_waveform(index, sine_wave_expr(self, i_offset, i_amp, freq_hz));
+        index
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parametric diode detector (symbolic drive, diode current + charge).
+    fn detector() -> (NonlinearNetlist, [f64; 3]) {
+        let mut net = NonlinearNetlist::new();
+        let vin = net.node("vin");
+        let out = net.node("out");
+        let amp = net.param("amp");
+        let is = net.param("is");
+        let tt = net.param("tt");
+        let expr =
+            |net: &NonlinearNetlist, sym: SymbolId| net.arena().intern_sym(RegionKind::Base, sym);
+        net.add_vsrc_sine_expr(vin, GND, ExprId::ZERO, expr(&net, amp), 1.0e6);
+        net.add_resistor(vin, out, 1.0e3);
+        net.add_diode_with_cap(
+            out,
+            GND,
+            expr(&net, is),
+            2.0 * 0.025_852,
+            2.0e-12,
+            0.7,
+            0.35,
+            0.5,
+            expr(&net, tt),
+        )
+        .expect("diode");
+        net.add_capacitor(out, GND, 47e-12);
+        (net, [0.6, 1.0e-14, 0.5e-9])
+    }
+
+    fn noise(seed: u64) -> f64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        x ^= x >> 33;
+        ((x >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    }
+
+    /// `J` and `J^T` column by column on the scalar kernel: every entry of the
+    /// transposed product is the mirrored entry of the forward product,
+    /// including the DC row / column weights (`E^T` is not `D`).
+    #[test]
+    fn dense_jacobian_and_transpose_agree() {
+        let (net, params) = detector();
+        let config = HbConfig::new(1.0e6, 3)
+            .with_linear_solver(HbLinearSolver::Gmres)
+            .with_simd(SimdMode::Off);
+        let plan = HarmonicBalancePlan::compile(&net, &config).expect("plan");
+        let (kernel, w) = (plan.kernel, plan.w);
+        let (x0, status) = plan.solve_batch(&params, 1).expect("solve");
+        assert_eq!(status.converged, 1);
+        let n = plan.n_hb;
+        with_worker(|wk| {
+            plan.ensure_worker(wk, w);
+            plan.prepare_block(&plan.fft, kernel, w, 1, &params, wk)
+                .expect("prepare");
+            {
+                let x = wk.x.as_mut_slice();
+                x[..n].copy_from_slice(&x0);
+            }
+            plan.eval_time_state(&plan.fft, kernel, w, 1, wk)
+                .expect("time state");
+            let mut j = vec![vec![0.0; n]; n];
+            let mut jt = vec![vec![0.0; n]; n];
+            for c in 0..n {
+                let mut e = vec![0.0; n];
+                e[c] = 1.0;
+                let mut col = vec![0.0; n];
+                let mut row = vec![0.0; n];
+                let HbWorker {
+                    dvt,
+                    sample,
+                    sample2,
+                    spec,
+                    spec2,
+                    w_nl,
+                    tout,
+                    zero,
+                    lin_coeff,
+                    ..
+                } = wk;
+                let mut time = TimeCtx {
+                    dvt,
+                    sample,
+                    sample2,
+                    spec,
+                    spec2,
+                    w_nl,
+                    tout,
+                    zero,
+                };
+                plan.jvp(
+                    &plan.fft,
+                    kernel,
+                    w,
+                    false,
+                    &e,
+                    &mut col,
+                    &mut time,
+                    lin_coeff.as_slice(),
+                );
+                plan.jvp(
+                    &plan.fft,
+                    kernel,
+                    w,
+                    true,
+                    &e,
+                    &mut row,
+                    &mut time,
+                    lin_coeff.as_slice(),
+                );
+                for r in 0..n {
+                    j[r][c] = col[r];
+                    jt[r][c] = row[r];
+                }
+            }
+            // Scale-free: compare against the largest entry of the block.
+            let top = j
+                .iter()
+                .flatten()
+                .chain(jt.iter().flatten())
+                .map(|v| v.abs())
+                .fold(0.0f64, f64::max);
+            let mut worst = 0.0f64;
+            for r in 0..n {
+                for c in 0..n {
+                    worst = worst.max((j[r][c] - jt[c][r]).abs());
+                }
+            }
+            assert!(worst < 1e-13 * top, "asymmetry {worst:e} (scale {top:e})");
+        });
+    }
+
+    /// `<u, J v> == <v, J^T u>` for the matrix-free products, and the direct
+    /// solver's assembled Jacobian is the same operator `J`.
+    #[test]
+    fn transpose_jvp_is_the_adjoint_of_the_jvp_and_of_the_assembled_jacobian() {
+        let (net, params) = detector();
+        for solver in [HbLinearSolver::DirectSparse, HbLinearSolver::Gmres] {
+            for mode in [SimdMode::Off, SimdMode::Avx2, SimdMode::Avx512] {
+                let config = HbConfig::new(1.0e6, 5)
+                    .with_linear_solver(solver)
+                    .with_simd(mode);
+                let plan = HarmonicBalancePlan::compile(&net, &config).expect("plan");
+                let (kernel, w) = (plan.kernel, plan.w);
+                if !dc_simd::available(kernel) || plan.fft.lanes() != w {
+                    continue;
+                }
+                let (x0, status) = plan.solve_batch(&params, 1).expect("solve");
+                assert_eq!(status.converged, 1);
+                let n = plan.n_hb * w;
+                with_worker(|wk| {
+                    plan.ensure_worker(wk, w);
+                    plan.prepare_block(&plan.fft, kernel, w, 1, &params, wk)
+                        .expect("prepare");
+                    {
+                        let x = wk.x.as_mut_slice();
+                        for i in 0..plan.n_hb {
+                            for lane in 0..w {
+                                x[i * w + lane] = x0[i];
+                            }
+                        }
+                    }
+                    plan.eval_time_state(&plan.fft, kernel, w, 1, wk)
+                        .expect("time state");
+                    let v: Vec<f64> = (0..n).map(|i| noise(i as u64 + 3)).collect();
+                    let u: Vec<f64> = (0..n).map(|i| noise(i as u64 + 77)).collect();
+                    let (mut jv, mut jtu) = (vec![0.0; n], vec![0.0; n]);
+                    let dot = |a: &[f64], b: &[f64]| -> f64 {
+                        hb_dot_lane(kernel, w, plan.n_hb, a, b)[0]
+                    };
+                    {
+                        let HbWorker {
+                            dvt,
+                            sample,
+                            sample2,
+                            spec,
+                            spec2,
+                            w_nl,
+                            tout,
+                            zero,
+                            lin_coeff,
+                            ..
+                        } = wk;
+                        let mut time = TimeCtx {
+                            dvt,
+                            sample,
+                            sample2,
+                            spec,
+                            spec2,
+                            w_nl,
+                            tout,
+                            zero,
+                        };
+                        plan.jvp(
+                            &plan.fft,
+                            kernel,
+                            w,
+                            false,
+                            &v,
+                            &mut jv,
+                            &mut time,
+                            lin_coeff.as_slice(),
+                        );
+                        plan.jvp(
+                            &plan.fft,
+                            kernel,
+                            w,
+                            true,
+                            &u,
+                            &mut jtu,
+                            &mut time,
+                            lin_coeff.as_slice(),
+                        );
+                    }
+                    let (lhs, rhs) = (dot(&u, &jv), dot(&v, &jtu));
+                    assert!(
+                        (lhs - rhs).abs() <= 1e-13 * (lhs.abs() + rhs.abs()),
+                        "{solver:?} {mode:?}: duality {lhs:e} vs {rhs:e}"
+                    );
+                    if let Some(lu) = &plan.lu {
+                        plan.assemble_jacobian(&plan.fft, kernel, w, wk);
+                        let vals = wk.vals.as_slice();
+                        let mut assembled = vec![0.0; plan.n_hb * w];
+                        for &(r, c, slot) in &lu.plan.input_map {
+                            for lane in 0..w {
+                                assembled[r * w + lane] += vals[slot * w + lane] * v[c * w + lane];
+                            }
+                        }
+                        let scale: f64 = jv.iter().map(|x| x.abs()).fold(0.0, f64::max);
+                        let mut worst = 0.0f64;
+                        for i in 0..plan.n_hb * w {
+                            worst = worst.max((assembled[i] - jv[i]).abs());
+                        }
+                        assert!(
+                            worst < 1e-11 * scale,
+                            "{solver:?} {mode:?}: assembled Jacobian differs by {worst:e} \
+                             (scale {scale:e})"
+                        );
+                    }
+                });
+            }
+        }
+    }
+}

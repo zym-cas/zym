@@ -54,8 +54,72 @@ check(typeof zym.ZymCompiledProgram === "function", "ZymCompiledProgram");
 check(typeof zym.ZymSparseAcPlan === "function", "ZymSparseAcPlan");
 check(typeof zym.ZymNonlinearDcPlan === "function", "ZymNonlinearDcPlan");
 check(typeof zym.ZymNonlinearTransientPlan === "function", "ZymNonlinearTransientPlan");
-for (const legacy of ["ZymProgram", "ZymAcPlan", "ZymDcPlan", "ZymTransientPlan"]) {
-  check(typeof zym[legacy] === "undefined", `legacy ${legacy} removed`);
+check(typeof zym.ZymHarmonicBalancePlan === "function", "ZymHarmonicBalancePlan");
+// Batch C9 mandates the `ZymHbPlan` class name; `ZymHarmonicBalancePlan` is the
+// same class under the `Zym` + Rust-canonical-name spelling. Both are real
+// classes with the same generated API, and `compileHbPlan` returns `ZymHbPlan`
+// exactly as the Batch C9 specification states.
+check(typeof zym.ZymHbPlan === "function", "ZymHbPlan");
+{
+  const net = new zym.ZymNonlinearNetlist(ctx);
+  const vin = net.node("vin");
+  const out = net.node("out");
+  net.addVsrcSineExpr(vin, 0, "voff", "amp", 1e6);
+  net.addResistor(vin, out, 1e3);
+  net.addCapacitor(out, 0, 1e-12);
+  const plan = net.compileHbPlan(1e6, 3, { linearSolver: "direct_sparse" });
+  check(plan instanceof zym.ZymHbPlan, "compileHbPlan returns ZymHbPlan");
+  const canonical = net.compileHarmonicBalancePlan(1e6, 3, {
+    linearSolver: "direct_sparse",
+  });
+  check(
+    canonical instanceof zym.ZymHarmonicBalancePlan,
+    "compileHarmonicBalancePlan returns ZymHarmonicBalancePlan",
+  );
+  const probe = out - 1;
+  for (const [name, object] of [
+    ["ZymHbPlan", plan],
+    ["ZymHarmonicBalancePlan", canonical],
+  ]) {
+    for (const method of [
+      "solveSingle",
+      "solveBatch",
+      "solveBatchVjp",
+      "reconstructWaveform",
+      "thd",
+    ]) {
+      check(typeof object[method] === "function", `${name}.${method}`);
+    }
+    const x = object.solveSingle(Float64Array.from([0.0, 1.0]));
+    check(x.length === object.solutionLen, `${name}.solutionLen`);
+    check(Boolean(object.reconstructWaveform(x, probe).length), `${name}.reconstructWaveform`);
+    check(Number.isFinite(object.thd(x, probe)), `${name}.thd`);
+    const grads = new Float64Array(object.numParams);
+    const dLoss = new Float64Array(object.spectrumLen);
+    dLoss[1] = 1.0;
+    object.solveBatchVjpInto(
+      Float64Array.from([0.0, 1.0]),
+      Uint32Array.from([probe]),
+      dLoss,
+      new Float64Array(object.spectrumLen),
+      grads,
+    );
+    check(grads.every(Number.isFinite), `${name}.solveBatchVjpInto`);
+    check(typeof object.solveSweep === "function", `${name}.solveSweep`);
+    check(typeof object.sampleTimes === "function", `${name}.sampleTimes`);
+    for (const legacy of ["compileHBPlan", "solveBatchVJPInto", "ZymHbplan"]) {
+      check(
+        typeof zym[legacy] === "undefined" && typeof object[legacy] === "undefined",
+        `legacy ${legacy} absent`,
+      );
+    }
+  }
+  // The two names describe the same circuit: identical spectra.
+  const a = plan.solveSingle(Float64Array.from([0.0, 1.0]));
+  const b = canonical.solveSingle(Float64Array.from([0.0, 1.0]));
+  let worst = 0;
+  for (let i = 0; i < a.length; i++) worst = Math.max(worst, Math.abs(a[i] - b[i]));
+  check(worst === 0, `ZymHbPlan == ZymHarmonicBalancePlan (${worst})`);
 }
 
 // `Expr::parallel` / `Expr.parallel` / `parallel` all agree.

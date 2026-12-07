@@ -33,6 +33,9 @@ pub mod batch;
 mod charge_kernels;
 pub mod dc_nonlinear;
 mod dc_simd;
+pub mod hb;
+pub mod hb_fft;
+mod hb_kernels;
 pub mod netlist;
 pub mod sag;
 pub mod semi_symbolic;
@@ -132,6 +135,11 @@ pub use dc_nonlinear::{
     DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,
     NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
+pub use hb::{
+    harmonic_dbm, harmonic_mag_phase, thd, HarmonicBalancePlan, HbBatchResult, HbConfig,
+    HbLinearSolver,
+};
+pub use hb_fft::{default_samples, minimal_samples, RealFftPlan};
 pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};
 pub use semi_symbolic::{solve_semi_symbolic, SemiSymbolicPlan, SemiSymbolicTransfer};

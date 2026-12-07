@@ -3887,7 +3887,7 @@ impl NonlinearDcPlan {
     }
 }
 
-fn chunk_count(n_blocks: usize) -> usize {
+pub(crate) fn chunk_count(n_blocks: usize) -> usize {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = n_blocks;

@@ -103,6 +103,12 @@ pub use zym_circuit::spice::{
 };
 /// Unified SIMD backend selection shared by the AC/DC/transient/MNA engines.
 pub use zym_circuit::SimdMode;
+/// Compiled lockstep harmonic balance (periodic steady state) and its exact
+/// frequency-domain adjoint sensitivities.
+pub use zym_circuit::{
+    default_samples, harmonic_dbm, harmonic_mag_phase, minimal_samples, thd, HarmonicBalancePlan,
+    HbBatchResult, HbConfig, HbLinearSolver, RealFftPlan,
+};
 /// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
 pub use zym_circuit::{
     AcPlanConfig, AcSensitivitySweep, AcSweepError, ElemDerivStamp, Netlist, NodeId, SparseAcPlan,
