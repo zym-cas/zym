@@ -816,3 +816,92 @@ fn fast_pattern_table_has_45_entries() {
     assert_eq!(FAST_PATTERN_COUNT, 45);
     assert_eq!(FAST_PATTERN_NAMES.len(), 45);
 }
+
+#[test]
+fn trig_pythagoras_keeps_the_coefficients() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let sin2 = powi(&arena, sin(&arena, x), 2);
+    let cos2 = powi(&arena, cos(&arena, x), 2);
+    // 2 sin^2 + 2 cos^2 = 2 (the old pattern collapsed it to 1).
+    let lhs = add(
+        &arena,
+        &[
+            mul(&arena, &[int(&arena, 2), sin2]),
+            mul(&arena, &[int(&arena, 2), cos2]),
+        ],
+    );
+    assert_eq!(simplify(&arena, lhs), int(&arena, 2));
+    // 5 cos^2 + 2 sin^2 = 2 + 3 cos^2 (the old pattern collapsed it to 1).
+    let lhs = add(
+        &arena,
+        &[
+            mul(&arena, &[int(&arena, 5), cos2]),
+            mul(&arena, &[int(&arena, 2), sin2]),
+        ],
+    );
+    let expected = add(
+        &arena,
+        &[int(&arena, 2), mul(&arena, &[int(&arena, 3), cos2])],
+    );
+    assert_eq!(
+        is_zero_symbolic(
+            &arena,
+            arena.sub(RegionKind::Base, simplify(&arena, lhs), expected)
+        ),
+        Some(true)
+    );
+    assert_eq!(arena.scratch_node_count(), 0, "simplify leaked scratch");
+}
+
+#[test]
+fn trig_reciprocal_artifacts_keep_the_positive_sign() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let sin_inv2 = powi(&arena, sin(&arena, x), -2);
+    let lhs = add(&arena, &[sin_inv2, int(&arena, -1)]);
+    let cot2 = powi(&arena, cot(&arena, x), 2);
+    assert_eq!(trigsimp(&arena, lhs), cot2);
+    let cos_inv2 = powi(&arena, cos(&arena, x), -2);
+    let lhs = add(&arena, &[cos_inv2, int(&arena, -1)]);
+    let tan2 = powi(&arena, tan(&arena, x), 2);
+    assert_eq!(trigsimp(&arena, lhs), tan2);
+    assert_eq!(arena.scratch_node_count(), 0, "trigsimp leaked scratch");
+}
+
+#[test]
+fn fu_angle_addition_does_not_double_the_coefficient() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let y = sym(&arena, "y");
+    let lhs = add(
+        &arena,
+        &[
+            mul(&arena, &[sin(&arena, x), cos(&arena, y)]),
+            neg(&arena, mul(&arena, &[cos(&arena, x), sin(&arena, y)])),
+        ],
+    );
+    let expected = sin(&arena, arena.sub(RegionKind::Base, x, y));
+    let out = fu(&arena, lhs);
+    assert_eq!(
+        simplify(&arena, arena.sub(RegionKind::Base, out, expected)),
+        int(&arena, 0)
+    );
+    assert_eq!(arena.scratch_node_count(), 0, "fu leaked scratch");
+
+    // Same identity with the doubled angle: no spurious factor of two.
+    let three = mul(&arena, &[int(&arena, 3), x]);
+    let lhs = add(
+        &arena,
+        &[
+            mul(&arena, &[sin(&arena, three), cos(&arena, x)]),
+            neg(&arena, mul(&arena, &[cos(&arena, three), sin(&arena, x)])),
+        ],
+    );
+    let expected = sin(&arena, tw(&arena, x));
+    let out = fu(&arena, lhs);
+    assert_eq!(
+        simplify(&arena, arena.sub(RegionKind::Base, out, expected)),
+        int(&arena, 0)
+    );
+}

@@ -564,6 +564,21 @@ impl<'a> Ctx<'a> {
         Some(num)
     }
 
+    /// Term-wise derivative of a series in the expansion variable.
+    fn derivative_terms(&self, a: &Terms) -> Terms {
+        let mut out = Vec::with_capacity(a.len());
+        for &(e, c) in a {
+            if self.c_is_zero(e) {
+                continue;
+            }
+            let e1 = self.c_add_i(e, -1);
+            let scale = self.e_coeff(e);
+            let coef = self.e_mul(c, scale);
+            out.push((e1, coef));
+        }
+        self.norm(out)
+    }
+
     fn integrate_terms(&self, a: &Terms) -> Result<Terms, CalculusError> {
         let mut out = Vec::with_capacity(a.len());
         for &(e, c) in a {
@@ -893,6 +908,32 @@ impl<'a> Ctx<'a> {
                 }
             }
             FunKind::Asin | FunKind::Atan => {
+                // `atan(g)` at a pole (`v < 0`, i.e. `t -> 0` and `g -> ±oo`):
+                // use the reflection `atan(g) = s*pi/2 - atan(1/g)`, where
+                // `s = sign(lc(g))`. The reflected argument has positive
+                // valuation, so the existing Taylor recursion applies without
+                // building any extra DAG nodes.
+                if f == FunKind::Atan && negative_val {
+                    let Some(&(_, lc)) = arg.first() else {
+                        return Err(CalculusError::Unsupported("atan of a vanishing series"));
+                    };
+                    let sign = if self.arena.ask(lc, zym_core::Predicate::Positive).is_true() {
+                        1
+                    } else if self.arena.ask(lc, zym_core::Predicate::Negative).is_true() {
+                        -1
+                    } else {
+                        return Err(CalculusError::Unsupported("unknown atan pole sign"));
+                    };
+                    let inv = self.pow_series(arg, self.e_rat(-1, 1))?;
+                    let reflected = self.apply_fun(FunKind::Atan, &inv)?;
+                    let mut out = self.neg(&reflected);
+                    let pi = self
+                        .arena
+                        .const_in_region(self.region, zym_core::ConstId::Pi);
+                    let half_pi = self.e_mul(pi, self.e_rat(sign, 2));
+                    out.push((Coeff8::ZERO, half_pi));
+                    return Ok(self.norm(out));
+                }
                 let c0e = c0.unwrap_or(ExprId::ZERO);
                 let s2 = self.mul(arg, arg);
                 let mut h = self.one_series();
@@ -905,7 +946,12 @@ impl<'a> Ctx<'a> {
                     p = self.e_rat(-1, 2);
                 }
                 let inv = self.pow_series(&h, p)?;
-                let integ = self.integrate_terms(&inv)?;
+                // Chain rule: d/dt atan(g) = g'/(1+g^2) (and the asin
+                // analogue). Integrating `inv` alone silently forced g' = 1,
+                // which is only true for the unit-slope monomial `g = t`.
+                let deriv = self.derivative_terms(arg);
+                let integrand = self.mul(&deriv, &inv);
+                let integ = self.integrate_terms(&integrand)?;
                 let lead = self.e_fold(self.arena.fun(self.region, f, &[c0e]));
                 let mut out = integ;
                 if !self.c_zero(lead) {

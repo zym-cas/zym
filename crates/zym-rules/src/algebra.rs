@@ -1945,13 +1945,15 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
                         let out = if left == 0 {
                             n_expr
                         } else {
+                            // `pnum` was divided by `den` one extra time, so the
+                            // remaining power of the denominator belongs in the
+                            // *numerator*: `P/den = (P/den^k) * den^(k-1)`.
                             let d = if left == 1 {
                                 den
                             } else {
                                 arena.pow(region, den, arena.int(region, left as i64))
                             };
-                            let inv = arena.pow(region, d, arena.int(region, -1));
-                            arena.mul(region, &[n_expr, inv])
+                            arena.mul(region, &[n_expr, d])
                         };
                         return (arena.promote_to_base(out), CancelStatus::Exact);
                     }

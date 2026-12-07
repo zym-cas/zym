@@ -3322,24 +3322,8 @@ fn observed_failure_reason(case: &Case, message: &str) -> &'static str {
 }
 
 /// Whether a declared xfail reason is consistent with the observed failure.
-/// The one documented exception is a case that times out in release but
-/// returns an inert `Integral` in debug builds (a profile-dependent engine
-/// path): a `timeout` entry may accept the inert form only when its evidence
-/// records that split.
-fn xfail_reason_matches(entry: &XfailEntry, observed: &str, message: &str) -> bool {
-    if entry.reason == observed {
-        return true;
-    }
-    if entry.reason == "timeout"
-        && observed == "unsupported_op"
-        && entry.evidence.to_ascii_lowercase().contains("inert")
-        && (message.contains("inert")
-            || message.contains("evalf() needs an expression without free symbols")
-            || message.contains("integral("))
-    {
-        return true;
-    }
-    false
+fn xfail_reason_matches(entry: &XfailEntry, observed: &str, _message: &str) -> bool {
+    entry.reason == observed
 }
 
 fn run_corpus(cases: Vec<Case>, xfails: Vec<XfailEntry>) {

@@ -355,14 +355,24 @@ fn pow_via_log(
     if !zym_rules::depends_on(arena, base, var) || !zym_rules::depends_on(arena, exp, var) {
         return None;
     }
-    let log_base = arena.intern_fun(RegionKind::Base, FunKind::Log, &[base]);
-    let product = arena.mul(RegionKind::Base, &[exp, log_base]);
     let dir = if side > 0 {
         Direction::Right
     } else {
         Direction::Left
     };
+    if let Some(v) = pow_via_dominant_term(arena, base, exp, var, point, dir, depth)
+        .and_then(|f| limit_from_log(arena, f))
+    {
+        return Some(v);
+    }
+    let log_base = arena.intern_fun(RegionKind::Base, FunKind::Log, &[base]);
+    let product = arena.mul(RegionKind::Base, &[exp, log_base]);
     let l = limit_local(arena, product, var, point, dir, depth + 1)?;
+    limit_from_log(arena, l)
+}
+
+/// Turns `exp(limit)` back into an expression (folding `exp(log c) = c`).
+fn limit_from_log(arena: &Arena, l: ExprId) -> Option<ExprId> {
     if util::is_nan(arena, l) {
         return None;
     }
@@ -372,8 +382,248 @@ fn pow_via_log(
     match util::infinity_sign(arena, l) {
         Some(s) if s > 0 => Some(inf(arena, 1)),
         Some(_) => Some(ExprId::ZERO),
-        None => Some(arena.intern_fun(RegionKind::Base, FunKind::Exp, &[l])),
+        None => {
+            let e = arena.intern_fun(RegionKind::Base, FunKind::Exp, &[l]);
+            Some(arena.promote_to_base(zym_rules::simplify_fast(arena, e)))
+        }
     }
+}
+
+/// `b^h` with a variable-free positive rational base and `h -> ±oo`.
+fn constant_base_power_limit(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    side: i8,
+    depth: usize,
+) -> Option<ExprId> {
+    if arena.op(expr) != Op::Pow {
+        return None;
+    }
+    let children = arena.children_of(expr);
+    if children.len() != 2 {
+        return None;
+    }
+    let (base, exp) = (children[0], children[1]);
+    if !util::free_of(arena, base, var) || !zym_rules::depends_on(arena, exp, var) {
+        return None;
+    }
+    let (n, d) = util::rational(arena, base)?;
+    if n <= 0 || d <= 0 {
+        return None;
+    }
+    let dir = if side > 0 {
+        Direction::Right
+    } else {
+        Direction::Left
+    };
+    let lh = limit_local(arena, exp, var, point, dir, depth + 1)?;
+    let s = util::infinity_sign(arena, lh)?;
+    if n == d {
+        return Some(ExprId::ONE);
+    }
+    // h -> +oo with b > 1 grows; h -> -oo with 0 < b < 1 grows.
+    let grows = (s > 0) == (n > d);
+    Some(if grows { inf(arena, 1) } else { ExprId::ZERO })
+}
+
+/// Dominant-term extraction for `log(Σ c_i^(h))` as `h -> +oo`.
+///
+/// Every variable term must be an exponential `c_i^h` over the same driver
+/// `h`, with a positive rational base. The largest base is factored out:
+/// `log(Σ c_i^h) = h*log(c_max) + log(1 + Σ (c_i/c_max)^h)`, and the
+/// remainder tends to zero. This is the Gruntz comparison at the exponential
+/// level, without expanding the sum or creating temporary symbols.
+fn pow_via_dominant_term(
+    arena: &Arena,
+    base: ExprId,
+    exp: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    dir: Direction,
+    depth: usize,
+) -> Option<ExprId> {
+    let (h, cmax, max_term) = dominant_exponential(arena, base, var, point, dir, depth)?;
+    let c_max = util::build_rat(arena, RegionKind::Base, cmax.0, cmax.1);
+    let log_max = arena.fun(RegionKind::Base, FunKind::Log, &[c_max]);
+    // exp * h * log(c_max): `h*log(c_max)` is `log(c_max^h)`.
+    let main = arena.mul(RegionKind::Base, &[exp, h, log_max]);
+    let l_main = limit_local(arena, main, var, point, dir, depth + 1)?;
+    // Remainder: log(1 + s), s -> 0. If g -> finite and g*s -> 0, then
+    // g*log(1+s) = (g*s)*(log(1+s)/s) -> 0.
+    let mut ratios: Vec<ExprId> = Vec::new();
+    for &term in arena.children_of(base) {
+        if term == max_term {
+            continue;
+        }
+        let ratio = if util::free_of(arena, term, var) {
+            // Constant term: c / c_max^h, exponentially small.
+            let inv = util::build_pow(
+                arena,
+                RegionKind::Base,
+                max_term,
+                arena.int(RegionKind::Base, -1),
+            );
+            arena.mul(RegionKind::Base, &[term, inv])
+        } else {
+            let p = arena.children_of(term);
+            let (n, d) = util::rational(arena, p[0])?;
+            // (c_i / c_max)^h = (n*c_max.d / (d*c_max.n))^h.
+            let num = n.checked_mul(cmax.1)?;
+            let den = d.checked_mul(cmax.0)?;
+            let ratio_base = util::build_rat(arena, RegionKind::Base, num, den);
+            arena.pow(RegionKind::Base, ratio_base, h)
+        };
+        ratios.push(ratio);
+    }
+    let s = arena.add(RegionKind::Base, &ratios);
+    let l_s = limit_local(arena, s, var, point, dir, depth + 1)?;
+    if !util::is_numeric_zero(arena, l_s) {
+        return None;
+    }
+    // `s -> 0`; a bounded multiplier `g` gives `g*s -> 0` and therefore
+    // `g*log(1+s) -> 0`.
+    let l_g = limit_local(arena, exp, var, point, dir, depth + 1)?;
+    if util::is_nan(arena, l_g) || util::infinity_sign(arena, l_g).is_some() {
+        let g_s = arena.mul(RegionKind::Base, &[exp, s]);
+        let l_gs = limit_local(arena, g_s, var, point, dir, depth + 1)?;
+        if !util::is_numeric_zero(arena, l_gs) {
+            return None;
+        }
+    }
+    Some(l_main)
+}
+
+/// Finds `(driver h, max base c, max term)` for an Add of `c_i^h` terms.
+fn dominant_exponential(
+    arena: &Arena,
+    base: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    dir: Direction,
+    depth: usize,
+) -> Option<(ExprId, (i128, i128), ExprId)> {
+    if arena.op(base) != Op::Add {
+        return None;
+    }
+    let children = arena.children_of(base);
+    if children.len() < 2 {
+        return None;
+    }
+    let mut driver: Option<ExprId> = None;
+    let mut best: Option<((i128, i128), ExprId)> = None;
+    for &term in children {
+        if util::free_of(arena, term, var) {
+            continue;
+        }
+        if arena.op(term) != Op::Pow {
+            return None;
+        }
+        let p = arena.children_of(term);
+        if p.len() != 2 {
+            return None;
+        }
+        let (n, d) = util::rational(arena, p[0])?;
+        if n <= 0 || d <= 0 {
+            return None;
+        }
+        if !zym_rules::depends_on(arena, p[1], var) {
+            return None;
+        }
+        match driver {
+            None => driver = Some(p[1]),
+            Some(h) if h == p[1] => {}
+            _ => return None,
+        }
+        let c = (n, d);
+        match best {
+            None => best = Some((c, term)),
+            Some((b, _)) => {
+                let lhs = c.0.checked_mul(b.1)?;
+                let rhs = b.0.checked_mul(c.1)?;
+                if lhs > rhs {
+                    best = Some((c, term));
+                }
+            }
+        }
+    }
+    let (h, (cmax, max_term)) = (driver?, best?);
+    // The maximum must be unique; a tie has cancellation we cannot order.
+    let mut count = 0;
+    for &term in children {
+        if util::free_of(arena, term, var) {
+            continue;
+        }
+        let (n, d) = util::rational(arena, arena.children_of(term)[0])?;
+        if n.checked_mul(cmax.1)? == cmax.0.checked_mul(d)? {
+            count += 1;
+        }
+    }
+    if count != 1 {
+        return None;
+    }
+    // The driver must grow without bound in the approach direction.
+    let lh = limit_local(arena, h, var, point, dir, depth + 1)?;
+    if util::infinity_sign(arena, lh) != Some(1) {
+        return None;
+    }
+    Some((h, (cmax.0, cmax.1), max_term))
+}
+
+/// Classical `0/0` at a top-level quotient: some denominator factor vanishes
+/// at `point` while the numerator side also vanishes. Canonical substitution
+/// collapses such a product to a literal zero before the indeterminate form is
+/// visible, so a direct zero must be re-checked by the series engine.
+fn quotient_zero_at_vanishing_denominator(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+) -> bool {
+    if arena.op(expr) != Op::Mul {
+        return false;
+    }
+    let mut vanishing = false;
+    let mut numerator: Vec<ExprId> = Vec::new();
+    for &child in arena.children_of(expr) {
+        if arena.op(child) == Op::Pow {
+            let p = arena.children_of(child);
+            if p.len() == 2 {
+                let negative = arena
+                    .coeff_of(p[1])
+                    .and_then(|c| {
+                        arena.coeff_to_i64(
+                            if p[1].is_scratch() {
+                                RegionKind::Scratch
+                            } else {
+                                RegionKind::Base
+                            },
+                            c,
+                        )
+                    })
+                    .is_some_and(|k| k < 0);
+                if negative && zym_rules::depends_on(arena, p[0], var) {
+                    let at_point = util::subs_symbol(arena, RegionKind::Base, p[0], var, point);
+                    if util::is_numeric_zero(arena, at_point) {
+                        vanishing = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        numerator.push(child);
+    }
+    if !vanishing {
+        return false;
+    }
+    let num = if numerator.len() == 1 {
+        numerator[0]
+    } else {
+        arena.mul(RegionKind::Base, &numerator)
+    };
+    let at_point = util::subs_symbol(arena, RegionKind::Base, num, var, point);
+    util::is_numeric_zero(arena, at_point)
 }
 
 /// Whether the DAG contains a `Pow(base, k)` with a negative integer `k`.
@@ -439,7 +689,8 @@ fn limit_finite(
     // flatten to one quotient before substitution. Without this the direct
     // evaluator sees a removable singularity and the limit stays inert even
     // though the value is finite.
-    if has_inverse_power(arena, expr) {
+    let has_inv = has_inverse_power(arena, expr);
+    if has_inv {
         let normal = zym_rules::rat_normal(arena, expr);
         if normal != expr {
             if let Some(v) = limit_finite(arena, normal, var, point, side, depth + 1) {
@@ -455,11 +706,26 @@ fn limit_finite(
     if let Some(v) = pow_via_log(arena, expr, var, point, side, depth) {
         return Some(v);
     }
-    // 2. Direct substitution with extended-real folding.
+    // A constant base raised to a diverging exponent: `b^h -> 0/1/oo`
+    // according to whether `b` is below/equal/above one. The direct evaluator
+    // cannot see this because canonical building turns `1/0` in the exponent
+    // into NaN before the extended value is visible.
+    if let Some(v) = constant_base_power_limit(arena, expr, var, point, side, depth) {
+        return Some(v);
+    }
+    // 2. Direct substitution with extended-real folding. Canonical building
+    // can collapse `(exp(0) - exp(0)) / 0` to a literal zero before the
+    // indeterminate `0/0` is visible, so a zero result is not trusted when a
+    // denominator factor vanishes at the point: the series engine resolves
+    // that removable singularity exactly.
     let substituted = util::subs_symbol(arena, RegionKind::Base, expr, var, point);
     let direct = fold_val(arena, substituted, var, Val::Fin(point), side);
     if let Some(v) = direct.into_expr(arena) {
-        return Some(v);
+        let suspicious =
+            v == ExprId::ZERO && quotient_zero_at_vanishing_denominator(arena, expr, var, point);
+        if !suspicious {
+            return Some(v);
+        }
     }
     // 2. Exact series leading term, starting small and bumping only when
     // every computed term cancels.
@@ -545,6 +811,15 @@ fn limit_at_infinity(
     // entering the series or Gruntz machinery.
     if let Some(value) = rational_limit_at_infinity(arena, expr, var, pval) {
         return Some(value);
+    }
+    // Variable powers through `exp(g*log f)`; the dominant exponential term
+    // of a sum inside the logarithm is factored out by the same rewrite used
+    // for finite points (`(2^x + 3^x)^(1/x) -> 3`).
+    if pval == Val::PosInf {
+        let p = inf(arena, 1);
+        if let Some(value) = pow_via_log(arena, expr, var, p, 1, depth) {
+            return Some(value);
+        }
     }
     // Direct extended-real evaluation.
     let direct = fold_val(arena, expr, var, pval, 1);
@@ -1414,14 +1689,19 @@ fn apply_extended(arena: &Arena, op: Op, id: ExprId, vals: &[Val], side: i8) -> 
                 }
                 (Val::Fin(b), Val::PosInf) => match util::rational(arena, b) {
                     Some((1, 1)) => Val::Indet,
-                    Some((n, d)) if d == 1 && n > 1 => Val::PosInf,
-                    Some((n, d)) if d == 1 && n == 0 => Val::Fin(ExprId::ZERO),
+                    Some((n, d)) if n > 0 && d > 0 && n > d => Val::PosInf,
+                    Some((n, d)) if n > 0 && d > 0 && n < d => Val::Fin(ExprId::ZERO),
+                    // `(-1/2)^k` decays in magnitude, including a negative
+                    // real base with |b| < 1.
+                    Some((n, d)) if n < 0 && d > 0 && -n < d => Val::Fin(ExprId::ZERO),
+                    Some((n, _)) if n == 0 => Val::Fin(ExprId::ZERO),
                     _ => Val::Indet,
                 },
                 (Val::Fin(b), Val::NegInf) => match util::rational(arena, b) {
                     Some((1, 1)) => Val::Indet,
-                    Some((n, d)) if d == 1 && n > 1 => Val::Fin(ExprId::ZERO),
-                    Some((n, d)) if d == 1 && n == 0 => Val::Indet,
+                    Some((n, d)) if n > 0 && d > 0 && n > d => Val::Fin(ExprId::ZERO),
+                    Some((n, d)) if n > 0 && d > 0 && n < d => Val::PosInf,
+                    Some((n, _)) if n == 0 => Val::Indet,
                     _ => Val::Indet,
                 },
                 (Val::PosInf, Val::Fin(e)) => match util::rational(arena, e) {

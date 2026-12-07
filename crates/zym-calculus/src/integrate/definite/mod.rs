@@ -2,6 +2,7 @@
 
 mod beta_gamma;
 mod contour;
+mod periodic;
 mod series_euler;
 mod symmetry;
 
@@ -147,7 +148,8 @@ pub(crate) fn definite_depth(
     // The specialized engines are deterministic templates and are much
     // cheaper than a failed indefinite integration attempt; run them first so
     // the shared deadline is not consumed by a non-elementary FTC search.
-    let engines: [fn(&Arena, ExprId, SymbolId, ExprId, ExprId, usize) -> Option<ExprId>; 4] = [
+    let engines: [fn(&Arena, ExprId, SymbolId, ExprId, ExprId, usize) -> Option<ExprId>; 5] = [
+        periodic::try_periodic,
         symmetry::try_symmetry,
         beta_gamma::try_beta_gamma,
         series_euler::try_series_euler,
