@@ -78,9 +78,9 @@ const CORPUS_FILES: &[&str] = &[
 
 /// `benchmarks/compare/oracle_harvest/stats.json` pins the frozen total; a
 /// subset of files or a truncated file must not pass.  The corpus grew from
-/// 1294 to 1302 records when the frozen expansion landed, so this constant
-/// tracks the current frozen total.
-const EXPECTED_CASE_COUNT: usize = 1302;
+/// 1302 to 1357 records when the extra curated edge-case suite landed, so
+/// this constant tracks the current frozen total.
+const EXPECTED_CASE_COUNT: usize = 1357;
 
 const OPS: &[&str] = &[
     "expand",

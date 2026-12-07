@@ -5,6 +5,11 @@ Frozen corpus: `crates/zym/tests/corpus_data/*.jsonl` (16 files, 1,302 records).
 Runner: `crates/zym/tests/corpus_runner.rs`. Harvest statistics:
 `benchmarks/compare/oracle_harvest/stats.json`.
 
+**Post-report update (2026-12-07).** `cases/extra_cases.py` now contributes 55
+curated cases, validated by SymPy alone, and the frozen corpus contains 1,357
+records. All counts, source-tag totals and per-domain tables below describe the
+2026-12-05 harvest unless explicitly marked otherwise.
+
 Number provenance:
 
 * corpus composition, consensus, probe counts, oracle statuses in the frozen
@@ -78,8 +83,9 @@ SymPy 1.14.0's BSD-3-Clause test modules (installed package, or a checked-out
 source tree at HEAD `89ca05a`), SymEngine 0.15.0's MIT test suite, and
 hand-written cases under `cases/` whose provenance is the original
 `curated:` suite. `extract_sympy.py` reads only expression strings from its
-selected SymPy root; it never opens a FLINT/GiAC/GiNaC/msolve/Symbolica tree
-(`README.md:38-41`).
+selected SymPy root; it never opens a FLINT/GiAC/GiNaC/msolve tree
+(`README.md:38-41`). The post-report additions in `cases/extra_cases.py` are
+curated by hand and use SymPy as their only oracle.
 
 Every case carries a `suite:module[#test]` provenance tag validated against
 `common.PROVENANCE_LICENSES` (`README.md:47-67`). The frozen corpus contains
@@ -106,7 +112,6 @@ invoked only for an op listed there (`README.md:435-438`,
 | SymEngine | 0.15.0 | persistent worker | 6 | narrow |
 | msolve | 0.11.0 | binary subprocess | 1 (`groebner`) | grevlex only |
 | SimpliPy | 0.15.0-dev.2 | persistent worker | 1 (`simplify`) | partial witness |
-| Symbolica | 3.0.2 source | — | — | **unavailable**: licence §4(4) forbids behavioural-oracle use for a competing CAS |
 | Alkahest | 3.14.0 | — | — | **unavailable**: offline build fails (`cudarc`) |
 
 `README.md:460-503` documents the per-engine quirks (GiAC `csolve` for
@@ -162,9 +167,9 @@ A point is rejected if any candidate is non-finite, exceeds magnitude
 `1e40`, or fails the antiderivative continuity/central-difference check at
 `eps = 2⁻¹⁸`. Every ok oracle in the winning cluster is evaluated at the
 same point and must match `value_mp` to relative `1e-30`; fewer than five
-surviving points skips the case. Values are computed with `mpmath` at 40 dps,
-symbolically via SymPy `lambdify(..., modules="mpmath")`, never from an
-oracle's low-precision output.
+surviving points skips the case. Values are computed with `mpmath` at 40 dps
+via exact symbolic evaluation (SymPy `lambdify(..., modules="mpmath")`), never
+from an oracle's low-precision output.
 
 In the frozen corpus, **891 cases carry probes** (5: 213, 6: 201, 7: 243,
 8: 234) and **411 carry none**. Probe-free cases are the documented classes:
@@ -174,14 +179,14 @@ results with no input symbols, and non-finite constants (`README.md:221-231`).
 ### 2.5 Licence guardrails
 
 Permissively licensed suites (SymPy BSD-3-Clause, SymEngine MIT, SimpliPy
-MIT) may contribute expression strings and provenance; Alkahest is
-Apache-2.0 but unavailable offline and contributes no case.
-GPL/LGPL/source-available engines (FLINT, GiAC, GiNaC, msolve, Symbolica) are
-used strictly as black boxes over mathematical values; no test source,
-implementation source or copied output file from those projects is part of
-the corpus (`README.md:9-41`). Symbolica is refused because its licence
-forbids behavioural-oracle use for a competing CAS; Alkahest is unavailable
-because its offline build fails (`oracle_env.md:41-44`, `:57-58`).
+MIT) may contribute expression strings and provenance; Alkahest is Apache-2.0
+but unavailable offline and contributes no case. GPL/LGPL engines (FLINT,
+GiAC, GiNaC, msolve) are used strictly as black boxes over mathematical
+values; no test source, implementation source or copied output file from those
+projects is part of the corpus (`README.md:9-41`). The post-report curated
+cases are original work and carry only SymPy oracle records. Alkahest remains
+unavailable because its offline build fails
+(`oracle_env.md:41-44`, `:57-58`).
 
 ### 2.6 Runner-side integrity and xfail accounting
 

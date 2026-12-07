@@ -173,16 +173,27 @@ pub fn try_factor_list(
 pub fn roots_with_multiplicity(arena: &Arena, expr: ExprId, var: SymbolId) -> Vec<(ExprId, u32)> {
     let (_, factors) = factor_list(arena, expr);
     let mut out: Vec<(ExprId, u32)> = Vec::new();
+    let mut saw_dependent = false;
     for (factor, multiplicity) in factors {
         if !crate::diff::depends_on(arena, factor, var) {
             continue;
         }
+        saw_dependent = true;
         for root in crate::solve::solve_expr(arena, factor, var) {
             if let Some(slot) = out.iter_mut().find(|(seen, _)| *seen == root) {
                 slot.1 += multiplicity;
             } else {
                 out.push((root, multiplicity));
             }
+        }
+    }
+    // `factor_list` only sees a polynomial with rational coefficients in
+    // `var`; algebraic shells `(x + sqrt(2))^3 - 7`, complex quartics and
+    // radical equations fall through it. Solve those directly with
+    // multiplicity one instead of returning an empty root list.
+    if !saw_dependent {
+        for root in crate::solve::solve_expr(arena, expr, var) {
+            out.push((root, 1));
         }
     }
     out

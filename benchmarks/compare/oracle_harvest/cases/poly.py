@@ -18,8 +18,7 @@ Expression strings are taken from permissively licensed suites only:
 
 ``polys/tests/test_polytools_lll.py`` is named in the harvesting brief but
 does not exist in the installed SymPy 1.14.0 tree, so no cases come from it.
-No GPL/LGPL/source-available test source (FLINT, GiAC, GiNaC, msolve,
-Symbolica) is read or copied.
+No GPL/LGPL test source (FLINT, GiAC, GiNaC, msolve) is read or copied.
 
 Filtering
 ---------

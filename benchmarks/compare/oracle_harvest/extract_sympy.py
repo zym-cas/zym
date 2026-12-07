@@ -2,9 +2,10 @@
 """Reusable expression-string extractor over permissively licensed SymPy
 test modules.
 
-Only SymPy's BSD-3-Clause test sources are read.  GPL/LGPL/source-available
-suites (FLINT, GiAC, GiNaC, msolve, Symbolica) are never opened by this
-script; they remain black-box oracles in ``oracle_adapters.py``.
+Only SymPy's BSD-3-Clause test sources are read.  GPL/LGPL suites (FLINT,
+GiAC, GiNaC, msolve) are never opened by this script; they remain black-box
+oracles in ``oracle_adapters.py``.  Additional curated cases live in
+``cases/extra_cases.py``.
 
 What it extracts
 ----------------

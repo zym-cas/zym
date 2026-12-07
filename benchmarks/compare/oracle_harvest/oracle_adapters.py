@@ -454,8 +454,15 @@ def _sympy_adapter(op: str, inputs: dict) -> dict:
             raise Inert("SymPy returned an inert Sum")
         return _ok_expr(result)
     if op == "solve":
-        roots = sp.solve(expr(), var())
+        e, x = expr(), var()
+        roots = sp.solve(e, x)
         if not roots:
+            # `solve` returns [] both for a genuinely empty solution set and
+            # for equations it cannot solve.  Confirm emptiness with
+            # `solveset` before freezing an empty result (e.g. a rational
+            # equation whose only root is an input pole).
+            if sp.solveset(e, x) is sp.EmptySet:
+                return _ok_roots(sp.Integer(1), [])
             raise Unsupported("SymPy solve returned no roots")
         return _ok_roots(sp.Integer(1), [(root, 1) for root in roots])
     if op == "roots":

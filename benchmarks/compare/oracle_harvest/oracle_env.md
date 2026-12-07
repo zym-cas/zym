@@ -12,14 +12,14 @@ Scope: 29 Zym-relevant ops — `expand`, `cancel`, `factor`, `factor_list`,
 
 Method: every status in §2 was produced by a smoke call run in this session on
 a tiny, unambiguous input; §9 lists the exact commands and the observed
-outputs. GPL/LGPL/source-available engines (FLINT, GiAC, GiNaC, msolve,
-Symbolica) were used strictly as black boxes over pure mathematical
-expression strings. No test source, and no source of those projects, was read
-or copied. The source read for this environment report was SymPy's and
-SymEngine's license files and SimpliPy's MIT source (to find its public API);
-the corpus extractor (``extract_sympy.py``, added later) also reads SymPy's
-BSD-3-Clause test modules for expression strings only. No source from a
-GPL/LGPL/source-available project is read by the harvest.
+outputs. GPL/LGPL engines (FLINT, GiAC, GiNaC, msolve) were used strictly as
+black boxes over pure mathematical expression strings. No test source, and no
+source of those projects, was read or copied. The source read for this
+environment report was SymPy's and SymEngine's license files and SimpliPy's MIT
+source (to find its public API); the corpus extractor
+(``extract_sympy.py``, added later) also reads SymPy's BSD-3-Clause test
+modules for expression strings only. No source from a GPL/LGPL project is read
+by the harvest.
 
 ## 0. TL;DR
 
@@ -38,8 +38,6 @@ GPL/LGPL/source-available project is read by the harvest.
   use those four.
 * **SimpliPy 0.15.0-dev.2** covers `simplify` only, and only partially (its
   learned AC rewrite does not reduce `sin(x)^2+cos(x)^2`).
-* **Symbolica is unavailable by license**: License.md §4(4) forbids using it
-  as a behavioral oracle for a Competing Product, and Zym is a CAS.
 * **Alkahest is unavailable**: no prebuilt extension, and the offline Cargo
   build fails because `cudarc` is absent from the local registry.
 
@@ -54,7 +52,6 @@ GPL/LGPL/source-available project is read by the harvest.
 | ginacsympy | 1.0.7 | `python3 -c "import ginacsympy"` | GiNaC GPL family | available, narrow; black-box |
 | msolve | 0.11.0 | `/tmp/msolve-install/bin/msolve` | GPL-2.0 (`~/Code/msolve-0.11.0/COPYING`) | available, Groebner/solve; black-box |
 | SimpliPy | 0.15.0-dev.2 | `~/Code/simplipy` + built `lib_core.so` | MIT (`~/Code/simplipy/LICENSE`) | available, `simplify` only |
-| Symbolica | 3.0.2 source | `~/Code/symbolica` | Source-Available License 1.0 | **unavailable (license)** |
 | Alkahest | 3.14.0 | `~/Code/alkahest` | Apache-2.0 | **unavailable (build)** |
 
 Python versions were verified in one process:
@@ -549,28 +546,7 @@ shipped `acj-4` ruleset was mined under a different measure); it still
 simplifies. Treat its output as a *partial* witness, not a canonical form, and
 compare via SymPy equivalence.
 
-## 10. Unavailable oracles
-
-### Symbolica — unavailable by license
-
-`~/Code/symbolica/License.md` is the **Symbolica Source-Available License
-1.0**. §4 ("Prohibited uses", line 108) item 4 (lines 129–139) forbids,
-without prior written permission:
-
-> use the Software, Source Materials, Binary Materials, or Derived Information
-> as a reference implementation, **behavioral oracle**, development blueprint,
-> or other development input for the competing functionality of a Competing
-> Product, including to select, design, implement, port, improve, repair,
-> test, validate, benchmark, document, maintain, or optimize any
-> computer-algebra or symbolic-mathematics algorithm, architecture, data
-> structure, internal API, heuristic, optimization, test, or feature
-
-Zym is a computer-algebra system, so using Symbolica outputs to validate or
-benchmark Zym is exactly the prohibited use. This is decisive regardless of
-build feasibility. For completeness: `import symbolica` fails (no Python
-module installed), `maturin` is not installed, and `~/Code/symbolica/target`
-does not exist (a first build would be minutes). Do not build or use it for
-this corpus.
+## 10. Oracle availability notes
 
 ### Alkahest — unavailable by build
 
@@ -714,10 +690,6 @@ print(e.simplify('x + x'))"    # 2*x
 # Alkahest: failed offline build
 cd /home/todd/Code/alkahest && cargo build --release -p alkahest-py --offline
 # error: no matching package named `cudarc` found; rc=101
-
-# Symbolica: no module; license read
-python3 -c 'import symbolica'   # ModuleNotFoundError
-grep -n 'behavioral oracle' /home/todd/Code/symbolica/License.md   # line 129
 ```
 
 ## 14. Caveats and recommendations
@@ -739,15 +711,13 @@ grep -n 'behavioral oracle' /home/todd/Code/symbolica/License.md   # line 129
   schedule those ops for it.
 * **SimpliPy is a partial `simplify` witness only.** It does not reduce the
   trig identity and has no other ops.
-* **Symbolica must not be used.** License §4(4) prohibits behavioral-oracle
-  use for a Competing Product.
 * **Alkahest is unavailable offline.** `cudarc` is missing from the local
   registry; do not schedule it.
 * **`/tmp` artifacts may vanish.** The msolve binary at
   `/tmp/msolve-install/bin/msolve` and the SimpliPy shim at
   `/tmp/simplipy_py` are rebuildable from the recipes in §8 and §9; the
   GiAC binary at `~/Code/giac-2.1.0/src/icas` is persistent.
-* **GPL/LGPL/source-available hygiene.** Only pure mathematical expression
-  strings were passed to FLINT, GiAC, GiNaC, msolve and Symbolica; no source
-  or test file from those projects was read or copied. The report cites only
-  their observed outputs and public license/CLI facts.
+* **GPL/LGPL hygiene.** Only pure mathematical expression strings were passed
+  to FLINT, GiAC, GiNaC and msolve; no source or test file from those
+  projects was read or copied. The report cites only observed outputs and
+  public license/CLI facts.

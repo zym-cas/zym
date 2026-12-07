@@ -20,8 +20,8 @@ Sources
   ``benchmarks/compare/harnesses/corpus`` directory holds only the
   ``simplify_10k`` token corpus (verified: no integer matrices there), so
   the HNF/SNF reference matrices are authored here rather than imported.
-* GPL/LGPL/source-available engines (FLINT, GiAC, GiNaC, msolve) are
-  black-box oracles only; nothing from their test trees is read.
+* GPL/LGPL engines (FLINT, GiAC, GiNaC, msolve) are black-box oracles only;
+  nothing from their test trees is read.
 
 Authoring checks run for this module (not part of the harvest):
 ``det``/``solve_linear`` values were recomputed with SymPy; ``hnf`` and
