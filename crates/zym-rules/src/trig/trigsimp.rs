@@ -7,7 +7,7 @@
 //! original expression first on ties, and `simplify` applies SymPy's
 //! `ratio = 1.7` inflation guard.
 
-use zym_core::{Arena, ExprId, FunKind, Op};
+use zym_core::{Arena, Assumptions, ExprId, FeatFlags, FunKind, Op};
 
 use crate::ac_matcher::expr_eq;
 use crate::cost::Measure;
@@ -976,6 +976,26 @@ fn best_first(arena: &Arena, candidates: &[ExprId]) -> ExprId {
     best
 }
 
+/// Minimum `count_ops`, with the trig-atom count as a tie-break. `simplify`
+/// follows SymPy's `count_ops` objective, so it must not prefer a trig-primary
+/// measure (that would keep `2*exp(x)/(exp(x)+...)` over `2*tanh(x)`).
+fn best_by_ops(arena: &Arena, candidates: &[ExprId]) -> ExprId {
+    let mut best = candidates[0];
+    let mut bm = Measure::of(arena, best);
+    let mut bkey = (bm.ops, bm.trig);
+    for &id in &candidates[1..] {
+        let m = Measure::of(arena, id);
+        let key = (m.ops, m.trig);
+        if key < bkey {
+            best = id;
+            bm = m;
+            bkey = key;
+        }
+    }
+    let _ = bm;
+    best
+}
+
 /// `trigsimp` matching front end: repeated fast passes followed by Fu, keeping
 /// the minimum measure with the original first on ties.
 pub fn trigsimp(arena: &Arena, expr: ExprId) -> ExprId {
@@ -1008,29 +1028,86 @@ pub fn trigsimp(arena: &Arena, expr: ExprId) -> ExprId {
     arena.promote_to_base(best)
 }
 
-/// `simplify`: Stage-1 cleanup -> ground table -> monotonic TRS ->
-/// `trigsimp`, with SymPy's `ratio = 1.7` inflation guard against the
-/// original `count_ops`. Stage-1 runs again after the expensive passes as a
-/// cheap post-cleanup.
+/// `simplify`: gated multi-pass minimum selection.
+///
+/// Candidates are computed in one outer [`zym_core::ScratchScope`], compared
+/// with the O(1) [`Measure`] (trig atoms, then `count_ops`), and only the
+/// winner is promoted to the base region at the end. If no candidate is
+/// strictly smaller than the input, the original `ExprId` is returned, so
+/// `simplify` can never inflate an expression.
+///
+/// Every expensive pass is gated by [`FeatFlags`]: no trig/hyperbolic bit
+/// means no `trigsimp`/`fu`, no log bit means no `logcombine`, no power bit
+/// means no `powsimp`/`powdenest`, and no radical bit means no
+/// `radsimp`/`sqrtdenest`.
 pub fn simplify(arena: &Arena, expr: ExprId) -> ExprId {
     let _scratch = zym_core::ScratchScope::enter(arena);
+    let feat = arena.meta(expr).feat_mask;
     let before = Measure::of(arena, expr);
-    // Cheap pre-pass: fold exact ground values and apply the monotonic table.
+    // Cheap Stage-1 cleanup and the monotonic table.
     let pre = crate::engine::simplify_fast(arena, expr);
     let ground = simplify_ground(arena, pre);
     let local = simplify_local(arena, ground);
-    let trig = trigsimp(arena, local);
-    let fu_out = super::fu::fu(arena, local);
-    // Cheap post-pass over the best candidate so far.
-    let partial = best_first(arena, &[expr, pre, ground, local, trig, fu_out]);
-    let post = crate::engine::simplify_fast(arena, partial);
-    let best = best_first(arena, &[expr, pre, ground, local, trig, fu_out, post]);
-    let after = Measure::of(arena, best);
-    if after.ops as f64 > SIMPLIFY_RATIO * before.ops as f64 {
-        arena.promote_to_base(expr)
-    } else {
-        arena.promote_to_base(best)
+    let mut best = best_by_ops(arena, &[expr, pre, ground, local]);
+
+    // Rational normal form: `cancel`/`rat_normal` remove a common polynomial
+    // factor. Gate them to algebraic expressions; transcendental inputs would
+    // pay for GCD work that cannot fire.
+    let transcendental = FeatFlags::HAS_ANY_TRIG
+        | FeatFlags::HAS_HYPER
+        | FeatFlags::HAS_EXP
+        | FeatFlags::HAS_LOG
+        | FeatFlags::HAS_SPECIAL
+        | FeatFlags::HAS_EXT
+        | FeatFlags::HAS_CUSTOM_FUN;
+    if feat & transcendental == 0 && feat & FeatFlags::HAS_POW != 0 {
+        let normalized = crate::algebra::rat_normal(arena, expr);
+        let canceled = crate::algebra::cancel(arena, expr);
+        best = best_by_ops(arena, &[best, normalized, canceled]);
     }
+
+    // Same-base power folding: `2^x/2^(x+1) -> 1/2` needs `powdenest` before
+    // `powsimp` so the reciprocal power is exposed as a single exponent.
+    if feat & FeatFlags::HAS_POW != 0 {
+        let denested = crate::simp_extra::powdenest(arena, expr, Assumptions::NONE, false);
+        let combined = crate::simp_extra::powsimp(arena, denested, Assumptions::NONE, true);
+        best = best_by_ops(arena, &[best, combined]);
+    }
+
+    // Logarithm combination only when a log atom is present.
+    if feat & FeatFlags::HAS_LOG != 0 {
+        let combined = crate::simp_extra::logcombine(arena, expr, Assumptions::NONE, true);
+        best = best_by_ops(arena, &[best, combined]);
+    }
+
+    // Radical denesting/rationalisation only when a radical is present.
+    if feat & (FeatFlags::HAS_SQRT | FeatFlags::HAS_NON_POS_INT_POW) != 0 {
+        let rationalized = crate::simp_extra::radsimp(arena, expr);
+        let denested = crate::simp_extra::sqrtdenest(arena, expr);
+        best = best_by_ops(arena, &[best, rationalized, denested]);
+    }
+
+    // Exponential ratios that are exactly tanh/coth (or bare sinh/cosh).
+    if feat & FeatFlags::HAS_EXP != 0 {
+        if let Some(hyperbolic) = crate::simp_extra::exp_hyperbolic(arena, expr) {
+            best = best_by_ops(arena, &[best, hyperbolic]);
+        }
+    }
+
+    // Trig/hyperbolic passes only when the corresponding bits are present.
+    if feat & (FeatFlags::HAS_ANY_TRIG | FeatFlags::HAS_HYPER) != 0 {
+        let trig = trigsimp(arena, best);
+        let fu_out = super::fu::fu(arena, best);
+        best = best_by_ops(arena, &[best, trig, fu_out]);
+    }
+
+    // Cheap zero-inflation post-pass over the current winner.
+    let post = crate::engine::simplify_fast(arena, best);
+    best = best_by_ops(arena, &[best, post]);
+
+    let after = Measure::of(arena, best);
+    let out = if after < before { best } else { expr };
+    arena.promote_to_base(out)
 }
 
 /// Applies one fast pattern bottom-up (test helper).

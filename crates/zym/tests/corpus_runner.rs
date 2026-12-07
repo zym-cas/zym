@@ -2625,6 +2625,127 @@ fn expected_value_matches_input(ctx: &Context, case: &Case, value: &Expr, input:
     false
 }
 
+/// Validates op-specific input fields that the payload preflight never sees.
+///
+/// A malformed `limit` direction or a non-parseable/var-dependent definite
+/// integral bound is a runner/schema error, not an engine failure, and must
+/// never be excused by an xfail entry.
+fn validate_op_inputs(case: &Case) -> Result<(), String> {
+    let ctx = Context::new();
+    match case.op.as_str() {
+        "limit" => {
+            if let Some(dir) = case.opt_input_str("dir")? {
+                match dir {
+                    "both" | "+-" | "left" | "-" | "right" | "+" => {}
+                    other => {
+                        return Err(case.err(format!(
+                            "input `dir` must be one of both/+-/left/-/right/+, found `{other}`"
+                        )))
+                    }
+                }
+            }
+            if let Some(point) = case.opt_input_str("point")? {
+                if point.trim().is_empty() {
+                    return Err(case.err("input `point` must be a non-empty expression"));
+                }
+                let _ = parse_expr(&ctx, point, "input `point`")?;
+            }
+            let _ = input_symbol(&ctx, case, "var")?;
+        }
+        "definite_integrate" => {
+            let lo = input_expr(&ctx, case, "lo")?;
+            let hi = input_expr(&ctx, case, "hi")?;
+            let var = input_symbol(&ctx, case, "var")?;
+            for (name, bound) in [("lo", &lo), ("hi", &hi)] {
+                if bound.free_symbols().iter().any(|sym| sym == &var) {
+                    return Err(case.err(format!(
+                        "definite integral bound `{name}` must not depend on the integration variable"
+                    )));
+                }
+            }
+        }
+        "sum" => {
+            let lo = input_expr(&ctx, case, "lo")?;
+            let hi = input_expr(&ctx, case, "hi")?;
+            let var = input_symbol(&ctx, case, "var")?;
+            for (name, bound) in [("lo", &lo), ("hi", &hi)] {
+                if bound.free_symbols().iter().any(|sym| sym == &var) {
+                    return Err(case.err(format!(
+                        "summation bound `{name}` must not depend on the summation variable"
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Substitutes the expected solve/roots solutions back into the input at every
+/// probe that pins the parameters. A wrong frozen root is a corpus/schema
+/// error and must never be masked by an xfail entry.
+fn validate_expected_solutions(ctx: &Context, case: &Case, expected: &Json) -> Result<(), String> {
+    if !matches!(case.op.as_str(), "solve" | "roots") || case.verify_mode != "multiset_up_to_unit" {
+        return Ok(());
+    }
+    let roots = expected_root_list(ctx, case, expected)?;
+    if roots.is_empty() {
+        // `all_roots_excluded_by_input_pole` legitimately freezes an empty set.
+        return Ok(());
+    }
+    let input = input_expr(ctx, case, "expr")?;
+    let var = input_symbol(ctx, case, "var")?;
+    // Probe parameter sets (the variable itself is set to the root below).
+    let mut substitutions: Vec<Vec<(Expr, Expr)>> = Vec::new();
+    for probe in &case.probes {
+        if let ProbePoint::Named(entries) = &probe.point {
+            let mut pairs = Vec::new();
+            for (name, point) in entries {
+                let symbol = ctx.symbol(name.trim());
+                if symbol != var {
+                    pairs.push((symbol, complex_point(ctx, *point)));
+                }
+            }
+            if !pairs.is_empty() {
+                substitutions.push(pairs);
+            }
+        }
+    }
+    if substitutions.is_empty() {
+        substitutions.push(Vec::new());
+    }
+    for pairs in substitutions {
+        let base = input.subs(&pairs);
+        for (root, _) in &roots {
+            let root_value = root.subs(&pairs);
+            if !root_value.free_symbols().is_empty() {
+                continue;
+            }
+            let residual = base.subs(&[(var.clone(), root_value.clone())]);
+            if !residual.free_symbols().is_empty() {
+                continue;
+            }
+            let evaluated = catch_unwind(AssertUnwindSafe(|| residual.evalf_complex()));
+            let Ok(Ok([re, im])) = evaluated else {
+                continue;
+            };
+            if !re.is_finite() || !im.is_finite() {
+                continue;
+            }
+            let magnitude = re.hypot(im);
+            let scale = 1.0f64.max(magnitude.sqrt());
+            let tolerance = 1e-6 * scale.max(1.0);
+            if magnitude > tolerance {
+                return Err(case.err(format!(
+                    "expected root `{}` leaves residual {magnitude:e} (probe substitution)",
+                    root.to_infix_compact()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Structural preflight of the frozen `expected` payload.  It runs before the
 /// op and is independent of xfail accounting: a malformed or semantically
 /// inconsistent expected payload (for example a wrong `unit`) is always a hard
@@ -2696,6 +2817,7 @@ fn validate_expected_payload(ctx: &Context, case: &Case) -> Result<(), String> {
                     let var = input_symbol(ctx, case, "var")?;
                     verify_expected_roots_reconstruct(ctx, case, expected, &var, &wanted)?;
                 }
+                validate_expected_solutions(ctx, case, expected)?;
             }
         }
         "equiv_with_probes" | "antiderivative_with_probes" => {
@@ -3367,7 +3489,9 @@ fn run_corpus(cases: Vec<Case>, xfails: Vec<XfailEntry>) {
         // case is slow or stuck when a run has to be interrupted.
         println!("  run {} [{} {}]", case.id, case.domain, case.op);
         let payload_check = catch_unwind(AssertUnwindSafe(|| {
-            validate_expected_payload(&Context::new(), case)
+            let ctx = Context::new();
+            validate_op_inputs(case)?;
+            validate_expected_payload(&ctx, case)
         }))
         .unwrap_or_else(|payload| Err(format!("panicked: {}", panic_message(&*payload))));
         if let Err(message) = payload_check {
@@ -3909,6 +4033,34 @@ evidence = "got x, expected x + 1 # this hash is inside the string"
         let xfail = XfailEntry {
             id: "wrong_answer".to_string(),
             reason: "timeout".to_string(),
+            evidence: "synthetic".to_string(),
+        };
+        run_corpus(vec![case], vec![xfail]);
+    }
+
+    #[test]
+    #[should_panic(expected = "corpus_roundtrip")]
+    fn malformed_limit_direction_is_never_xfailed() {
+        let case = first_case(
+            r#"{"id":"bad_dir","domain":"limit","source":"curated:test","op":"limit","inputs":{"expr":"sin(x)/x","var":"x","point":"0","dir":"sideways"},"verify_mode":"exact_canonical","oracles":{"sympy":{"status":"ok","expr":"1"}},"consensus":"agreed","expected":{"expr":"1"},"probes":[],"tier":"core"}"#,
+        );
+        let xfail = XfailEntry {
+            id: "bad_dir".to_string(),
+            reason: "bug".to_string(),
+            evidence: "synthetic".to_string(),
+        };
+        run_corpus(vec![case], vec![xfail]);
+    }
+
+    #[test]
+    #[should_panic(expected = "corpus_roundtrip")]
+    fn wrong_expected_solve_root_is_never_xfailed() {
+        let case = first_case(
+            r#"{"id":"bad_root","domain":"solve","source":"curated:test","op":"solve","inputs":{"expr":"x^2-1","var":"x"},"verify_mode":"multiset_up_to_unit","oracles":{"sympy":{"status":"ok","roots":[{"expr":"2","mult":1}],"unit":"1"}},"consensus":"agreed","expected":{"roots":[{"expr":"2","mult":1}],"unit":"1"},"probes":[{"subs":{"x":[2.0,0.0]}}],"tier":"core"}"#,
+        );
+        let xfail = XfailEntry {
+            id: "bad_root".to_string(),
+            reason: "bug".to_string(),
             evidence: "synthetic".to_string(),
         };
         run_corpus(vec![case], vec![xfail]);

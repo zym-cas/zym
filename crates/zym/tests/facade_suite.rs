@@ -392,7 +392,9 @@ fn basic_simplification() {
     );
     // `apart` / `together` / `collect`.
     let apart = ctx.parse("1/(x*(x + 1))").unwrap().apart(&x);
-    assert_eq!(apart.simplify().to_infix(), "1/x - 1/(x + 1)");
+    // `simplify` now runs the rational normal form (SymPy-compatible), so it
+    // recombines the partial fractions into one canceled quotient.
+    assert_eq!(apart.simplify().to_infix(), "1/(x*(x + 1))");
     assert_eq!(
         ctx.parse("1/x + 1/(x + 1)")
             .unwrap()
@@ -604,9 +606,11 @@ fn circuit_parallel_folding_and_expansion() {
     // `||` parses to a native Parallel node in circuit mode.
     let p = ctx.parse_circuit("R_1 || R_2").unwrap();
     assert!(p.is_parallel());
+    // `expand_parallel` emits `1/(1/R_1 + 1/R_2)`; `simplify` then applies
+    // the rational normal form and returns the folded physical formula.
     assert_eq!(
         p.expand_parallel().simplify().to_infix(),
-        "1/(1/R_1 + 1/R_2)"
+        "R_1*R_2/(R_1 + R_2)"
     );
     // ...and the expanded rational form folds straight back.
     let folded = ctx
