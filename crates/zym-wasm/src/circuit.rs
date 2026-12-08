@@ -2112,9 +2112,24 @@ macro_rules! hb_plan_api {
                     )));
                 }
                 let mut values = out.to_vec();
+                // The JS floor keeps the per-corner status (the zero-copy
+                // Rust entry point deliberately drops it); going through
+                // `solve_sweep_into_with_status` also writes the spectra into
+                // the caller's view exactly once.
+                let mut iterations = vec![0usize; n_cases];
+                let mut residuals = vec![f64::INFINITY; n_cases];
+                let mut converged = vec![false; n_cases];
                 let result = self
                     .plan
-                    .solve_sweep_into(param_index, &sweep, &base_params.to_vec(), &mut values)
+                    .solve_sweep_into_with_status(
+                        param_index,
+                        &sweep,
+                        &base_params.to_vec(),
+                        &mut values,
+                        &mut iterations,
+                        &mut residuals,
+                        &mut converged,
+                    )
                     .map_err(|e| invalid(e.to_string()))?;
                 out.copy_from(&values);
                 Ok(hb_stats(&result))

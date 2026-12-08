@@ -2802,8 +2802,25 @@ impl PyHarmonicBalancePlan {
         let base = input_f64s(base_params)?;
         let out = output_f64_flat_mut(out, sweep.len() * self.plan.solution_len())?;
         check_adjoint_aliasing(&[out], &[sweep.as_ref(), base.as_ref()])?;
+        // The zero-copy Rust entry point drops the per-corner status arrays;
+        // the Python floor keeps them, so go through the `_with_status` variant
+        // (same solve, same order of writes into `out`).
+        let n_cases = sweep.len();
+        let mut iterations = vec![0usize; n_cases];
+        let mut residuals = vec![f64::INFINITY; n_cases];
+        let mut converged = vec![false; n_cases];
         let result = py
-            .detach(|| self.plan.solve_sweep_into(param_index, &sweep, &base, out))
+            .detach(|| {
+                self.plan.solve_sweep_into_with_status(
+                    param_index,
+                    &sweep,
+                    &base,
+                    out,
+                    &mut iterations,
+                    &mut residuals,
+                    &mut converged,
+                )
+            })
             .map_err(map_error)?;
         hb_stats(py, &result)
     }

@@ -2814,6 +2814,25 @@ impl NonlinearDcPlan {
         )
     }
 
+    /// [`Self::solve_batch_into_with_status`] restricted to the calling thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_batch_into_with_status_serial(
+        &self,
+        corners: &[f64],
+        n_cases: usize,
+        initial: Option<&[f64]>,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<usize, CircuitError> {
+        self.solve_batch_into_with_status_impl(
+            corners, n_cases, initial, out, iterations, residuals, converged, config, mode, false,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn solve_batch_into_with_status_impl(
         &self,

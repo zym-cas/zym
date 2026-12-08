@@ -85,6 +85,153 @@ const AUTO_DIRECT_LIMIT: usize = 320;
 const NODE_SYM_PREFIX: &str = "__zym_dc_v";
 
 // ----------------------------------------------------------------------
+// Optional stage / convergence trace (`ZYM_HB_TRACE=1`)
+// ----------------------------------------------------------------------
+//
+// Off by default: every hook reads one `OnceLock<bool>` and returns without
+// touching a clock when the variable is unset. The counters are plain relaxed
+// atomics so the parallel block dispatch can add to them without a lock and
+// without allocating, which keeps `hb_zero_alloc.rs` valid whether or not the
+// trace is armed.
+
+/// Declares one relaxed `AtomicU64` counter per trace field.
+macro_rules! hb_trace_counters {
+    ($($counter:ident => $field:ident),* $(,)?) => {
+        $(
+            static $counter: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+        )*
+
+        /// One snapshot of the trace counters.
+        #[derive(Clone, Copy, Default)]
+        struct HbTrace {
+            $($field: u64,)*
+        }
+
+        impl HbTrace {
+            fn load() -> Self {
+                Self {
+                    $($field: $counter.load(std::sync::atomic::Ordering::Relaxed),)*
+                }
+            }
+
+            fn ms(value: u64) -> f64 {
+                value as f64 / 1e6
+            }
+        }
+    };
+}
+
+hb_trace_counters! {
+    TR_DC => dc_ns,
+    TR_FFT => fft_ns,
+    TR_PROG => prog_ns,
+    TR_STAMP => stamp_ns,
+    TR_LU => lu_ns,
+    TR_LIN => lin_ns,
+    TR_RESCUE => rescue_ns,
+    TR_BLOCKS => blocks,
+    TR_MAXITER => maxiter_blocks,
+    TR_LANES => lanes,
+    TR_ITERS => iters,
+    TR_RESCUED => rescued,
+}
+
+impl HbTrace {
+    fn delta(self, previous: Self) -> Self {
+        Self {
+            dc_ns: self.dc_ns.saturating_sub(previous.dc_ns),
+            fft_ns: self.fft_ns.saturating_sub(previous.fft_ns),
+            prog_ns: self.prog_ns.saturating_sub(previous.prog_ns),
+            stamp_ns: self.stamp_ns.saturating_sub(previous.stamp_ns),
+            lu_ns: self.lu_ns.saturating_sub(previous.lu_ns),
+            lin_ns: self.lin_ns.saturating_sub(previous.lin_ns),
+            rescue_ns: self.rescue_ns.saturating_sub(previous.rescue_ns),
+            blocks: self.blocks.saturating_sub(previous.blocks),
+            maxiter_blocks: self.maxiter_blocks.saturating_sub(previous.maxiter_blocks),
+            lanes: self.lanes.saturating_sub(previous.lanes),
+            iters: self.iters.saturating_sub(previous.iters),
+            rescued: self.rescued.saturating_sub(previous.rescued),
+        }
+    }
+
+    fn report(&self, tag: &str) {
+        let avg_iters = if self.lanes == 0 {
+            0.0
+        } else {
+            self.iters as f64 / self.lanes as f64
+        };
+        println!(
+            "  [hb-trace {tag}] blocks {} (hit max_iters {}) | lanes {} (rescued {}) | \
+             avg_fast_iters {avg_iters:.2} | dc {:.3} ms | fast_newton: idft_dft {:.3}, \
+             fwd_prog {:.3}, conv_stamp {:.3}, lu_factor_solve {:.3}, lin_res {:.3} | \
+             rescue {:.3} ms",
+            self.blocks,
+            self.maxiter_blocks,
+            self.lanes,
+            self.rescued,
+            Self::ms(self.dc_ns),
+            Self::ms(self.fft_ns),
+            Self::ms(self.prog_ns),
+            Self::ms(self.stamp_ns),
+            Self::ms(self.lu_ns),
+            Self::ms(self.lin_ns),
+            Self::ms(self.rescue_ns),
+        );
+    }
+}
+
+/// `ZYM_HB_TRACE=1` arms the stage / convergence report.
+#[inline]
+fn hb_trace_on() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZYM_HB_TRACE").is_some())
+}
+
+#[inline]
+fn hb_trace_start() -> Option<std::time::Instant> {
+    if hb_trace_on() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn hb_trace_add(counter: &std::sync::atomic::AtomicU64, start: Option<std::time::Instant>) {
+    if let Some(start) = start {
+        counter.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+#[inline]
+fn hb_trace_bump(counter: &std::sync::atomic::AtomicU64, count: u64) {
+    if hb_trace_on() {
+        counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Arms a per-call trace report on the public entry points.
+#[inline]
+fn hb_trace_entry() -> Option<HbTrace> {
+    if hb_trace_on() {
+        Some(HbTrace::load())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn hb_trace_exit(tag: &str, entry: Option<HbTrace>) {
+    if let Some(entry) = entry {
+        HbTrace::load().delta(entry).report(tag);
+    }
+}
+
+// ----------------------------------------------------------------------
 // Configuration and results
 // ----------------------------------------------------------------------
 
@@ -592,6 +739,15 @@ pub struct HarmonicBalancePlan {
     w: usize,
     fft: RealFftPlan,
     fft_scalar: RealFftPlan,
+    /// `W = 4` plan, present when AVX2 is usable, so `Auto` can pick the lane
+    /// width per batch without recompiling.
+    fft_avx2: Option<RealFftPlan>,
+    /// `W = 8` plan, present when AVX-512 is usable.
+    fft_avx512: Option<RealFftPlan>,
+    /// Native kernel the time-sample-batched JIT programme runs at. It stays
+    /// at the widest width even when the linear algebra runs narrower (a
+    /// single corner runs `W = 1` stamps and LU over `W = 8` JIT batches).
+    jit_kernel: RealKernel,
     // -- linear -----------------------------------------------------------
     lin_stamps: Vec<HbLinStamp>,
     lin_stamps_t: Vec<HbLinStamp>,
@@ -982,10 +1138,18 @@ fn stamp_spectrum(
 /// consecutive samples of one corner, so `n_pts` always fills the vector lanes
 /// regardless of the corner count. `tout` receives `[output][sample][W]`.
 #[allow(clippy::too_many_arguments)]
+/// Evaluates one programme over the `M` time samples of every lane.
+///
+/// `w` is the lane stride of the SoA buffers; `vw` is the number of samples
+/// packed into one native JIT call. They differ for a single corner, where the
+/// spectrum layout is `W = 1` but the JIT still fills the full vector with
+/// `vw` time samples.
+#[allow(clippy::too_many_arguments)]
 fn eval_time_prog(
     prog: &HbProgram,
     kernel: RealKernel,
     w: usize,
+    vw: usize,
     m: usize,
     dt: f64,
     inputs: &[HbInput],
@@ -1003,12 +1167,13 @@ fn eval_time_prog(
     if n_outs == 0 {
         return Ok(());
     }
+    let vw = vw.max(1);
     for lane in 0..real {
         let mut g = 0usize;
         while g < m {
-            let pts = w.min(m - g);
+            let pts = vw.min(m - g);
             for (i, input) in inputs.iter().enumerate() {
-                let base = i * w;
+                let base = i * vw;
                 match *input {
                     HbInput::Node(row) => {
                         let src = row as usize * m * w;
@@ -1032,7 +1197,7 @@ fn eval_time_prog(
             prog.run(kernel, var_ptrs, out_ptrs, pts)?;
             for o in 0..n_outs {
                 let dst = o * m * w;
-                let src = o * w;
+                let src = o * vw;
                 for q in 0..pts {
                     tout[dst + (g + q) * w + lane] = outs[src + q];
                 }
@@ -1088,6 +1253,9 @@ struct HbWorker {
     x: AlignedBuf,
     x_save: AlignedBuf,
     x_prev: AlignedBuf,
+    /// Backtracking copy of the current spectrum inside one Newton step. It is
+    /// separate from `x_save`, which the rescue keeps the block solution in.
+    x_bak: AlignedBuf,
     r: AlignedBuf,
     dx: AlignedBuf,
     lambda: AlignedBuf,
@@ -1151,9 +1319,19 @@ struct HbWorker {
     // -- lane scratch -----------------------------------------------------
     la: AlignedBuf,
     lb: AlignedBuf,
+    /// Time-domain samples of the damped Newton step of every nonlinear
+    /// control node (`[node][sample][W]`).
+    dstep: AlignedBuf,
     dc_iters: Vec<usize>,
     dc_res: Vec<f64>,
     dc_conv: Vec<bool>,
+}
+
+/// Thread-local overflow scratch for a sweep whose corner-parameter count
+/// exceeds the stack buffer (`8 * 64` values).
+#[derive(Default)]
+struct SweepBufs {
+    rows: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -1166,8 +1344,12 @@ struct StatusBufs {
 thread_local! {
     static HB_WORKER: std::cell::RefCell<HbWorker> =
         std::cell::RefCell::new(HbWorker::default());
+    /// Corner rows of one packed continuation rescue. Grows once, then reused.
+    static HB_PACK: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
     static HB_STATUS: std::cell::RefCell<StatusBufs> =
         std::cell::RefCell::new(StatusBufs::default());
+    static HB_SWEEP: std::cell::RefCell<SweepBufs> =
+        std::cell::RefCell::new(SweepBufs::default());
 }
 
 fn with_worker<R>(f: impl FnOnce(&mut HbWorker) -> R) -> R {
@@ -1199,6 +1381,13 @@ struct NewtonOutcome {
     residuals: [f64; 8],
     converged: u32,
     bad: u32,
+}
+
+/// Per-lane result of one batched continuation rescue.
+struct ContinuationOutcome {
+    iterations: [usize; 8],
+    residuals: [f64; 8],
+    converged: u32,
 }
 
 /// How the Newton iteration of one block is initialized.
@@ -1315,11 +1504,30 @@ impl HarmonicBalancePlan {
         let k = 2 * h + 1;
         let n_hb = n * k;
         let n_nodes = netlist.nodes() as usize - 1;
-        let fft = RealFftPlan::new(h, config.n_samples, config.simd)?;
-        let m = fft.num_samples();
         let kernel = hb_kernel(config.simd);
         let w = kernel.width();
+        // Build the transform for the *resolved* kernel, so the lane count the
+        // RFFT assumes always equals the lane count of the linear algebra (a
+        // `ZYM_HB_SIMD` override narrows the kernel without touching the
+        // requested mode).
+        let fft_mode = match kernel {
+            RealKernel::Scalar => SimdMode::Off,
+            RealKernel::Avx2 => SimdMode::Avx2,
+            RealKernel::Avx512 => SimdMode::Avx512,
+        };
+        let fft = RealFftPlan::new(h, config.n_samples, fft_mode)?;
+        let m = fft.num_samples();
         let fft_scalar = RealFftPlan::new(h, Some(m), SimdMode::Off)?;
+        let fft_avx2 = if SimdMode::Avx2.is_available() {
+            Some(RealFftPlan::new(h, Some(m), SimdMode::Avx2)?)
+        } else {
+            None
+        };
+        let fft_avx512 = if SimdMode::Avx512.is_available() {
+            Some(RealFftPlan::new(h, Some(m), SimdMode::Avx512)?)
+        } else {
+            None
+        };
         let omega: Vec<f64> = (0..=h)
             .map(|kk| std::f64::consts::TAU * kk as f64 * config.f0)
             .collect();
@@ -1622,10 +1830,10 @@ impl HarmonicBalancePlan {
                 Element::Isrc { p, n: neg, .. } => {
                     let mut rows = Vec::new();
                     if let Some(i) = netlist.net().node_unknown(*p) {
-                        rows.push((i as u32, 1.0));
+                        rows.push((i as u32, -1.0));
                     }
                     if let Some(i) = netlist.net().node_unknown(*neg) {
-                        rows.push((i as u32, -1.0));
+                        rows.push((i as u32, 1.0));
                     }
                     rows
                 }
@@ -1854,6 +2062,9 @@ impl HarmonicBalancePlan {
             w,
             fft,
             fft_scalar,
+            fft_avx2,
+            fft_avx512,
+            jit_kernel: kernel,
             lin_stamps,
             lin_stamps_t,
             lin_values,
@@ -2223,11 +2434,55 @@ impl HarmonicBalancePlan {
         self.lu.is_some()
     }
 
+    /// Real FFT plan of a `w`-lane block.
+    #[inline]
+    fn plan_fft(&self, w: usize) -> &RealFftPlan {
+        if w == self.w {
+            return &self.fft;
+        }
+        match w {
+            8 => self.fft_avx512.as_ref().unwrap_or(&self.fft),
+            4 => self.fft_avx2.as_ref().unwrap_or(&self.fft),
+            _ => &self.fft_scalar,
+        }
+    }
+
+    /// Backend of one batch: `(kernel, fft, lanes)`.
+    ///
+    /// `Auto` applies the same core-utilisation rule as the C7+ DC dispatcher:
+    /// a batch whose `W = 8` blocks would leave cores idle runs `W = 4`
+    /// instead (64 corners is eight AVX-512 blocks for sixteen threads) while
+    /// a batch that fills every core runs the widest width (1,000 corners is
+    /// 125 blocks). A single corner would idle every other lane, so its linear
+    /// algebra runs compact `W = 1` — the RFFT, the Toeplitz+Hankel stamps and
+    /// the Markowitz LU all see one lane — while the fused JIT programme still
+    /// fills the full native vector with time samples of that one corner.
+    fn resolve_width(&self, n_corners: usize) -> (RealKernel, &RealFftPlan, usize) {
+        if n_corners <= 1 && self.w > 1 {
+            return (RealKernel::Scalar, &self.fft_scalar, 1);
+        }
+        // `ZYM_HB_SIMD` is a diagnostic override: keep the forced width.
+        if self.cfg.simd != SimdMode::Auto || hb_env_mode() != SimdMode::Auto {
+            return (self.kernel, &self.fft, self.w);
+        }
+        if let Some(avx2) = self.fft_avx2.as_ref() {
+            let threads = zym_core::configured_num_threads().max(1);
+            let idle_at_eight = n_corners.div_ceil(8) < threads;
+            if n_corners < 4 || (n_corners >= 4 && idle_at_eight) {
+                return (RealKernel::Avx2, avx2, 4);
+            }
+        }
+        (self.kernel, &self.fft, self.w)
+    }
+
     /// Sizes every scratch buffer for `w` lanes and rebuilds the JIT pointer
     /// tables. Only grows; never allocates once warm.
     fn ensure_worker(&self, wk: &mut HbWorker, w: usize) {
         let n = self.n_hb;
         let m = self.m * w;
+        // The JIT programme is batched over time samples of one corner, so it
+        // always runs at the native width whatever the linear-algebra width is.
+        let vw = self.jit_kernel.width().max(1);
         let n_slots = self.lu.as_ref().map_or(1, |t| t.plan.n_slots);
         let pre_slots = self.pre.as_ref().map_or(1, |p| p.tables.plan.n_slots);
         let restart = GMRES_RESTART;
@@ -2241,6 +2496,7 @@ impl HarmonicBalancePlan {
         wk.x.ensure(n * w);
         wk.x_save.ensure(n * w);
         wk.x_prev.ensure(n * w);
+        wk.x_bak.ensure(n * w);
         wk.r.ensure(n * w);
         wk.dx.ensure(n * w);
         wk.lambda.ensure(n * w);
@@ -2278,12 +2534,12 @@ impl HarmonicBalancePlan {
         wk.gc.ensure((2 * self.h + 1) * w);
         wk.gs.ensure((2 * self.h + 1) * w);
         wk.w_nl.ensure(n_specs * m);
-        wk.jit_vars.ensure(n_inputs * w);
-        wk.jit_outs.ensure(n_nl_outs * w);
-        wk.src_vars.ensure(n_src_inputs * w);
-        wk.src_outs.ensure(n_src_outs * w);
-        wk.pt_vars.ensure(n_inputs * w);
-        wk.pt_outs.ensure(n_pt_outs * w);
+        wk.jit_vars.ensure(n_inputs * vw);
+        wk.jit_outs.ensure(n_nl_outs * vw);
+        wk.src_vars.ensure(n_src_inputs * vw);
+        wk.src_outs.ensure(n_src_outs * vw);
+        wk.pt_vars.ensure(n_inputs * vw);
+        wk.pt_outs.ensure(n_pt_outs * vw);
         wk.gm_v.ensure((restart + 1) * n * w);
         wk.gm_h.ensure((restart + 1) * restart * w);
         wk.gm_cs.ensure(restart * w);
@@ -2296,22 +2552,23 @@ impl HarmonicBalancePlan {
         wk.gm_u.ensure(n * w);
         wk.la.ensure(16);
         wk.lb.ensure(16);
+        wk.dstep.ensure(self.nl_nodes.len().max(1) * m);
         let lanes = w.max(8);
         wk.dc_iters.resize(lanes, 0);
         wk.dc_res.resize(lanes, 0.0);
         wk.dc_conv.resize(lanes, false);
         let base = wk.jit_vars.as_mut_slice().as_ptr();
-        set_ptrs(&mut wk.var_ptrs, base, n_inputs, w);
+        set_ptrs(&mut wk.var_ptrs, base, n_inputs, vw);
         let base = wk.jit_outs.as_mut_slice().as_mut_ptr();
-        set_out_ptrs(&mut wk.out_ptrs, base, n_nl_outs, w);
+        set_out_ptrs(&mut wk.out_ptrs, base, n_nl_outs, vw);
         let base = wk.src_vars.as_mut_slice().as_ptr();
-        set_ptrs(&mut wk.src_var_ptrs, base, n_src_inputs, w);
+        set_ptrs(&mut wk.src_var_ptrs, base, n_src_inputs, vw);
         let base = wk.src_outs.as_mut_slice().as_mut_ptr();
-        set_out_ptrs(&mut wk.src_out_ptrs, base, n_src_outs, w);
+        set_out_ptrs(&mut wk.src_out_ptrs, base, n_src_outs, vw);
         let base = wk.pt_vars.as_mut_slice().as_ptr();
-        set_ptrs(&mut wk.pt_var_ptrs, base, n_inputs, w);
+        set_ptrs(&mut wk.pt_var_ptrs, base, n_inputs, vw);
         let base = wk.pt_outs.as_mut_slice().as_mut_ptr();
-        set_out_ptrs(&mut wk.pt_out_ptrs, base, n_pt_outs, w);
+        set_out_ptrs(&mut wk.pt_out_ptrs, base, n_pt_outs, vw);
     }
 
     /// `template = sum factor * lin_coeff[coeff_idx]` over the base slots.
@@ -2471,15 +2728,16 @@ impl HarmonicBalancePlan {
     /// `stout = [value / partial][sample][W]`.
     fn eval_sources(
         &self,
-        kernel: RealKernel,
+        _kernel: RealKernel,
         w: usize,
         real: usize,
         wk: &mut HbWorker,
     ) -> Result<(), CircuitError> {
         eval_time_prog(
             &self.src_prog,
-            kernel,
+            self.jit_kernel,
             w,
+            self.jit_kernel.width().max(1),
             self.m,
             self.dt(),
             &self.src_inputs,
@@ -2514,7 +2772,10 @@ impl HarmonicBalancePlan {
         }
         wk.dc_conv[..real].fill(false);
         let n = self.n;
-        let ok = dc.solve_batch_into_with_status(
+        let trace = hb_trace_start();
+        // Serial on purpose: this runs inside a lockstep block task, and the
+        // worker pool is not reentrant.
+        let ok = dc.solve_batch_into_with_status_serial(
             &wk.corner_rows.as_slice()[..real * ndc],
             real,
             None,
@@ -2525,6 +2786,7 @@ impl HarmonicBalancePlan {
             &DcSolveConfig::default(),
             self.cfg.simd,
         );
+        hb_trace_add(&TR_DC, trace);
         match ok {
             Ok(_) => wk.dc_conv[..real].iter().all(|&c| c),
             Err(_) => false,
@@ -2563,23 +2825,27 @@ impl HarmonicBalancePlan {
     fn eval_time_state(
         &self,
         fft: &RealFftPlan,
-        kernel: RealKernel,
+        _kernel: RealKernel,
         w: usize,
         real: usize,
         wk: &mut HbWorker,
     ) -> Result<(), CircuitError> {
         {
             let x = wk.x.as_slice();
+            let trace = hb_trace_start();
             for (i, &unknown) in self.nl_nodes.iter().enumerate() {
                 let src = &x[unknown as usize * self.k * w..][..self.k * w];
                 let dst = &mut wk.vt.as_mut_slice()[i * self.m * w..][..self.m * w];
                 fft.idft_to_time(src, dst);
             }
+            hb_trace_add(&TR_FFT, trace);
         }
-        eval_time_prog(
+        let trace = hb_trace_start();
+        let result = eval_time_prog(
             &self.nl_prog,
-            kernel,
+            self.jit_kernel,
             w,
+            self.jit_kernel.width().max(1),
             self.m,
             self.dt(),
             &self.inputs,
@@ -2592,7 +2858,9 @@ impl HarmonicBalancePlan {
             &wk.var_ptrs,
             &wk.out_ptrs,
             &mut wk.tout.as_mut_slice()[..],
-        )
+        );
+        hb_trace_add(&TR_PROG, trace);
+        result
     }
 
     /// Discrete Harmonic Balance residual `R(X; p)` of the current spectrum.
@@ -2610,7 +2878,9 @@ impl HarmonicBalancePlan {
             let x = wk.x.as_slice();
             let coeff = wk.lin_coeff.as_slice();
             r[..self.n_hb * w].fill(0.0);
+            let trace = hb_trace_start();
             hb_linear_residual(kernel, w, k, &self.lin_stamps, coeff, &self.omega, x, r);
+            hb_trace_add(&TR_LIN, trace);
         }
         if !self.nl_specs.is_empty() {
             self.eval_time_state(fft, kernel, w, real, wk)?;
@@ -2619,7 +2889,9 @@ impl HarmonicBalancePlan {
                     let tout = wk.tout.as_slice();
                     let src = &tout[nl.value_out as usize * m * w..][..m * w];
                     let spec = wk.spec.as_mut_slice();
+                    let trace = hb_trace_start();
                     fft.dft_from_time(src, &mut spec[..k * w]);
+                    hb_trace_add(&TR_FFT, trace);
                 }
                 stamp_spectrum(
                     k,
@@ -2664,6 +2936,7 @@ impl HarmonicBalancePlan {
         let m = self.m;
         let spectrum = (2 * self.h + 1) * w;
         for deriv in &self.derivs {
+            let trace = hb_trace_start();
             {
                 let tout = wk.tout.as_slice();
                 let src = &tout[deriv.out_idx as usize * m * w..][..m * w];
@@ -2672,6 +2945,8 @@ impl HarmonicBalancePlan {
                 let gs = &mut wk.gs.as_mut_slice()[..spectrum];
                 fft.dft_for_conversion(src, g0, gc, gs);
             }
+            hb_trace_add(&TR_FFT, trace);
+            let trace = hb_trace_start();
             hb_stamp_conversion(
                 kernel,
                 w,
@@ -2685,6 +2960,7 @@ impl HarmonicBalancePlan {
                 deriv.reactive,
                 &mut wk.vals.as_mut_slice()[..n_slots],
             );
+            hb_trace_add(&TR_STAMP, trace);
         }
     }
 
@@ -3269,6 +3545,20 @@ impl HarmonicBalancePlan {
     }
 
     /// Lockstep damped Newton on the exact Harmonic Balance residual.
+    ///
+    /// The step is damped per lane by one scalar applied to the whole Newton
+    /// vector, `s_l = min(1, cap_l / max_t |dX_l(t)|)`, which preserves the
+    /// Newton direction. Component-wise clipping (the C9 behaviour) destroys
+    /// the direction and makes an exponential junction oscillate between its
+    /// two sides, so it never converges on a hard-driven clipper.
+    ///
+    /// `cap_l` is a per-lane trust radius adapted from the residual trend: it
+    /// doubles while the residual is more than halving, shrinks when a step
+    /// overshoots, and a lane that stops improving (or goes non-finite) is
+    /// frozen out of the block. The remaining lanes then finish in their own
+    /// iteration count instead of paying for the worst lane, and the frozen
+    /// corners are handled by the vectorised continuation in
+    /// [`Self::rescue_lanes`].
     fn newton_block(
         &self,
         fft: &RealFftPlan,
@@ -3277,52 +3567,148 @@ impl HarmonicBalancePlan {
         real: usize,
         wk: &mut HbWorker,
     ) -> Result<NewtonOutcome, CircuitError> {
-        let (n, k, n_hb) = (self.n, self.k, self.n_hb);
+        let limit = self.cfg.max_iters;
+        self.newton_block_masked(fft, kernel, w, real, lane_mask(real), limit, wk)
+    }
+
+    /// [`Self::newton_block`] restricted to the lanes in `active0` and to
+    /// `limit` iterations (a continuation stage abandons a stage early so the
+    /// walk can retreat instead of burning the full budget).
+    fn newton_block_masked(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        active0: u32,
+        limit: usize,
+        wk: &mut HbWorker,
+    ) -> Result<NewtonOutcome, CircuitError> {
+        let (k, n_hb) = (self.k, self.n_hb);
         let cfg = &self.cfg;
         let full = lane_mask(real);
         let direct = self.direct();
-        let mut active = full;
+        let mut active = full & active0;
+        // Lanes that met the convergence test. A stall-frozen lane leaves
+        // `active` without converging, so the two masks cannot be conflated.
+        let mut done: u32 = 0;
         let mut bad: u32 = 0;
-        let mut step = [f64::INFINITY; 8];
+        // A warm start that is already at a steady state converges with a zero
+        // step, so the first iteration is not forced.
+        let mut step = [0.0f64; 8];
         let mut iterations = [0usize; 8];
         let mut residuals = [f64::NAN; 8];
+        // Per-lane trust radius on the time-domain node step and the residual
+        // trend that drives it.
+        let mut cap = [cfg.max_step_v; 8];
+        let mut best = [f64::INFINITY; 8];
+        let mut stall = [0u32; 8];
+        let mut gross = [0u32; 8];
+        let mut dmax;
+        if active == 0 {
+            return Ok(NewtonOutcome {
+                iterations,
+                residuals,
+                converged: done & !bad,
+                bad,
+            });
+        }
+        self.residual(fft, kernel, w, real, wk)?;
+        let mut res = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
+        let limit = limit.max(1);
         let mut iter = 0usize;
-        while iter < cfg.max_iters && active != 0 {
-            self.residual(fft, kernel, w, real, wk)?;
-            let res = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
+        while iter < limit && active != 0 {
+            // (a) Residual trend: trust radius, stall detection, early bailout.
+            // The relative step test only matters for a lane that is already at
+            // the residual tolerance, so the spectrum magnitude is scanned only
+            // when the residual says a convergence declaration is possible.
             let mut xmax = [0.0f64; 8];
-            {
+            if res[..real].iter().any(|&r| r <= cfg.abs_tol_i) {
                 let x = wk.x.as_slice();
                 for u in 0..self.n_nodes {
                     for j in 0..k {
                         let base = (u * k + j) * w;
-                        for lane in 0..w {
+                        for lane in 0..real {
                             xmax[lane] = xmax[lane].max(x[base + lane].abs());
                         }
                     }
                 }
             }
-            // A lane converges once its last step and its residual are small.
+            let mut frozen = 0u32;
             for lane in 0..real {
                 let bit = 1u32 << lane;
                 if active & bit == 0 {
+                    continue;
+                }
+                if !res[lane].is_finite() {
+                    // An overflowed exponential: hand the corner to the
+                    // continuation rescue instead of spinning.
+                    active &= !bit;
+                    bad |= bit;
+                    frozen |= bit;
+                    continue;
+                }
+                if !best[lane].is_finite() {
+                    best[lane] = res[lane];
+                    stall[lane] = 0;
+                } else if res[lane] <= best[lane] {
+                    if res[lane] <= 0.5 * best[lane] {
+                        cap[lane] = (cap[lane] * 2.0).min(cfg.max_step_v);
+                    } else if res[lane] < 0.95 * best[lane] {
+                        cap[lane] = (cap[lane] * 1.25).min(cfg.max_step_v);
+                    }
+                    best[lane] = res[lane];
+                    stall[lane] = 0;
+                    gross[lane] = 0;
+                } else {
+                    stall[lane] += 1;
+                    if res[lane] > 1.0e4 * best[lane] {
+                        gross[lane] += 1;
+                        cap[lane] = (cap[lane] * 0.25).max(1e-9);
+                    } else if res[lane] > 4.0 * best[lane] {
+                        cap[lane] = (cap[lane] * 0.5).max(1e-9);
+                    }
+                }
+                // Early stall / divergence bailout.
+                if (stall[lane] >= 6 && res[lane] > 1e-4)
+                    || gross[lane] >= 2
+                    || (iter >= 20 && res[lane] > 0.1 * best[lane])
+                {
+                    active &= !bit;
+                    frozen |= bit;
                     continue;
                 }
                 if step[lane] <= cfg.abs_tol_v + cfg.rel_tol_v * xmax[lane]
                     && res[lane] <= cfg.abs_tol_i
                 {
                     active &= !bit;
+                    done |= bit;
                     iterations[lane] = iter;
                     residuals[lane] = res[lane];
                 }
             }
-            if active == 0 {
+            if frozen != 0 {
+                // A frozen lane must not poison the block's Jacobian or the
+                // adjoint: park it at a finite zero spectrum. The rescue
+                // overwrites it when it succeeds.
+                let x = wk.x.as_mut_slice();
+                for lane in 0..real {
+                    if frozen & (1 << lane) != 0 {
+                        for i in 0..n_hb {
+                            x[i * w + lane] = 0.0;
+                        }
+                    }
+                }
+            }
+            if active == 0 || iter >= limit {
                 break;
             }
-            self.eval_time_state(fft, kernel, w, real, wk)?;
+            // (b) Exact Newton direction on the current linearisation. The
+            // residual pass above already refreshed `tout` at this spectrum.
             if direct {
                 let lu = self.lu.as_ref().expect("direct Harmonic Balance solver");
                 self.assemble_jacobian(fft, kernel, w, wk);
+                let trace = hb_trace_start();
                 dc_simd::permute_rhs(
                     kernel,
                     &lu.plan.row_perm,
@@ -3338,6 +3724,7 @@ impl HarmonicBalancePlan {
                     &mut wk.x_perm.as_mut_slice()[..n_hb * w],
                     &mut wk.inv.as_mut_slice()[..n_hb * w],
                 );
+                hb_trace_add(&TR_LU, trace);
                 if bad_mask != 0 {
                     // Only lanes that are still solving can become newly bad.
                     let newly_bad = bad_mask & active;
@@ -3363,53 +3750,144 @@ impl HarmonicBalancePlan {
                         gm[i] = -r[i];
                     }
                 }
+                let trace = hb_trace_start();
                 self.gmres(fft, kernel, w, real, false, wk);
+                hb_trace_add(&TR_LU, trace);
                 let u = wk.gm_u.as_slice();
                 let dx = wk.dx.as_mut_slice();
                 dx[..n_hb * w].copy_from_slice(&u[..n_hb * w]);
             }
-            // Damped update: node harmonics are clamped, branch unknowns are not.
+            // (c) Direction-preserving per-lane scaling. The sum of the
+            // harmonic magnitudes bounds the time-domain peak, so only the
+            // lanes that could actually be clamped pay for the exact transform.
+            let mut scale = [1.0f64; 8];
             {
-                let x = wk.x.as_mut_slice();
                 let dx = wk.dx.as_slice();
-                for lane in 0..real {
-                    if active & (1 << lane) != 0 {
-                        step[lane] = 0.0;
-                    }
-                }
-                for u in 0..n {
+                let mut bound = [0.0f64; 8];
+                for &unknown in &self.nl_nodes {
+                    let base = unknown as usize * k * w;
                     for j in 0..k {
-                        let base = (u * k + j) * w;
+                        let row = base + j * w;
                         for lane in 0..real {
-                            let bit = 1u32 << lane;
-                            if active & bit == 0 {
-                                continue;
-                            }
-                            let mut d = dx[base + lane];
-                            if !d.is_finite() {
-                                bad |= bit;
-                                active &= !bit;
-                                continue;
-                            }
-                            if u < self.n_nodes {
-                                d = d.clamp(-cfg.max_step_v, cfg.max_step_v);
-                                step[lane] = step[lane].max(d.abs());
-                            }
-                            x[base + lane] += d;
+                            bound[lane] += dx[row + lane].abs();
                         }
                     }
                 }
+                dmax = bound;
+                let mut exact = 0u32;
+                for lane in 0..real {
+                    let bit = 1u32 << lane;
+                    if active & bit != 0 && !(bound[lane] <= cap[lane]) {
+                        exact |= bit;
+                    }
+                }
+                if exact != 0 && !self.nl_nodes.is_empty() {
+                    for (i, &unknown) in self.nl_nodes.iter().enumerate() {
+                        let src = &dx[unknown as usize * k * w..][..k * w];
+                        let dst = &mut wk.dstep.as_mut_slice()[i * self.m * w..][..self.m * w];
+                        fft.idft_to_time(src, dst);
+                    }
+                    dmax = [0.0f64; 8];
+                    for i in 0..self.nl_nodes.len() {
+                        let dst = &wk.dstep.as_slice()[i * self.m * w..][..self.m * w];
+                        for sample in 0..self.m {
+                            let row = sample * w;
+                            for lane in 0..real {
+                                dmax[lane] = dmax[lane].max(dst[row + lane].abs());
+                            }
+                        }
+                    }
+                }
+                for lane in 0..real {
+                    let bit = 1u32 << lane;
+                    if active & bit == 0 {
+                        continue;
+                    }
+                    if !dmax[lane].is_finite() {
+                        active &= !bit;
+                        bad |= bit;
+                        continue;
+                    }
+                    if dmax[lane] > 0.0 {
+                        scale[lane] = (cap[lane] / dmax[lane]).min(1.0);
+                    } else {
+                        scale[lane] = 1.0;
+                    }
+                    step[lane] = scale[lane] * dmax[lane];
+                }
             }
+            if active == 0 {
+                break;
+            }
+            // (d) Apply, then evaluate the trial residual. A lane that
+            // overshoots is retried with half the step (direction kept); the
+            // whole block re-evaluates because the residual is block-wide.
+            {
+                let x = wk.x.as_mut_slice();
+                let saved = wk.x_bak.as_mut_slice();
+                let dx = wk.dx.as_slice();
+                for i in 0..n_hb {
+                    let row = i * w;
+                    for lane in 0..real {
+                        if active & (1 << lane) == 0 {
+                            continue;
+                        }
+                        saved[row + lane] = x[row + lane];
+                        x[row + lane] += scale[lane] * dx[row + lane];
+                    }
+                }
+            }
+            self.residual(fft, kernel, w, real, wk)?;
+            let mut res_new = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
+            let mut trials = 0usize;
+            while trials < 3 {
+                let mut retry = 0u32;
+                for lane in 0..real {
+                    let bit = 1u32 << lane;
+                    if active & bit == 0 || scale[lane] == 0.0 {
+                        continue;
+                    }
+                    let ok = res_new[lane].is_finite()
+                        && res_new[lane] <= 2.0 * res[lane].max(f64::MIN_POSITIVE);
+                    if !ok && scale[lane] > 1e-6 {
+                        retry |= bit;
+                    }
+                }
+                if retry == 0 {
+                    break;
+                }
+                trials += 1;
+                {
+                    let x = wk.x.as_mut_slice();
+                    let saved = wk.x_bak.as_slice();
+                    let dx = wk.dx.as_slice();
+                    for lane in 0..real {
+                        let bit = 1u32 << lane;
+                        if retry & bit == 0 {
+                            continue;
+                        }
+                        scale[lane] *= 0.5;
+                        cap[lane] = (cap[lane] * 0.5).max(1e-9);
+                        step[lane] = scale[lane] * dmax[lane];
+                        for i in 0..n_hb {
+                            let row = i * w;
+                            x[row + lane] = saved[row + lane] + scale[lane] * dx[row + lane];
+                        }
+                    }
+                }
+                self.residual(fft, kernel, w, real, wk)?;
+                res_new = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
+            }
+            res = res_new;
             iter += 1;
         }
-        if active != 0 {
-            self.residual(fft, kernel, w, real, wk)?;
-            let res = inf_norm(w, n_hb, &wk.r.as_slice()[..n_hb * w]);
-            for lane in 0..real {
-                if active & (1 << lane) != 0 {
-                    iterations[lane] = cfg.max_iters;
-                    residuals[lane] = res[lane];
-                }
+        if active != 0 && iter >= limit {
+            hb_trace_bump(&TR_MAXITER, 1);
+        }
+        for lane in 0..real {
+            if active & (1 << lane) != 0 {
+                iterations[lane] = limit;
+                residuals[lane] = res[lane];
             }
         }
         for lane in 0..real {
@@ -3420,7 +3898,7 @@ impl HarmonicBalancePlan {
         Ok(NewtonOutcome {
             iterations,
             residuals,
-            converged: full & !active & !bad,
+            converged: done & !bad,
             bad,
         })
     }
@@ -3521,10 +3999,175 @@ impl HarmonicBalancePlan {
         Ok(Some((total_iters, last_residual)))
     }
 
-    /// Runs the cold rescue for every lane that failed to converge and
-    /// restores the block state afterwards.
+    /// Lockstep `W`-wide RF source-stepping continuation.
+    ///
+    /// The AC harmonics of every lane ramp from `0` to `1` while the DC bias
+    /// stays fixed, exactly like the scalar cold rescue, but the whole packed
+    /// block advances together: all lanes share one Newton loop, and the
+    /// linear algebra, the RFFT and the fused programme run at full width.
+    ///
+    /// Each lane owns its step size. A stage that converges in at most five
+    /// iterations grows `d_alpha` by 1.8x, a slower one by 1.3x, and a stage
+    /// that fails halves it and retreats to the last converged spectrum down
+    /// to a floor, below which the lane is reported back to the scalar rescue
+    /// for a guaranteed fallback. The seed of the next stage is the linear
+    /// tangent `X_pred = X_cur + (d_alpha / d_alpha_prev) (X_cur - X_prev)`,
+    /// which keeps a converged walk at two to four Newton iterations per
+    /// stage. Zero heap allocation: every buffer is thread-local scratch.
+    fn continuation_block(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        rows: &[f64],
+        wk: &mut HbWorker,
+    ) -> Result<ContinuationOutcome, CircuitError> {
+        const ALPHA0: f64 = 0.25;
+        const D_FLOOR: f64 = 1.0e-3;
+        // Generous ceiling: a lane that has to retreat to the step floor still
+        // gets 64 suggestions before the scalar ladder takes over.
+        const MAX_STAGES: usize = 64;
+        const STAGE_ITERS: usize = 18;
+        let fft = self.plan_fft(w);
+        let (k, n_hb) = (self.k, self.n_hb);
+        self.ensure_worker(wk, w);
+        self.prepare_block(fft, kernel, w, real, rows, wk)?;
+        {
+            // Split the periodic source into its DC bias and the AC harmonics.
+            // The layout is `[(unknown * K + harmonic) * W + lane]`, so the
+            // split must stride by `w`; assuming `w == 1` here silently fed a
+            // wide block a nearly zero drive.
+            let b = wk.b_hat.as_slice();
+            let b_dc = wk.b_dc.as_mut_slice();
+            let b_ac = wk.b_ac.as_mut_slice();
+            b_dc[..n_hb * w].fill(0.0);
+            for lane in 0..real {
+                for u in 0..self.n {
+                    let i = u * k * w + lane;
+                    b_dc[i] = b[i];
+                }
+            }
+            for i in 0..n_hb * w {
+                b_ac[i] = b[i] - b_dc[i];
+            }
+        }
+        let mut out = ContinuationOutcome {
+            converged: 0,
+            iterations: [0usize; 8],
+            residuals: [f64::NAN; 8],
+        };
+        let full = lane_mask(real);
+        let cold = if self.cfg.dc_warm_start && self.dc_warm_start(real, wk) {
+            HbStart::DcOp
+        } else {
+            HbStart::Zero
+        };
+        self.init_x(real, w, cold, wk);
+        {
+            let x = wk.x.as_slice();
+            let prev = wk.x_prev.as_mut_slice();
+            prev[..n_hb * w].copy_from_slice(&x[..n_hb * w]);
+        }
+        let mut alpha = [ALPHA0; 8];
+        let mut d_alpha = [ALPHA0; 8];
+        let mut alpha_prev = [0.0f64; 8];
+        let mut done = 0u32;
+        let mut failed = 0u32;
+        let apply_alpha = |wk: &mut HbWorker, alphas: &[f64; 8]| {
+            let b = wk.b_hat.as_mut_slice();
+            let b_dc = wk.b_dc.as_slice();
+            let b_ac = wk.b_ac.as_slice();
+            for lane in 0..real {
+                let a = alphas[lane];
+                for i in 0..n_hb {
+                    b[i * w + lane] = b_dc[i * w + lane] + a * b_ac[i * w + lane];
+                }
+            }
+        };
+        apply_alpha(wk, &alpha);
+        for _stage in 0..MAX_STAGES {
+            let active = full & !done & !failed;
+            if active == 0 {
+                break;
+            }
+            let outcome =
+                self.newton_block_masked(fft, kernel, w, real, active, STAGE_ITERS, wk)?;
+            let mut next = alpha;
+            for lane in 0..real {
+                let bit = 1u32 << lane;
+                if active & bit == 0 {
+                    continue;
+                }
+                out.iterations[lane] += outcome.iterations[lane];
+                if outcome.converged & bit != 0 {
+                    out.residuals[lane] = outcome.residuals[lane];
+                    if alpha[lane] >= 1.0 {
+                        done |= bit;
+                        continue;
+                    }
+                    // Accept: save X_cur and seed the next stage with the
+                    // linear tangent through the last two converged spectra.
+                    let d = d_alpha[lane].min(1.0 - alpha[lane]).max(D_FLOOR * 0.5);
+                    let previous = alpha[lane] - alpha_prev[lane];
+                    let ratio = if previous > 0.0 { d / previous } else { 0.0 };
+                    {
+                        let x = wk.x.as_mut_slice();
+                        let prev = wk.x_prev.as_mut_slice();
+                        for i in 0..n_hb {
+                            let row = i * w + lane;
+                            let xk = x[row];
+                            let tangent = (xk - prev[row]) * ratio;
+                            x[row] = xk + tangent;
+                            prev[row] = xk;
+                        }
+                    }
+                    alpha_prev[lane] = alpha[lane];
+                    let grow = if outcome.iterations[lane] <= 5 {
+                        1.8
+                    } else {
+                        1.3
+                    };
+                    d_alpha[lane] = (d_alpha[lane] * grow).min(1.0);
+                    // The drive never overshoots: a stage always sits at
+                    // `alpha <= 1`, so the converged spectrum is the full-drive
+                    // one.
+                    next[lane] = (alpha[lane] + d).min(1.0);
+                } else {
+                    // Retreat: restore the last converged spectrum and halve
+                    // the drive step.
+                    d_alpha[lane] *= 0.5;
+                    if d_alpha[lane] < D_FLOOR {
+                        failed |= bit;
+                        continue;
+                    }
+                    let d = d_alpha[lane].min(1.0 - alpha_prev[lane]).max(D_FLOOR);
+                    {
+                        let x = wk.x.as_mut_slice();
+                        let prev = wk.x_prev.as_slice();
+                        for i in 0..n_hb {
+                            let row = i * w + lane;
+                            x[row] = prev[row];
+                        }
+                    }
+                    next[lane] = (alpha_prev[lane] + d).min(1.0);
+                }
+            }
+            if next == alpha && full & !done & !failed == 0 {
+                break;
+            }
+            alpha = next;
+            apply_alpha(wk, &alpha);
+        }
+        out.converged = done;
+        Ok(out)
+    }
+
+    /// Runs the batched continuation for every lane that failed to converge,
+    /// then the scalar cold rescue for anything still left, and restores the
+    /// block state afterwards.
     fn rescue_lanes(
         &self,
+        kernel: RealKernel,
         w: usize,
         real: usize,
         corner_rows: &[f64],
@@ -3536,11 +4179,56 @@ impl HarmonicBalancePlan {
             return Ok(0);
         }
         let n_hb = self.n_hb;
+        let n_params = self.n_params;
         {
             let saved = wk.x_save.as_mut_slice();
             let x = wk.x.as_slice();
             saved[..n_hb * w].copy_from_slice(&x[..n_hb * w]);
         }
+        // Level 1: pack the failed corners of this block into contiguous
+        // lanes and ramp them together. A block that fails at all usually
+        // fails on several lanes, so this is the common path.
+        let mut lane_of = [0usize; 8];
+        let mut count = 0usize;
+        for lane in 0..real {
+            if outcome.converged & (1u32 << lane) == 0 {
+                lane_of[count] = lane;
+                count += 1;
+            }
+        }
+        if count > 0 && w > 1 {
+            let cont = HB_PACK.with(|cell| {
+                let mut packed = cell.borrow_mut();
+                packed.clear();
+                packed.resize(count * n_params, 0.0);
+                for i in 0..count {
+                    let src = lane_of[i] * n_params;
+                    packed[i * n_params..(i + 1) * n_params]
+                        .copy_from_slice(&corner_rows[src..src + n_params]);
+                }
+                self.continuation_block(kernel, w, count, &packed[..], wk)
+            })?;
+            {
+                let x = wk.x.as_slice();
+                let saved = wk.x_save.as_mut_slice();
+                for i in 0..count {
+                    let bit = 1u32 << i;
+                    if cont.converged & bit == 0 {
+                        continue;
+                    }
+                    let lane = lane_of[i];
+                    for j in 0..n_hb {
+                        saved[j * w + lane] = x[j * w + i];
+                    }
+                    outcome.converged |= 1u32 << lane;
+                    outcome.bad &= !(1u32 << lane);
+                    outcome.iterations[lane] += cont.iterations[i];
+                    outcome.residuals[lane] = cont.residuals[i];
+                }
+            }
+        }
+        // Level 2: a pathological corner that even the lockstep walk cannot
+        // reach gets the scalar ladder with bisection refinement.
         let mut fallbacks = 0usize;
         for lane in 0..real {
             let bit = 1u32 << lane;
@@ -3548,7 +4236,7 @@ impl HarmonicBalancePlan {
                 continue;
             }
             fallbacks += 1;
-            let row = &corner_rows[lane * self.n_params..(lane + 1) * self.n_params];
+            let row = &corner_rows[lane * n_params..(lane + 1) * n_params];
             let rescued = self.rescue_lane(row, wk)?;
             // The rescue ran with one lane; restore the block's view before
             // touching the wide buffers again (the data itself is untouched).
@@ -3566,7 +4254,7 @@ impl HarmonicBalancePlan {
             }
         }
         self.ensure_worker(wk, w);
-        self.prepare_block(&self.fft, self.kernel, w, real, corner_rows, wk)?;
+        self.prepare_block(self.plan_fft(w), kernel, w, real, corner_rows, wk)?;
         {
             let x = wk.x.as_mut_slice();
             let saved = wk.x_save.as_slice();
@@ -3585,7 +4273,8 @@ impl HarmonicBalancePlan {
         start: HbStart,
         wk: &mut HbWorker,
     ) -> Result<(NewtonOutcome, usize), CircuitError> {
-        self.prepare_block(&self.fft, kernel, w, real, corner_rows, wk)?;
+        let fft = self.plan_fft(w);
+        self.prepare_block(fft, kernel, w, real, corner_rows, wk)?;
         let dc_ok =
             start == HbStart::DcOp && self.cfg.dc_warm_start && self.dc_warm_start(real, wk);
         let first = if dc_ok {
@@ -3596,8 +4285,19 @@ impl HarmonicBalancePlan {
             HbStart::Zero
         };
         self.init_x(real, w, first, wk);
-        let mut outcome = self.newton_block(&self.fft, kernel, w, real, wk)?;
-        let fallbacks = self.rescue_lanes(w, real, corner_rows, &mut outcome, wk)?;
+        let mut outcome = self.newton_block(fft, kernel, w, real, wk)?;
+        let trace = hb_trace_start();
+        let fallbacks = self.rescue_lanes(kernel, w, real, corner_rows, &mut outcome, wk)?;
+        hb_trace_add(&TR_RESCUE, trace);
+        if hb_trace_on() {
+            hb_trace_bump(&TR_BLOCKS, 1);
+            hb_trace_bump(&TR_LANES, real as u64);
+            hb_trace_bump(
+                &TR_ITERS,
+                outcome.iterations[..real].iter().sum::<usize>() as u64,
+            );
+            hb_trace_bump(&TR_RESCUED, fallbacks as u64);
+        }
         Ok((outcome, fallbacks))
     }
 
@@ -3878,7 +4578,7 @@ impl HarmonicBalancePlan {
     ) -> Result<(usize, usize, f64), CircuitError> {
         let (k, n_params) = (self.k, self.n_params);
         let n_probek = probes.len() * k;
-        let fft = &self.fft;
+        let fft = self.plan_fft(w);
         self.ensure_worker(wk, w);
         let (outcome, fallbacks) =
             self.forward_block(kernel, w, real, corner_rows, HbStart::DcOp, wk)?;
@@ -3936,8 +4636,9 @@ impl HarmonicBalancePlan {
         if self.pt_prog.n_outs() > 0 {
             eval_time_prog(
                 &self.pt_prog,
-                kernel,
+                self.jit_kernel,
                 w,
+                self.jit_kernel.width().max(1),
                 self.m,
                 self.dt(),
                 &self.inputs,
@@ -4078,8 +4779,9 @@ impl HarmonicBalancePlan {
         {
             return Err(CircuitError::Shape("HB status buffer is too short".into()));
         }
-        let (kernel, w) = (self.kernel, self.w);
+        let (kernel, _, w) = self.resolve_width(n_corners);
         let n_blocks = n_corners.div_ceil(w);
+        let trace_entry = hb_trace_entry();
         iterations[..n_corners].fill(0);
         residuals[..n_corners].fill(f64::INFINITY);
         converged[..n_corners].fill(false);
@@ -4166,6 +4868,7 @@ impl HarmonicBalancePlan {
             }
             fallback_cases = fallback_total.load(std::sync::atomic::Ordering::Relaxed);
         }
+        hb_trace_exit("batch", trace_entry);
         Ok(fallback_cases)
     }
 
@@ -4180,7 +4883,7 @@ impl HarmonicBalancePlan {
         n_corners: usize,
         out: &mut [f64],
     ) -> Result<HbBatchResult, CircuitError> {
-        let n_blocks = n_corners.div_ceil(self.w);
+        let n_blocks = n_corners.div_ceil(self.resolve_width(n_corners).2);
         let fallback_cases = HB_STATUS.with(|cell| {
             let mut status = cell.borrow_mut();
             let status = &mut *status;
@@ -4263,7 +4966,7 @@ impl HarmonicBalancePlan {
                 ));
             }
         }
-        let (kernel, w) = (self.kernel, self.w);
+        let (kernel, _, w) = self.resolve_width(n_corners);
         let n_blocks = n_corners.div_ceil(w);
         if n_corners == 0 {
             return Ok(HbBatchResult {
@@ -4272,6 +4975,8 @@ impl HarmonicBalancePlan {
                 ..HbBatchResult::default()
             });
         }
+        let trace_entry = hb_trace_entry();
+        let t_vjp = d_loss.is_some();
         let parallel = n_blocks > 1 && n_corners >= 2 * w && !cfg!(target_arch = "wasm32");
         let out_ptr = SendPtr(out_probes.as_mut_ptr());
         let grads_ptr = out_grads.as_ref().map(|g| SendPtr(g.as_ptr() as *mut f64));
@@ -4332,6 +5037,7 @@ impl HarmonicBalancePlan {
             return Err(error);
         }
         let converged = converged_total.load(Relaxed);
+        hb_trace_exit(if t_vjp { "vjp" } else { "sens" }, trace_entry);
         Ok(HbBatchResult {
             cases: n_corners,
             converged,
@@ -4463,7 +5169,7 @@ impl HarmonicBalancePlan {
         let result = HbBatchResult::aggregate(
             n_corners,
             fallback_cases,
-            n_corners.div_ceil(self.w),
+            n_corners.div_ceil(self.resolve_width(n_corners).2),
             &iterations,
             &residuals,
             &converged,
@@ -4495,8 +5201,15 @@ impl HarmonicBalancePlan {
         self.solve_batch_into(params, 1, out)
     }
 
-    /// One parallel chunk of a warm-started RF sweep. The slices start at the
-    /// first case of chunk block `first_block`.
+    /// One parallel chunk of a warm-started RF sweep.
+    ///
+    /// Every lane of a block is seeded with the converged spectrum of *its own*
+    /// predecessor point `b W + l - 1`, extrapolated with the linear tangent
+    /// `2 X(p) - X(p - 1)` when the last two points are close (the cheap
+    /// sanity guard stands in for a residual test). Consecutive sweep points
+    /// then converge in three to five iterations instead of restarting from
+    /// the DC operating point.
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn sweep_chunk(
         &self,
@@ -4513,68 +5226,174 @@ impl HarmonicBalancePlan {
         residuals: &mut [f64],
         converged: &mut [bool],
     ) -> Result<usize, CircuitError> {
+        // Corner rows of one block live on the stack for any realistic
+        // parameter count; the thread-local vector is only a fallback for a
+        // pathological netlist with more than 64 corner parameters.
+        let mut stack_rows = [0.0f64; 8 * 64];
+        let len = w * self.n_params;
+        if len <= stack_rows.len() {
+            return self.sweep_blocks(
+                kernel,
+                w,
+                first_block,
+                end_block,
+                n_cases,
+                param_index,
+                sweep_values,
+                base_params,
+                &mut stack_rows[..len],
+                out,
+                iterations,
+                residuals,
+                converged,
+            );
+        }
+        HB_SWEEP.with(|cell| {
+            let mut buffers = cell.borrow_mut();
+            buffers.rows.clear();
+            buffers.rows.resize(len, 0.0);
+            self.sweep_blocks(
+                kernel,
+                w,
+                first_block,
+                end_block,
+                n_cases,
+                param_index,
+                sweep_values,
+                base_params,
+                &mut buffers.rows[..],
+                out,
+                iterations,
+                residuals,
+                converged,
+            )
+        })
+    }
+
+    /// Marches one chunk of the sweep, block by block.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_blocks(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        first_block: usize,
+        end_block: usize,
+        n_cases: usize,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+        rows: &mut [f64],
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+    ) -> Result<usize, CircuitError> {
         let (n_params, n_hb) = (self.n_params, self.n_hb);
         let case0 = first_block * w;
-        let mut corners = vec![0.0f64; w * n_params];
-        let mut warm = vec![0.0f64; n_hb * w];
-        let mut fallbacks = 0usize;
         with_worker(|wk| {
+            let mut fallbacks = 0usize;
             for block in first_block..end_block {
                 let block_case0 = block * w;
                 let real = (n_cases - block_case0).min(w);
                 for lane in 0..real {
-                    let row = &mut corners[lane * n_params..(lane + 1) * n_params];
-                    row.copy_from_slice(base_params);
-                    row[param_index] = sweep_values[block_case0 + lane];
+                    let row = lane * n_params;
+                    rows[row..row + n_params].copy_from_slice(base_params);
+                    rows[row + param_index] = sweep_values[block_case0 + lane];
                 }
-                let first = block == first_block;
+                self.ensure_worker(wk, w);
                 let offset = (block_case0 - case0) * n_hb;
-                fallbacks += self.run_block(
+                let first = block == first_block;
+                if first {
+                    let (outcome, count) = self.forward_block(
+                        kernel,
+                        w,
+                        real,
+                        &rows[..real * n_params],
+                        HbStart::DcOp,
+                        wk,
+                    )?;
+                    fallbacks += count;
+                    self.extract(
+                        real,
+                        w,
+                        &outcome,
+                        &mut out[offset..offset + real * n_hb],
+                        &mut iterations[block_case0 - case0..block_case0 - case0 + real],
+                        &mut residuals[block_case0 - case0..block_case0 - case0 + real],
+                        &mut converged[block_case0 - case0..block_case0 - case0 + real],
+                        wk,
+                    );
+                    continue;
+                }
+                // Per-lane predecessor seed, written straight into the worker's
+                // spectrum (no scratch buffer): lane `l` starts from the
+                // converged spectrum of the point one stride back,
+                // `pred = b W + l - W`, extrapolated with the linear tangent
+                // `2 X(pred) - X(pred - W)` when the last two strides are
+                // close. Only points before this block are solved, so the
+                // stride is the distance to the lane's own previous value (the
+                // immediately preceding point is still being solved by the
+                // previous lane in this very block).
+                {
+                    let x = wk.x.as_mut_slice();
+                    x[..n_hb * w].fill(0.0);
+                    for lane in 0..real {
+                        let pred = (block_case0 + lane).saturating_sub(w).max(case0);
+                        let base = (pred - case0) * n_hb;
+                        let prev = (pred >= case0 + w).then(|| (pred - w - case0) * n_hb);
+                        let mut max_abs = 0.0f64;
+                        let mut max_jump = 0.0f64;
+                        if let Some(prev) = prev {
+                            for i in 0..n_hb {
+                                let value = out[base + i];
+                                max_abs = max_abs.max(value.abs());
+                                max_jump = max_jump.max((value - out[prev + i]).abs());
+                            }
+                        }
+                        let tangent =
+                            prev.is_some() && max_jump <= 0.5 * max_abs.max(f64::MIN_POSITIVE);
+                        for i in 0..n_hb {
+                            let value = out[base + i];
+                            let seed = if tangent {
+                                value + (value - out[prev.expect("guarded tangent") + i])
+                            } else {
+                                value
+                            };
+                            x[i * w + lane] = if seed.is_finite() { seed } else { value };
+                        }
+                    }
+                }
+                let (outcome, count) = self.forward_block(
                     kernel,
                     w,
                     real,
-                    &corners[..real * n_params],
-                    if first { HbStart::DcOp } else { HbStart::Warm },
-                    if first { None } else { Some(&warm[..]) },
+                    &rows[..real * n_params],
+                    HbStart::Warm,
+                    wk,
+                )?;
+                fallbacks += count;
+                self.extract(
+                    real,
+                    w,
+                    &outcome,
                     &mut out[offset..offset + real * n_hb],
                     &mut iterations[block_case0 - case0..block_case0 - case0 + real],
                     &mut residuals[block_case0 - case0..block_case0 - case0 + real],
                     &mut converged[block_case0 - case0..block_case0 - case0 + real],
                     wk,
-                )?;
-                // The next block starts from the last converged case of this
-                // block, broadcast to every lane.
-                let local = (0..real)
-                    .rev()
-                    .find(|&lane| converged[block_case0 - case0 + lane]);
-                if let Some(lane) = local {
-                    let last = (block_case0 - case0 + lane) * n_hb;
-                    let row = &out[last..last + n_hb];
-                    for dest in 0..w {
-                        for (i, &value) in row.iter().enumerate() {
-                            warm[i * w + dest] = value;
-                        }
-                    }
-                }
+                );
             }
             Ok(fallbacks)
         })
     }
 
-    /// Warm-started 1-D RF sweep: `sweep_values[i]` replaces parameter
-    /// `param_index` while all other parameters stay at `base_params`.
-    ///
-    /// Consecutive lockstep blocks warm-start from the last converged case of
-    /// the previous block (broadcast to every lane), and the sweep is split
-    /// into as many independent chunks as there are workers. `out` receives
-    /// the dense spectra (`n_cases * N * K`).
-    pub fn solve_sweep_into(
+    fn check_sweep_args(
         &self,
         param_index: usize,
         sweep_values: &[f64],
         base_params: &[f64],
-        out: &mut [f64],
-    ) -> Result<HbBatchResult, CircuitError> {
+        out: &[f64],
+    ) -> Result<(), CircuitError> {
         if param_index >= self.n_params {
             return Err(CircuitError::Shape(format!(
                 "sweep parameter {param_index} out of range ({} parameters)",
@@ -4588,27 +5407,44 @@ impl HarmonicBalancePlan {
                 base_params.len()
             )));
         }
-        let n_cases = sweep_values.len();
-        if out.len() < n_cases * self.n_hb {
+        if out.len() < sweep_values.len() * self.n_hb {
             return Err(CircuitError::Shape(
                 "HB sweep output buffer is too short".into(),
             ));
         }
-        let (kernel, w) = (self.kernel, self.w);
+        Ok(())
+    }
+
+    /// Drives one sweep into explicit status buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_driver(
+        &self,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+    ) -> Result<usize, CircuitError> {
+        let n_cases = sweep_values.len();
+        let (kernel, _, w) = self.resolve_width(n_cases);
         let n_blocks = n_cases.div_ceil(w);
         let n_hb = self.n_hb;
-        let mut iterations = vec![0usize; n_cases];
-        let mut residuals = vec![f64::INFINITY; n_cases];
-        let mut converged = vec![false; n_cases];
+        iterations[..n_cases].fill(0);
+        residuals[..n_cases].fill(f64::INFINITY);
+        converged[..n_cases].fill(false);
+        if n_cases == 0 {
+            return Ok(0);
+        }
         let n_chunks = if n_blocks <= 1 || cfg!(target_arch = "wasm32") {
             1
         } else {
             crate::dc_nonlinear::chunk_count(n_blocks)
         };
         let blocks_per_chunk = n_blocks.div_ceil(n_chunks);
-        let fallback_cases: usize;
         if n_chunks <= 1 {
-            fallback_cases = self.sweep_chunk(
+            return self.sweep_chunk(
                 kernel,
                 w,
                 0,
@@ -4618,94 +5454,196 @@ impl HarmonicBalancePlan {
                 sweep_values,
                 base_params,
                 out,
-                &mut iterations,
-                &mut residuals,
-                &mut converged,
-            )?;
-        } else {
-            let out_ptr = SendPtr(out.as_mut_ptr());
-            let it_ptr = SendPtr(iterations.as_mut_ptr());
-            let res_ptr = SendPtr(residuals.as_mut_ptr());
-            let conv_ptr = SendPtr(converged.as_mut_ptr());
-            let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
-            let fallback_total = std::sync::atomic::AtomicUsize::new(0);
-            let this = self;
-            zym_core::for_each(n_chunks, |chunk| {
-                if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
-                    return;
-                }
-                let first = chunk * blocks_per_chunk;
-                let end = ((chunk + 1) * blocks_per_chunk).min(n_blocks);
-                if first >= end {
-                    return;
-                }
-                let case0 = first * w;
-                let real_end = (end * w).min(n_cases);
-                // SAFETY: every chunk owns a disjoint case range.
-                let out_slice = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        out_ptr.offset(case0 * n_hb).0,
-                        (real_end - case0) * n_hb,
-                    )
-                };
-                let it_slice = unsafe {
-                    std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real_end - case0)
-                };
-                let res_slice = unsafe {
-                    std::slice::from_raw_parts_mut(res_ptr.offset(case0).0, real_end - case0)
-                };
-                let conv_slice = unsafe {
-                    std::slice::from_raw_parts_mut(conv_ptr.offset(case0).0, real_end - case0)
-                };
-                match this.sweep_chunk(
-                    kernel,
-                    w,
-                    first,
-                    end,
-                    n_cases,
-                    param_index,
-                    sweep_values,
-                    base_params,
-                    out_slice,
-                    it_slice,
-                    res_slice,
-                    conv_slice,
-                ) {
-                    Ok(count) => {
-                        fallback_total.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    Err(error) => {
-                        if let Ok(mut slot) = failure.lock() {
-                            slot.get_or_insert(error);
-                        }
-                    }
-                }
-            });
-            if let Some(error) = failure.into_inner().unwrap_or(None) {
-                return Err(error);
-            }
-            fallback_cases = fallback_total.load(std::sync::atomic::Ordering::Relaxed);
+                iterations,
+                residuals,
+                converged,
+            );
         }
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        let it_ptr = SendPtr(iterations.as_mut_ptr());
+        let res_ptr = SendPtr(residuals.as_mut_ptr());
+        let conv_ptr = SendPtr(converged.as_mut_ptr());
+        let failure: std::sync::Mutex<Option<CircuitError>> = std::sync::Mutex::new(None);
+        let fallback_total = std::sync::atomic::AtomicUsize::new(0);
+        let this = self;
+        zym_core::for_each(n_chunks, |chunk| {
+            if failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                return;
+            }
+            let first = chunk * blocks_per_chunk;
+            let end = ((chunk + 1) * blocks_per_chunk).min(n_blocks);
+            if first >= end {
+                return;
+            }
+            let case0 = first * w;
+            let real_end = (end * w).min(n_cases);
+            // SAFETY: every chunk owns a disjoint case range.
+            let out_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out_ptr.offset(case0 * n_hb).0,
+                    (real_end - case0) * n_hb,
+                )
+            };
+            let it_slice =
+                unsafe { std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real_end - case0) };
+            let res_slice = unsafe {
+                std::slice::from_raw_parts_mut(res_ptr.offset(case0).0, real_end - case0)
+            };
+            let conv_slice = unsafe {
+                std::slice::from_raw_parts_mut(conv_ptr.offset(case0).0, real_end - case0)
+            };
+            match this.sweep_chunk(
+                kernel,
+                w,
+                first,
+                end,
+                n_cases,
+                param_index,
+                sweep_values,
+                base_params,
+                out_slice,
+                it_slice,
+                res_slice,
+                conv_slice,
+            ) {
+                Ok(count) => {
+                    fallback_total.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(error) => {
+                    if let Ok(mut slot) = failure.lock() {
+                        slot.get_or_insert(error);
+                    }
+                }
+            }
+        });
+        if let Some(error) = failure.into_inner().unwrap_or(None) {
+            return Err(error);
+        }
+        Ok(fallback_total.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Warm-started 1-D RF sweep: `sweep_values[i]` replaces parameter
+    /// `param_index` while all other parameters stay at `base_params`.
+    ///
+    /// The ordered sweep is split into as many contiguous chunks as there are
+    /// workers. Inside a chunk every point warm-starts from its own predecessor
+    /// (plus a guarded linear tangent), so a dense power sweep converges in
+    /// three to five iterations per point with no cold restart. `out` receives
+    /// the dense spectra (`n_cases * N * K`); this entry point allocates
+    /// nothing once each worker's thread-local scratch is warm and, like
+    /// [`Self::solve_batch_into`], leaves the per-corner status arrays of the
+    /// result empty — use [`Self::solve_sweep_into_with_status`] or
+    /// [`Self::solve_sweep`] for those.
+    pub fn solve_sweep_into(
+        &self,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+        out: &mut [f64],
+    ) -> Result<HbBatchResult, CircuitError> {
+        self.check_sweep_args(param_index, sweep_values, base_params, out)?;
+        let n_cases = sweep_values.len();
+        let trace_entry = hb_trace_entry();
+        let result = HB_STATUS.with(|cell| {
+            let mut status = cell.borrow_mut();
+            let status = &mut *status;
+            status.iterations.resize(n_cases.max(1), 0);
+            status.residuals.resize(n_cases.max(1), f64::INFINITY);
+            status.converged.resize(n_cases.max(1), false);
+            let fallbacks = self.sweep_driver(
+                param_index,
+                sweep_values,
+                base_params,
+                out,
+                &mut status.iterations,
+                &mut status.residuals,
+                &mut status.converged,
+            )?;
+            let (_, _, w) = self.resolve_width(n_cases);
+            Ok::<HbBatchResult, CircuitError>(HbBatchResult::aggregate(
+                n_cases,
+                fallbacks,
+                n_cases.div_ceil(w),
+                &status.iterations[..n_cases],
+                &status.residuals[..n_cases],
+                &status.converged[..n_cases],
+                false,
+            ))
+        })?;
+        hb_trace_exit("sweep", trace_entry);
+        Ok(result)
+    }
+
+    /// [`Self::solve_sweep_into`] with caller-owned per-corner status buffers
+    /// and a result that carries them.
+    pub fn solve_sweep_into_with_status(
+        &self,
+        param_index: usize,
+        sweep_values: &[f64],
+        base_params: &[f64],
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+    ) -> Result<HbBatchResult, CircuitError> {
+        self.check_sweep_args(param_index, sweep_values, base_params, out)?;
+        let n_cases = sweep_values.len();
+        if iterations.len() < n_cases || residuals.len() < n_cases || converged.len() < n_cases {
+            return Err(CircuitError::Shape(
+                "HB sweep status buffer is too short".into(),
+            ));
+        }
+        let trace_entry = hb_trace_entry();
+        let fallback_cases = self.sweep_driver(
+            param_index,
+            sweep_values,
+            base_params,
+            out,
+            iterations,
+            residuals,
+            converged,
+        )?;
+        hb_trace_exit("sweep", trace_entry);
+        let (_, _, w) = self.resolve_width(n_cases);
         Ok(HbBatchResult::aggregate(
             n_cases,
             fallback_cases,
-            n_blocks,
-            &iterations,
-            &residuals,
-            &converged,
+            n_cases.div_ceil(w),
+            &iterations[..n_cases],
+            &residuals[..n_cases],
+            &converged[..n_cases],
             true,
         ))
     }
 
-    /// Allocating [`Self::solve_sweep_into`] wrapper.
+    /// Allocating [`Self::solve_sweep_into`] wrapper that keeps the per-corner
+    /// Newton status in the result.
     pub fn solve_sweep(
         &self,
         param_index: usize,
         sweep_values: &[f64],
         base_params: &[f64],
     ) -> Result<(Vec<f64>, HbBatchResult), CircuitError> {
-        let mut out = vec![0.0; sweep_values.len() * self.n_hb];
-        let result = self.solve_sweep_into(param_index, sweep_values, base_params, &mut out)?;
+        let n_cases = sweep_values.len();
+        self.check_sweep_args(
+            param_index,
+            sweep_values,
+            base_params,
+            &vec![0.0; n_cases * self.n_hb],
+        )?;
+        let mut out = vec![0.0; n_cases * self.n_hb];
+        let mut iterations = vec![0usize; n_cases];
+        let mut residuals = vec![f64::INFINITY; n_cases];
+        let mut converged = vec![false; n_cases];
+        let result = self.solve_sweep_into_with_status(
+            param_index,
+            sweep_values,
+            base_params,
+            &mut out,
+            &mut iterations,
+            &mut residuals,
+            &mut converged,
+        )?;
         Ok((out, result))
     }
 }

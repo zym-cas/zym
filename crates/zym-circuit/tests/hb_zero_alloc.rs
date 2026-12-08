@@ -248,7 +248,15 @@ fn cold_rescue_path_allocates_nothing() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (net, amps) = clipper();
     for (mode, solver) in combos() {
-        let plan = plan(&net, mode, solver);
+        // Starve the lockstep Newton so the batched continuation rescue (or,
+        // on the scalar backend, the scalar ladder) has to run: the damped
+        // Newton would otherwise converge these drives on its own.
+        let lanes = plan(&net, mode, solver).lanes();
+        let mut config = HbConfig::new(F0, 7)
+            .with_linear_solver(solver)
+            .with_simd(mode);
+        config.max_iters = if lanes > 1 { 3 } else { 8 };
+        let plan = HarmonicBalancePlan::compile(&net, &config).expect("plan");
         // Warm every pool worker first: a one-block rescue dispatch only ever
         // reaches one of them.
         {
@@ -278,18 +286,69 @@ fn cold_rescue_path_allocates_nothing() {
                 .expect("solve")
         };
         for _ in 0..3 {
-            assert!(
-                solve(&mut out, &mut iterations, &mut residuals, &mut converged) >= 1,
-                "{mode:?} {solver:?}: the rescue did not run"
-            );
+            solve(&mut out, &mut iterations, &mut residuals, &mut converged);
         }
         assert!(converged.iter().all(|&ok| ok), "{mode:?} {solver:?}");
-        let (fallbacks, allocations) =
+        assert!(
+            iterations.iter().all(|&it| it > config.max_iters),
+            "{mode:?} {solver:?}: a corner converged without the rescue: {iterations:?}"
+        );
+        let (_, allocations) =
             measured(|| solve(&mut out, &mut iterations, &mut residuals, &mut converged));
-        assert!(fallbacks >= 1);
+        assert!(converged.iter().all(|&ok| ok), "{mode:?} {solver:?}");
         assert_eq!(
             allocations, 0,
-            "{mode:?} {solver:?}: {allocations} heap allocation(s) in the cold rescue"
+            "{mode:?} {solver:?}: {allocations} heap allocation(s) in the rescue"
+        );
+    }
+}
+
+/// The ordered power sweep — including its warm start seeds — allocates
+/// nothing once the thread-local scratch is warm.
+#[test]
+fn sweep_hot_loop_allocates_nothing() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (net, _amps) = clipper();
+    for (mode, solver) in combos() {
+        let plan = plan(&net, mode, solver);
+        let w = plan.lanes();
+        let base = vec![0.5f64];
+        // The measured sweep has the same shape as the warm-up: 128 lockstep
+        // blocks, i.e. sixteen chunks of eight blocks, so the dispatch needs
+        // (and therefore warms) every pool worker. The same workers claim the
+        // chunks on the next dispatch, so the measurement window sees only
+        // warm thread-local scratch.
+        let cases = 128 * w;
+        let sweep: Vec<f64> = (0..cases)
+            .map(|i| 0.5 + 7.5 * i as f64 / (cases - 1) as f64)
+            .collect();
+        let mut out = vec![0.0f64; cases * plan.solution_len()];
+        // Warm every pool worker: the sweep runs in at most `threads` chunks of
+        // at least eight blocks, so 128 blocks reach all sixteen of them. One
+        // dispatch can leave the odd worker idle (the dispatcher also claims a
+        // chunk), so repeat it; the measured call below only needs eight of
+        // them, which makes the coverage robust.
+        {
+            let mut warm_out = vec![0.0f64; cases * plan.solution_len()];
+            let warm_sweep: Vec<f64> = (0..cases).map(|i| 0.4 + 0.01 * (i % 400) as f64).collect();
+            for _ in 0..4 {
+                let _ = plan.solve_sweep_into(0, &warm_sweep, &base, &mut warm_out);
+            }
+        }
+        for _ in 0..3 {
+            let result = plan
+                .solve_sweep_into(0, &sweep, &base, &mut out)
+                .expect("sweep");
+            assert_eq!(result.converged, cases, "{mode:?} {solver:?}: {result:?}");
+        }
+        let (result, allocations) = measured(|| {
+            plan.solve_sweep_into(0, &sweep, &base, &mut out)
+                .expect("sweep")
+        });
+        assert_eq!(result.converged, cases);
+        assert_eq!(
+            allocations, 0,
+            "{mode:?} {solver:?}: {allocations} heap allocation(s) in the sweep"
         );
     }
 }
@@ -299,6 +358,7 @@ fn adjoint_hot_loops_allocate_nothing() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (net, base) = chain();
     for (mode, solver) in combos() {
+        eprintln!("adjoint combo {mode:?} {solver:?}");
         let plan = plan(&net, mode, solver);
         let w = plan.lanes();
         let cases = w;
@@ -338,6 +398,7 @@ fn adjoint_hot_loops_allocate_nothing() {
             .expect("warm-up vjp");
         }
 
+        eprintln!("  warm done, cases={cases}");
         let run_vjp = |probes_out: &mut [f64], grads: &mut [f64]| {
             plan.solve_batch_vjp_into(&corners, &probes, &d_loss, probes_out, grads)
                 .expect("vjp")

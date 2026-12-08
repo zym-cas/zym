@@ -232,7 +232,10 @@ section("linear RC low-pass: analytic phasor, metrics, zero-copy buffers");
   const status = plan.solveSingleInto(Float64Array.from([amp, r, c]), buf);
   check(maxAbs(buf, x) === 0, "solveSingleInto writes the same spectrum");
   check(status[0] === 1 && status[1] === 0, `solveSingleInto status ${status[0]}/${status[1]}`);
-  check(status[4].length === 1 && status[4][0] >= 2, `iterations ${status[4]}`);
+  // A purely linear circuit is solved by the first Newton step (the
+  // damped step is zero because there is no nonlinear node to limit), so the
+  // count dropped from C9's two iterations to one.
+  check(status[4].length === 1 && status[4][0] >= 1, `iterations ${status[4]}`);
   check(status[6].length === 1 && status[6][0] === 1, "convergedMask");
   // An empty parameter list needs no buffer at all.
   const bare = new zym.ZymNonlinearNetlist(ctx);
