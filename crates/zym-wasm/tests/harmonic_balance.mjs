@@ -544,7 +544,7 @@ D1 out 0 D1N4148
   net.addParam("voff");
   net.addVsrcSineExpr(vin, 0, "voff", "amp", F0);
   net.addResistor(vin, out, 100.0);
-  net.addDiodeWithCap(out, 0, 2.52e-9, 1.752 * 0.025_864_925_786_328_753, 4.0e-12, 0.7, 0.333, 0.5, 5.0e-9);
+  net.addDiodeWithCap(out, 0, 2.52e-9, 1.752 * 0.025_864_917_007_157_463, 4.0e-12, 0.7, 0.333, 0.5, 5.0e-9);
   const twin = net.compileHbPlan(F0, 7);
   check(maxAbs(plan.solveSingle(Float64Array.from([2.0, 0.05])), twin.solveSingle(Float64Array.from([2.0, 0.05]))) < 1e-11, "deck == hand-built");
   // `ZymExpr` and numbers are accepted where a parameter name is.

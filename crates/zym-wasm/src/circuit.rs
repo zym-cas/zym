@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
-    AcPlanConfig, DcSolveConfig, ElemValue, HarmonicBalancePlan, HbBatchResult, HbConfig,
-    HbLinearSolver, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode,
-    SparseAcPlan, SymbolicSolveConfig,
+    AcPlanConfig, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue,
+    HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NonlinearDcPlan,
+    NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1067,6 +1067,227 @@ impl ZymNonlinearNetlist {
     pub fn compile_dc_plan(&self) -> Result<ZymNonlinearDcPlan> {
         let plan = NonlinearDcPlan::compile(&self.net).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymNonlinearDcPlan { plan })
+    }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan.
+    #[wasm_bindgen(js_name = compileDcAcAdjointPlan)]
+    pub fn compile_dc_ac_adjoint_plan(
+        &self,
+        probes: &js_sys::Uint32Array,
+    ) -> Result<ZymCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.to_vec().into_iter().map(NodeId).collect();
+        let plan = self
+            .net
+            .compile_dc_ac_adjoint_plan(&probes)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymCoupledDcAcAdjointPlan { plan })
+    }
+}
+
+fn bode_loss(name: &str) -> Result<BodeLossKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "complex_mse" | "complexmse" => Ok(BodeLossKind::ComplexMse),
+        "mag_db_mse" | "magdbmse" => Ok(BodeLossKind::MagDbMse),
+        "mag_linear_mse" | "maglinearmse" => Ok(BodeLossKind::MagLinearMse),
+        other => Err(invalid(format!(
+            "Bode loss must be complex_mse, mag_db_mse or mag_linear_mse, got {other}"
+        ))),
+    }
+}
+
+fn set_field(obj: &js_sys::Object, name: &str, value: &JsValue) {
+    let _ = js_sys::Reflect::set(obj, &JsValue::from_str(name), value);
+}
+
+/// A compiled O(1) coupled DC→AC total-derivative adjoint plan.
+#[wasm_bindgen]
+pub struct ZymCoupledDcAcAdjointPlan {
+    plan: CoupledDcAcAdjointPlan,
+}
+
+#[wasm_bindgen]
+impl ZymCoupledDcAcAdjointPlan {
+    #[wasm_bindgen(getter, js_name = numNodes)]
+    pub fn num_nodes(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.num_params()
+    }
+
+    #[wasm_bindgen(getter, js_name = numProbes)]
+    pub fn num_probes(&self) -> usize {
+        self.plan.num_probes()
+    }
+
+    #[wasm_bindgen(js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    /// Coupled VJP: returns `{ dc, acRe, acIm, paramGrads }`.
+    #[wasm_bindgen(js_name = solveVjp)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        omegas: &js_sys::Float64Array,
+        ac_cotangents_re: &js_sys::Float64Array,
+        ac_cotangents_im: &js_sys::Float64Array,
+        dc_cotangents: Option<js_sys::Float64Array>,
+        gmin: f64,
+    ) -> Result<js_sys::Object> {
+        let corners = corners.to_vec();
+        let omegas = omegas.to_vec();
+        let cot_re = ac_cotangents_re.to_vec();
+        let cot_im = ac_cotangents_im.to_vec();
+        let dc_cot = dc_cotangents.map(|v| v.to_vec());
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let mut dc = vec![0.0; n_corners * n_probes];
+        let mut ar = vec![0.0; ac_len];
+        let mut ai = vec![0.0; ac_len];
+        let mut grads = vec![0.0; n_corners * n_params];
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        self.plan
+            .solve_dc_ac_vjp_into(
+                &corners,
+                n_corners,
+                &omegas,
+                &cot_re,
+                &cot_im,
+                dc_cot.as_deref(),
+                &mut dc,
+                &mut ar,
+                &mut ai,
+                &mut grads,
+                &cfg,
+                SimdMode::Auto,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Object::new();
+        set_field(&out, "dc", &f64_array(&dc).into());
+        set_field(&out, "acRe", &f64_array(&ar).into());
+        set_field(&out, "acIm", &f64_array(&ai).into());
+        set_field(&out, "paramGrads", &f64_array(&grads).into());
+        Ok(out)
+    }
+
+    /// Fused Bode loss + VJP: returns `{ losses, dc, acRe, acIm, paramGrads }`.
+    #[wasm_bindgen(js_name = solveBodeMseVjp)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_bode_mse_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        omegas: &js_sys::Float64Array,
+        kind: &str,
+        targets_re: &js_sys::Float64Array,
+        targets_im: Option<js_sys::Float64Array>,
+        weights: Option<js_sys::Float64Array>,
+        gmin: f64,
+    ) -> Result<js_sys::Object> {
+        let kind = bode_loss(kind)?;
+        let corners = corners.to_vec();
+        let omegas = omegas.to_vec();
+        let targets_re = targets_re.to_vec();
+        let targets_im = targets_im.map(|v| v.to_vec());
+        let weights = weights.map(|v| v.to_vec());
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let mut losses = vec![0.0; n_corners];
+        let mut dc = vec![0.0; n_corners * n_probes];
+        let mut ar = vec![0.0; ac_len];
+        let mut ai = vec![0.0; ac_len];
+        let mut grads = vec![0.0; n_corners * n_params];
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        self.plan
+            .solve_dc_ac_bode_mse_vjp_into(
+                &corners,
+                n_corners,
+                &omegas,
+                kind,
+                &targets_re,
+                targets_im.as_deref(),
+                weights.as_deref(),
+                &mut losses,
+                &mut dc,
+                &mut ar,
+                &mut ai,
+                &mut grads,
+                &cfg,
+                SimdMode::Auto,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Object::new();
+        set_field(&out, "losses", &f64_array(&losses).into());
+        set_field(&out, "dc", &f64_array(&dc).into());
+        set_field(&out, "acRe", &f64_array(&ar).into());
+        set_field(&out, "acIm", &f64_array(&ai).into());
+        set_field(&out, "paramGrads", &f64_array(&grads).into());
+        Ok(out)
+    }
+
+    /// Full total Jacobian: returns `{ dc, acRe, acIm, sensRe, sensIm, magSens }`.
+    #[wasm_bindgen(js_name = solveSensitivities)]
+    pub fn solve_sensitivities(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        omegas: &js_sys::Float64Array,
+        magnitude: bool,
+        gmin: f64,
+    ) -> Result<js_sys::Object> {
+        let corners = corners.to_vec();
+        let omegas = omegas.to_vec();
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let sens_len = ac_len * n_params;
+        let mut dc = vec![0.0; n_corners * n_probes];
+        let mut ar = vec![0.0; ac_len];
+        let mut ai = vec![0.0; ac_len];
+        let mut sre = vec![0.0; sens_len];
+        let mut sim = vec![0.0; sens_len];
+        let mut mag = vec![0.0; sens_len];
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        self.plan
+            .solve_dc_ac_sensitivities_into(
+                &corners,
+                n_corners,
+                &omegas,
+                &mut dc,
+                &mut ar,
+                &mut ai,
+                &mut sre,
+                &mut sim,
+                if magnitude { Some(&mut mag) } else { None },
+                &cfg,
+                SimdMode::Auto,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Object::new();
+        set_field(&out, "dc", &f64_array(&dc).into());
+        set_field(&out, "acRe", &f64_array(&ar).into());
+        set_field(&out, "acIm", &f64_array(&ai).into());
+        set_field(&out, "sensRe", &f64_array(&sre).into());
+        set_field(&out, "sensIm", &f64_array(&sim).into());
+        if magnitude {
+            set_field(&out, "magSens", &f64_array(&mag).into());
+        }
+        Ok(out)
     }
 }
 
@@ -2601,6 +2822,22 @@ impl ZymSpiceCircuit {
             zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
             _ => None,
         })
+    }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan.
+    #[wasm_bindgen(js_name = compileDcAcAdjointPlan)]
+    pub fn compile_dc_ac_adjoint_plan(
+        &self,
+        probes: &js_sys::Uint32Array,
+    ) -> Result<ZymCoupledDcAcAdjointPlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let probes: Vec<NodeId> = probes.to_vec().into_iter().map(NodeId).collect();
+        let plan = net
+            .compile_dc_ac_adjoint_plan(&probes)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymCoupledDcAcAdjointPlan { plan })
     }
 
     /// Compiles the Harmonic Balance plan without moving the netlist out.
