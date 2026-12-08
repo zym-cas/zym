@@ -638,6 +638,9 @@ class Netlist:
         gmin: float = ...,
     ) -> SparseAcPlan: ...
 
+    def add_mutual_inductance(
+        self, ind_a: int, ind_b: int, coupling: Any
+    ) -> int: ...
 
 class SparseAcPlan:
     @property
@@ -840,6 +843,38 @@ class NonlinearNetlist:
         max_steps: int = ...,
     ) -> NonlinearTransientPlan: ...
 
+    def add_mutual_inductance(
+        self, ind_a: int, ind_b: int, coupling: Any
+    ) -> int: ...
+    def add_smooth_switch(
+        self,
+        out_p: int,
+        out_n: int,
+        ctrl_p: int,
+        ctrl_n: int,
+        ron: Any,
+        roff: Any,
+        vth: Any,
+        v_width: Any,
+    ) -> int: ...
+    def add_noise_source(
+        self,
+        out_p: int,
+        out_n: int,
+        ports: list[tuple[int, int]],
+        white_psd: Expr,
+        flicker_coeff: Expr,
+        ef: float,
+        name: str,
+    ) -> int: ...
+    def compile_noise_plan(
+        self,
+        out_p: int,
+        out_n: int,
+        *,
+        input_source: Optional[int] = ...,
+        temp_k: float = ...,
+    ) -> NoisePlan: ...
 
 class SpiceCircuit:
     """A parsed SPICE `.cir` deck.
@@ -898,6 +933,8 @@ def parse_spice(
     """Parse and flatten a SPICE `.cir` deck."""
     ...
 
+    def compile_noise_plan(self) -> NoisePlan: ...
+    def noise_frequencies(self) -> Optional[list[float]]: ...
 
 class NonlinearDcPlan:
     """Compiled nonlinear DC / PVT Newton plan."""
@@ -1245,3 +1282,45 @@ class HarmonicBalancePlan:
     def reconstruct_waveform(self, spectrum: Any, probe: int) -> Any: ...
     def residual_into(self, spectrum: Any, params: Any, out: Any) -> None: ...
     def residual_inf_norm(self, spectrum: Any, params: Any) -> float: ...
+
+
+class NoisePlan:
+    """Compiled .noise analysis with the O(1) coupled DC→noise adjoint."""
+
+    @property
+    def num_noise_sources(self) -> int: ...
+    @property
+    def noise_source_names(self) -> list[str]: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_unknowns(self) -> int: ...
+    def solve_noise(
+        self,
+        corners: list[float],
+        n_corners: int,
+        freqs: list[float],
+        mode: str = ...,
+    ) -> tuple[list[float], list[float], list[float]]: ...
+    def solve_noise_vjp(
+        self,
+        corners: list[float],
+        n_corners: int,
+        freqs: list[float],
+        onoise_cot: list[float],
+        inoise_cot: list[float],
+        *,
+        gain_cot: Optional[list[float]] = ...,
+        mode: str = ...,
+    ) -> tuple[list[float], list[float], list[float], list[float]]: ...
+    def solve_integrated_noise_vjp(
+        self,
+        corners: list[float],
+        n_corners: int,
+        freqs: list[float],
+        *,
+        input_referred: bool = ...,
+        mode: str = ...,
+    ) -> tuple[list[float], list[float], list[float], list[float]]: ...

@@ -97,10 +97,12 @@ pub use expr::Expr;
 pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
 /// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
 pub use zym_circuit as circuit;
+pub use zym_circuit::noise::{BOLTZMANN, DEFAULT_TEMP_K, ELEMENTARY_CHARGE};
 /// Zero-dependency SPICE `.cir` frontend.
 pub use zym_circuit::spice::{
     parse_spice, SpiceAnalysis, SpiceCircuit, SpiceError, SpiceParseConfig, SpiceSweep,
 };
+pub use zym_circuit::MutualInductance;
 /// Unified SIMD backend selection shared by the AC/DC/transient/MNA engines.
 pub use zym_circuit::SimdMode;
 /// Compiled lockstep harmonic balance (periodic steady state) and its exact
@@ -123,9 +125,11 @@ pub use zym_circuit::{
 pub use zym_circuit::{BodeLossKind, CoupledDcAcAdjointPlan};
 /// Compiled nonlinear DC / PVT Newton engine and DC -> AC linearization.
 pub use zym_circuit::{
-    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,
-    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
+    DcAcCornersResult, DcBatchResult, DcSolveConfig, NoiseSourceSpec, NonlinearAcTemplate,
+    NonlinearCharge, NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
+/// Compiled `.noise` analysis and the O(1) coupled DC→noise adjoint.
+pub use zym_circuit::{NoiseConfig, NoiseError, NoisePlan, NoisePoint};
 
 /// Exact arbitrary-precision integer used by [`IntMatrix`].
 pub use malachite_nz::integer::Integer as BigInt;

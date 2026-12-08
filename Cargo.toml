@@ -68,6 +68,11 @@ path = "benches/modular_gcd_linalg.rs"
 harness = false
 
 [[bench]]
+name = "noise_and_k"
+path = "benches/noise_and_k.rs"
+harness = false
+
+[[bench]]
 name = "circuit_mna"
 path = "benches/circuit_mna.rs"
 harness = false

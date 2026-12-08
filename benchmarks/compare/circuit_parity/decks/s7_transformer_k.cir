@@ -1,0 +1,11 @@
+Coupled-inductor transformer
+V1 in 0 dc 0 ac 1 pulse(0 1 0 1u 1u 20u 40u)
+R1 in p 50
+L1 p 0 1m
+L2 s 0 4m
+K1 L1 L2 0.95
+RL s 0 1k
+.ac dec 20 1k 10meg
+.tran 0.1u 100u
+.hb 1meg 3
+.end

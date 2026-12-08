@@ -1454,8 +1454,15 @@ impl Arena {
                         }
                         if sum == 1 {
                             // Factor bases were filtered to exclude numeric
-                            // constants, so this is the common no-merge path.
-                            merged.push(base);
+                            // constants. A non-atomic base (e.g. `(L1*L2)^(1/2)
+                            // * (L1*L2)^(1/2)`) must be flattened: pushing the
+                            // nested `Mul` directly would leave a non-canonical
+                            // factor list.
+                            if self.op(base) == Op::Mul {
+                                merged.extend_from_slice(self.children_of(base));
+                            } else {
+                                merged.push(base);
+                            }
                         } else if sum != 0 {
                             let e = self.intern_expr_int(kind, sum);
                             let factor = self.pow(kind, base, e);
@@ -1467,6 +1474,20 @@ impl Arena {
                                 coeff = self.coeff_mul(kind, coeff, c);
                                 if self.coeff_is_zero(kind, coeff) {
                                     return ExprId::ZERO;
+                                }
+                            } else if self.op(factor) == Op::Mul {
+                                // `(x^a)^b` can collapse to a non-atomic base;
+                                // splice its factors (folding any coefficient)
+                                // so the product stays flat and canonical.
+                                for &child in self.children_of(factor) {
+                                    if let Some(c) = self.const_coeff(child) {
+                                        coeff = self.coeff_mul(kind, coeff, c);
+                                        if self.coeff_is_zero(kind, coeff) {
+                                            return ExprId::ZERO;
+                                        }
+                                    } else {
+                                        merged.push(child);
+                                    }
                                 }
                             } else {
                                 merged.push(factor);

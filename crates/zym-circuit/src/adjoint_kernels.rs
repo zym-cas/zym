@@ -36,6 +36,12 @@ pub(crate) struct ReacKernel {
     /// Capacitors are `+1`, inductors `-1` (the inductor branch equation
     /// carries `-L * di/dt`).
     pub bdf_sign: f64,
+    /// Trapezoidal co-state slot. `u32::MAX` means "this kernel's own slot";
+    /// mutual-inductance kernels point at the winding's self slot.
+    pub mu_idx: u32,
+    /// Mutual-inductance trapezoidal terms have no voltage history, so they
+    /// contract with the node adjoint `lambda` instead of the `mu` co-state.
+    pub trap_lambda: bool,
 }
 
 /// One static RHS parameter stamp: `acc += lambda[row]`.
@@ -61,6 +67,10 @@ pub(crate) struct MtKernel {
     pub row_a: u32,
     pub row_b: u32,
     pub coef_sign: f64,
+    /// Coefficient slot (`u32::MAX` = this kernel's own slot).
+    pub coef_idx: u32,
+    /// Trapezoidal co-state slot (`u32::MAX` = this kernel's own slot).
+    pub mu_idx: u32,
 }
 
 /// Trapezoidal reactive co-state update descriptor.
@@ -122,8 +132,17 @@ fn accum_reac_trap_scalar(
         for lane in 0..w {
             let d = (x[br.va as usize * w + lane] - x[br.vb as usize * w + lane])
                 - (x_prev[br.va as usize * w + lane] - x_prev[br.vb as usize * w + lane]);
-            let _ = lambda;
-            acc[ebase + lane] -= mu[ebase + lane] * a0 * d;
+            if br.trap_lambda {
+                let l = lambda[br.la as usize * w + lane] - lambda[br.lb as usize * w + lane];
+                acc[ebase + lane] -= l * a0 * d;
+            } else {
+                let mi = if br.mu_idx == u32::MAX {
+                    e
+                } else {
+                    br.mu_idx as usize
+                };
+                acc[ebase + lane] -= mu[mi * w + lane] * a0 * d;
+            }
         }
     }
 }
@@ -157,11 +176,15 @@ fn accum_mt2_scalar(
     rhs: &mut [f64],
 ) {
     for (e, k) in kernels.iter().enumerate() {
-        let ebase = e * w;
         for lane in 0..w {
             let l1 = lambda_a[k.la as usize * w + lane] - lambda_a[k.lb as usize * w + lane];
             let l2 = lambda_b[k.la as usize * w + lane] - lambda_b[k.lb as usize * w + lane];
-            let y = k.coef_sign * coefs[ebase + lane] * (scale_a * l1 + scale_b * l2);
+            let ci = if k.coef_idx == u32::MAX {
+                e
+            } else {
+                k.coef_idx as usize
+            };
+            let y = k.coef_sign * coefs[ci * w + lane] * (scale_a * l1 + scale_b * l2);
             rhs[k.row_a as usize * w + lane] += y;
             rhs[k.row_b as usize * w + lane] -= y;
         }
@@ -177,10 +200,14 @@ fn accum_mt_scalar(
     rhs: &mut [f64],
 ) {
     for (e, k) in kernels.iter().enumerate() {
-        let ebase = e * w;
         for lane in 0..w {
             let l = lambda[k.la as usize * w + lane] - lambda[k.lb as usize * w + lane];
-            let y = scale * k.coef_sign * coefs[ebase + lane] * l;
+            let ci = if k.coef_idx == u32::MAX {
+                e
+            } else {
+                k.coef_idx as usize
+            };
+            let y = scale * k.coef_sign * coefs[ci * w + lane] * l;
             rhs[k.row_a as usize * w + lane] += y;
             rhs[k.row_b as usize * w + lane] -= y;
         }
@@ -196,9 +223,18 @@ fn accum_bt_scalar(
     rhs: &mut [f64],
 ) {
     for (e, k) in kernels.iter().enumerate() {
-        let ebase = e * w;
         for lane in 0..w {
-            let y = scale * coefs[ebase + lane] * mu[ebase + lane];
+            let ci = if k.coef_idx == u32::MAX {
+                e
+            } else {
+                k.coef_idx as usize
+            };
+            let mi = if k.mu_idx == u32::MAX {
+                e
+            } else {
+                k.mu_idx as usize
+            };
+            let y = scale * coefs[ci * w + lane] * mu[mi * w + lane];
             rhs[k.row_a as usize * w + lane] += y;
             rhs[k.row_b as usize * w + lane] -= y;
         }
@@ -329,9 +365,22 @@ macro_rules! define_isa {
                         $load(x_prev.as_ptr().add(vb)),
                     );
                     let d = $sub(vn, vp);
-                    let m = $load(mu.as_ptr().add(e * W));
                     let a = $load(acc.as_ptr().add(e * W));
-                    $store(acc.as_mut_ptr().add(e * W), $fnmadd(v0, $mul(m, d), a));
+                    if br.trap_lambda {
+                        let l = $sub(
+                            $load(lambda.as_ptr().add(br.la as usize * W)),
+                            $load(lambda.as_ptr().add(br.lb as usize * W)),
+                        );
+                        $store(acc.as_mut_ptr().add(e * W), $fnmadd(v0, $mul(l, d), a));
+                    } else {
+                        let mi = if br.mu_idx == u32::MAX {
+                            e
+                        } else {
+                            br.mu_idx as usize
+                        };
+                        let m = $load(mu.as_ptr().add(mi * W));
+                        $store(acc.as_mut_ptr().add(e * W), $fnmadd(v0, $mul(m, d), a));
+                    }
                 }
             }
 
@@ -382,7 +431,12 @@ macro_rules! define_isa {
                         $load(lambda.as_ptr().add(k.la as usize * W)),
                         $load(lambda.as_ptr().add(k.lb as usize * W)),
                     );
-                    let c = $load(coefs.as_ptr().add(e * W));
+                    let ci = if k.coef_idx == u32::MAX {
+                        e
+                    } else {
+                        k.coef_idx as usize
+                    };
+                    let c = $load(coefs.as_ptr().add(ci * W));
                     let y = $mul($mul(c, l), $mul(s, $splat(k.coef_sign)));
                     let a = $load(rhs.as_ptr().add(k.row_a as usize * W));
                     $store(rhs.as_mut_ptr().add(k.row_a as usize * W), $add(a, y));
@@ -417,7 +471,12 @@ macro_rules! define_isa {
                         $load(lambda_b.as_ptr().add(la)),
                         $load(lambda_b.as_ptr().add(lb)),
                     );
-                    let c = $load(coefs.as_ptr().add(e * W));
+                    let ci = if k.coef_idx == u32::MAX {
+                        e
+                    } else {
+                        k.coef_idx as usize
+                    };
+                    let c = $load(coefs.as_ptr().add(ci * W));
                     let comb = $add($mul(l1, sa), $mul(l2, sb));
                     let y = $mul($mul(c, comb), $splat(k.coef_sign));
                     let a = $load(rhs.as_ptr().add(k.row_a as usize * W));
@@ -438,8 +497,18 @@ macro_rules! define_isa {
             ) {
                 let s = $splat(scale);
                 for (e, k) in kernels.iter().enumerate() {
-                    let c = $load(coefs.as_ptr().add(e * W));
-                    let m = $load(mu.as_ptr().add(e * W));
+                    let ci = if k.coef_idx == u32::MAX {
+                        e
+                    } else {
+                        k.coef_idx as usize
+                    };
+                    let mi = if k.mu_idx == u32::MAX {
+                        e
+                    } else {
+                        k.mu_idx as usize
+                    };
+                    let c = $load(coefs.as_ptr().add(ci * W));
+                    let m = $load(mu.as_ptr().add(mi * W));
                     let y = $mul($mul(c, m), s);
                     let a = $load(rhs.as_ptr().add(k.row_a as usize * W));
                     $store(rhs.as_mut_ptr().add(k.row_a as usize * W), $add(a, y));

@@ -370,6 +370,38 @@ impl Element {
     }
 }
 
+/// One mutual-inductance coupling `Kxxx L_a L_b k`.
+///
+/// The two inductors are referenced by their element indices (the value
+/// returned by [`Netlist::add_inductor`]). The physical coupling is
+/// `M = k * sqrt(L_a * L_b)`; `|k| < 1` keeps the multi-winding inductance
+/// matrix positive definite.
+#[derive(Clone, Debug)]
+pub struct MutualInductance {
+    /// Element index of the first inductor.
+    pub ind_a: usize,
+    /// Element index of the second inductor.
+    pub ind_b: usize,
+    /// Coupling coefficient `k` (numeric, rational, symbolic or expression).
+    pub coupling: ElemValue,
+}
+
+impl MutualInductance {
+    /// The unordered inductor pair, used for duplicate detection.
+    fn pair(&self) -> (usize, usize) {
+        if self.ind_a <= self.ind_b {
+            (self.ind_a, self.ind_b)
+        } else {
+            (self.ind_b, self.ind_a)
+        }
+    }
+
+    /// `true` when both element indices denote distinct inductors.
+    fn is_valid(&self) -> bool {
+        self.ind_a != self.ind_b
+    }
+}
+
 /// A flat netlist with integer node and branch indices.
 #[derive(Clone, Debug, Default)]
 pub struct Netlist {
@@ -377,6 +409,7 @@ pub struct Netlist {
     node_count: u32,
     branch_count: u32,
     elements: Vec<Element>,
+    mutual_inductances: Vec<MutualInductance>,
     names: HashMap<String, NodeId>,
 }
 
@@ -386,6 +419,7 @@ impl Netlist {
             node_count: 1,
             branch_count: 0,
             elements: Vec::new(),
+            mutual_inductances: Vec::new(),
             names: HashMap::new(),
         }
     }
@@ -432,6 +466,195 @@ impl Netlist {
 
     pub fn elements_mut(&mut self) -> &mut [Element] {
         &mut self.elements
+    }
+
+    /// Mutual-inductance records in registration order.
+    pub fn mutual_inductances(&self) -> &[MutualInductance] {
+        &self.mutual_inductances
+    }
+
+    /// The auxiliary branch created by the inductor element at `index`.
+    pub fn inductor_branch(&self, index: usize) -> Option<BranchId> {
+        match self.elements.get(index) {
+            Some(Element::Inductor { branch, .. }) => Some(*branch),
+            _ => None,
+        }
+    }
+
+    /// Adds a mutual-inductance coupling `K L_a L_b k`.
+    ///
+    /// Both indices must denote distinct inductor elements, the pair must be
+    /// unique, and a numeric coupling must satisfy `|k| < 1`. For a fully
+    /// numeric coupled group the `L`/`M` matrix is additionally factored with
+    /// an unpivoted Cholesky to reject a non-positive-definite multi-winding
+    /// configuration. Symbolic couplings are validated at solve time.
+    pub fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let record = MutualInductance {
+            ind_a,
+            ind_b,
+            coupling: coupling.into(),
+        };
+        if !record.is_valid() {
+            return Err(CircuitError::Shape(
+                "mutual inductance needs two distinct inductors".into(),
+            ));
+        }
+        for existing in &self.mutual_inductances {
+            if existing.pair() == record.pair() {
+                return Err(CircuitError::Shape(format!(
+                    "duplicate mutual inductance between elements {} and {}",
+                    record.ind_a, record.ind_b
+                )));
+            }
+        }
+        for index in [record.ind_a, record.ind_b] {
+            if self.inductor_branch(index).is_none() {
+                return Err(CircuitError::Shape(format!(
+                    "mutual inductance references element {index}, which is not an inductor"
+                )));
+            }
+        }
+        if let Some(k) = record.coupling.to_f64() {
+            if !k.is_finite() || k.abs() >= 1.0 {
+                return Err(CircuitError::Shape(format!(
+                    "mutual coupling k={k} must satisfy |k| < 1"
+                )));
+            }
+        }
+        self.mutual_inductances.push(record);
+        if let Err(error) = self.validate_coupled_groups() {
+            self.mutual_inductances.pop();
+            return Err(error);
+        }
+        Ok(self.mutual_inductances.len() - 1)
+    }
+
+    /// Unpivoted Cholesky of every connected coupled-inductor group whose
+    /// values are all numeric. Symbolic groups are skipped (they are checked
+    /// when a numeric tier resolves them).
+    fn validate_coupled_groups(&self) -> Result<(), CircuitError> {
+        if self.mutual_inductances.is_empty() {
+            return Ok(());
+        }
+        let mut group_of = vec![usize::MAX; self.elements.len()];
+        let mut touched: Vec<usize> = Vec::new();
+        let mut groups = 0usize;
+        for record in &self.mutual_inductances {
+            let a = self.find_root(&mut group_of, record.ind_a);
+            let b = self.find_root(&mut group_of, record.ind_b);
+            if group_of[a] == usize::MAX {
+                group_of[a] = a;
+                touched.push(a);
+            }
+            if group_of[b] == usize::MAX {
+                group_of[b] = b;
+                touched.push(b);
+            }
+            let (ra, rb) = (
+                self.find_root(&mut group_of, a),
+                self.find_root(&mut group_of, b),
+            );
+            if ra != rb {
+                group_of[rb] = ra;
+            }
+        }
+        for &node in &touched {
+            if group_of[node] == node {
+                groups += 1;
+            }
+        }
+        if groups == 0 {
+            return Ok(());
+        }
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); self.elements.len()];
+        for &node in &touched {
+            let root = self.find_root(&mut group_of, node);
+            members[root].push(node);
+        }
+        for group in members.iter_mut().filter(|g| !g.is_empty()) {
+            group.sort_unstable();
+            let mut values = Vec::with_capacity(group.len());
+            let mut numeric = true;
+            for &element in group.iter() {
+                match self.elements.get(element).map(Element::value) {
+                    Some(value) => match value.to_f64() {
+                        Some(v) if v.is_finite() && v > 0.0 => values.push(v),
+                        _ => {
+                            numeric = false;
+                            break;
+                        }
+                    },
+                    None => numeric = false,
+                }
+            }
+            if !numeric {
+                continue;
+            }
+            let size = group.len();
+            let mut matrix = vec![vec![0.0f64; size]; size];
+            for (i, &element) in group.iter().enumerate() {
+                matrix[i][i] = values[i];
+                let _ = element;
+            }
+            for record in &self.mutual_inductances {
+                let (Some(i), Some(j)) = (
+                    group.iter().position(|&e| e == record.ind_a),
+                    group.iter().position(|&e| e == record.ind_b),
+                ) else {
+                    continue;
+                };
+                let Some(k) = record.coupling.to_f64() else {
+                    continue;
+                };
+                let m = k * (matrix[i][i] * matrix[j][j]).sqrt();
+                matrix[i][j] = m;
+                matrix[j][i] = m;
+            }
+            // Unpivoted Cholesky: a non-positive pivot means the coupling
+            // matrix is not SPD.
+            let mut lower = vec![vec![0.0f64; size]; size];
+            for i in 0..size {
+                for j in 0..=i {
+                    let mut sum = matrix[i][j];
+                    for k in 0..j {
+                        sum -= lower[i][k] * lower[j][k];
+                    }
+                    if i == j {
+                        let scale = matrix[i][i].abs().max(1.0);
+                        if !(sum > 1e-12 * scale) {
+                            return Err(CircuitError::Shape(
+                                "coupled-inductor matrix is not positive definite".into(),
+                            ));
+                        }
+                        lower[i][j] = sum.sqrt();
+                    } else {
+                        lower[i][j] = sum / lower[j][j];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_root(&self, parent: &mut [usize], mut node: usize) -> usize {
+        if parent[node] == usize::MAX {
+            return node;
+        }
+        let mut root = node;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        while parent[node] != root {
+            let next = parent[node];
+            parent[node] = root;
+            node = next;
+        }
+        root
     }
 
     pub fn element(&self, index: usize) -> Option<&Element> {
@@ -712,6 +935,15 @@ impl Netlist {
         }
         self.node_count += internal as u32;
         self.branch_count += sub.net.branch_count;
+        // Mutual-inductance records reference element indices; shift them by
+        // the base at which the template's elements were appended.
+        for record in &sub.net.mutual_inductances {
+            self.mutual_inductances.push(MutualInductance {
+                ind_a: record.ind_a + first,
+                ind_b: record.ind_b + first,
+                coupling: record.coupling,
+            });
+        }
         Ok(first)
     }
 }
@@ -768,6 +1000,17 @@ impl Subcircuit {
 
     pub fn add_inductor(&mut self, p: NodeId, n: NodeId, val: impl Into<ElemValue>) -> usize {
         self.net.add_inductor(p, n, val)
+    }
+
+    /// Adds a mutual-inductance coupling between two inductor elements of this
+    /// template. Indices are template-local and shifted on instantiation.
+    pub fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        self.net.add_mutual_inductance(ind_a, ind_b, coupling)
     }
 
     pub fn add_vccs(

@@ -106,6 +106,16 @@ pub enum SpiceAnalysis {
     /// `nharm` harmonics; compile with
     /// [`NonlinearNetlist::compile_hb_plan`](crate::NonlinearNetlist::compile_hb_plan).
     Hb { f0: f64, harmonics: usize },
+    /// `.noise v(out[,ref]) src dec|oct|lin npts fstart fstop`
+    Noise {
+        out_p: NodeId,
+        out_n: NodeId,
+        input_source: usize,
+        sweep: SpiceSweep,
+        n_points: usize,
+        f_start: f64,
+        f_stop: f64,
+    },
 }
 
 /// A parsed and flattened SPICE deck.
@@ -126,6 +136,72 @@ pub struct SpiceCircuit {
 }
 
 impl SpiceCircuit {
+    /// Compiles the first `.noise` directive in the deck.
+    pub fn compile_noise_plan(&self) -> Result<crate::noise::NoisePlan, crate::CircuitError> {
+        for analysis in &self.analyses {
+            if let SpiceAnalysis::Noise {
+                out_p,
+                out_n,
+                input_source,
+                ..
+            } = *analysis
+            {
+                let config = crate::noise::NoiseConfig {
+                    out_p,
+                    out_n,
+                    input_source: Some(input_source),
+                    temp_k: crate::noise::DEFAULT_TEMP_K,
+                };
+                return crate::noise::NoisePlan::compile(&self.netlist, config);
+            }
+        }
+        Err(crate::CircuitError::Shape(
+            "deck has no .noise analysis".into(),
+        ))
+    }
+
+    /// Frequencies of the first `.noise` directive, in Hz.
+    pub fn noise_frequencies(&self) -> Option<Vec<f64>> {
+        for analysis in &self.analyses {
+            if let SpiceAnalysis::Noise {
+                sweep,
+                n_points,
+                f_start,
+                f_stop,
+                ..
+            } = *analysis
+            {
+                let mut out = Vec::new();
+                if n_points == 0 || !(f_start > 0.0) || !(f_stop > 0.0) {
+                    return Some(out);
+                }
+                match sweep {
+                    SpiceSweep::Dec => {
+                        let count = ((f_stop / f_start).log10() * n_points as f64).floor() as usize;
+                        for k in 0..=count {
+                            out.push(f_start * 10f64.powf(k as f64 / n_points as f64));
+                        }
+                    }
+                    SpiceSweep::Oct => {
+                        let count = ((f_stop / f_start).log2() * n_points as f64).floor() as usize;
+                        for k in 0..=count {
+                            out.push(f_start * 2f64.powf(k as f64 / n_points as f64));
+                        }
+                    }
+                    SpiceSweep::Lin => {
+                        let step = (f_stop - f_start) / n_points as f64;
+                        let count = ((f_stop - f_start) / step).floor() as usize;
+                        for k in 0..=count {
+                            out.push(f_start + step * k as f64);
+                        }
+                    }
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+
     /// Node id by case-insensitive name (`0` / `gnd` map to [`GND`]).
     pub fn node_id(&self, name: &str) -> Option<NodeId> {
         let key = name.trim().to_ascii_lowercase();
@@ -1110,6 +1186,59 @@ impl<'a> Parser<'a> {
                 self.analyses.push(SpiceAnalysis::Hb { f0, harmonics });
                 Ok(())
             }
+            ".noise" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 6 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".noise needs `v(out[,ref]) src dec|oct|lin n fstart fstop`"
+                            .into(),
+                    });
+                }
+                let (out_p, out_n) = self.parse_voltage_probe(scope, line.number, &tokens[0])?;
+                let input_source = self.sense_element(scope, line.number, &tokens[1])?;
+                let sweep = match tokens[2].to_ascii_lowercase().as_str() {
+                    "dec" => SpiceSweep::Dec,
+                    "oct" => SpiceSweep::Oct,
+                    "lin" => SpiceSweep::Lin,
+                    other => {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".noise sweep kind '{other}' must be dec, oct or lin"),
+                        })
+                    }
+                };
+                let n_points = tokens[3].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                    line: line.number,
+                    message: format!(".noise point count '{}' is not an integer", tokens[3]),
+                })?;
+                let f_start =
+                    parse_engineering(&tokens[4]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".noise fstart '{}' is not numeric", tokens[4]),
+                    })?;
+                let f_stop =
+                    parse_engineering(&tokens[5]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".noise fstop '{}' is not numeric", tokens[5]),
+                    })?;
+                if !(f_start.is_finite() && f_stop.is_finite() && f_start > 0.0 && f_stop > 0.0) {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".noise frequencies must be finite and positive".into(),
+                    });
+                }
+                self.analyses.push(SpiceAnalysis::Noise {
+                    out_p,
+                    out_n,
+                    input_source,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                });
+                Ok(())
+            }
             ".param" | ".model" | ".subckt" | ".ends" => Ok(()),
             ".include" | ".lib" | ".inc" => Err(SpiceError::UnsupportedElement {
                 line: line.number,
@@ -1123,6 +1252,35 @@ impl<'a> Parser<'a> {
                 name: other.to_string(),
             }),
         }
+    }
+
+    /// Parses `v(out)` / `v(out,ref)` into two node ids.
+    fn parse_voltage_probe(
+        &mut self,
+        scope: usize,
+        line: usize,
+        raw: &str,
+    ) -> Result<(NodeId, NodeId), SpiceError> {
+        let text = raw.trim();
+        let lower = text.to_ascii_lowercase();
+        let inner = if lower.starts_with("v(") && text.ends_with(')') {
+            &text[2..text.len() - 1]
+        } else {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!("noise output '{raw}' must be v(node[,ref])"),
+            });
+        };
+        let mut parts = inner.split(',').map(str::trim);
+        let p = parts.next().unwrap_or("");
+        let n = parts.next().unwrap_or("0");
+        if p.is_empty() {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!("noise output '{raw}' has an empty node"),
+            });
+        }
+        Ok((self.node(scope, p), self.node(scope, n)))
     }
 
     fn parse_ic(&mut self, scope: usize, line: usize, rest: &str) {
@@ -1183,6 +1341,8 @@ impl<'a> Parser<'a> {
             'd' => self.elem_diode(scope, line.number, &tokens),
             'm' => self.elem_mosfet(scope, line.number, &tokens),
             'q' => self.elem_bjt(scope, line.number, &tokens),
+            'k' => self.elem_mutual(scope, line.number, &name, &tokens),
+            's' => self.elem_switch(scope, line.number, &name, &tokens),
             'x' => self.elem_subckt(scope, line.number, &tokens, 0),
             other => Err(SpiceError::UnsupportedElement {
                 line: line.number,
@@ -1230,6 +1390,21 @@ impl<'a> Parser<'a> {
         })?;
         let expr = self.value_expr(scope, raw, line)?;
         let index = self.net.add_resistor(nodes[0], nodes[1], expr);
+        // `Rxxx p n val [noiseless]` / `noiseless=1` (ngspice `noisy` flag).
+        let mut noiseless = false;
+        for token in &tokens[4..] {
+            let lower = token.to_ascii_lowercase();
+            if lower == "noiseless"
+                || lower == "noisy=0"
+                || lower == "noiseless=1"
+                || lower == "noisy=false"
+            {
+                noiseless = true;
+            }
+        }
+        if noiseless {
+            self.net.mark_noiseless(index);
+        }
         self.register_element(scope, name, index);
         Ok(())
     }
@@ -1281,6 +1456,125 @@ impl<'a> Parser<'a> {
         let expr = self.value_expr(scope, raw, line)?;
         let index = self.net.add_inductor(nodes[0], nodes[1], expr);
         self.register_element(scope, name, index);
+        Ok(())
+    }
+
+    /// Parses `Kxxx Lname1 Lname2 value` (case-insensitive, `.param`-aware).
+    fn elem_mutual(
+        &mut self,
+        scope: usize,
+        line: usize,
+        _name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        if tokens.len() < 4 {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!("'{}' needs `L1 L2 k`", tokens[0]),
+            });
+        }
+        let ind_a = self.sense_element(scope, line, &tokens[1])?;
+        let ind_b = self.sense_element(scope, line, &tokens[2])?;
+        if self.net.net().inductor_branch(ind_a).is_none() {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!(
+                    "mutual inductance references '{}', not an inductor",
+                    tokens[1]
+                ),
+            });
+        }
+        if self.net.net().inductor_branch(ind_b).is_none() {
+            return Err(SpiceError::Syntax {
+                line,
+                message: format!(
+                    "mutual inductance references '{}', not an inductor",
+                    tokens[2]
+                ),
+            });
+        }
+        let coupling = self.value_expr(scope, &tokens[3], line)?;
+        if let Some(k) = coupling.to_f64() {
+            if !k.is_finite() || k.abs() >= 1.0 {
+                return Err(SpiceError::Syntax {
+                    line,
+                    message: format!("mutual coupling k={k} must satisfy |k| < 1"),
+                });
+            }
+        }
+        self.net
+            .add_mutual_inductance(ind_a, ind_b, coupling)
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    /// Parses `Sxxx n+ n- nc+ nc- model [ON|OFF]`.
+    fn elem_switch(
+        &mut self,
+        scope: usize,
+        line: usize,
+        _name: &str,
+        tokens: &[String],
+    ) -> Result<(), SpiceError> {
+        let nodes = self.require_nodes(scope, line, tokens, 4)?;
+        let model_token = tokens.get(5).ok_or_else(|| SpiceError::Syntax {
+            line,
+            message: format!("'{}' needs a switch model", tokens[0]),
+        })?;
+        let model = self.lookup_model(line, model_token)?;
+        if model.kind != "sw" {
+            return Err(SpiceError::UnknownModel {
+                line,
+                name: format!("{model_token} (not a SW model)"),
+            });
+        }
+        let ron = self.model_val(&model, "ron", 1.0);
+        let roff = self.model_val(&model, "roff", 1e12);
+        let vt = self.model_val_alias(&model, &["vt", "vth"], 0.0);
+        let vh = self.model_val_alias(&model, &["vh", "vhy"], 0.0);
+        // ngspice-47's SW is a discrete hysteresis switch. Zym models `S` as a
+        // hysteresis-free C-infinity switch: a negative VH selects the smooth
+        // transition width |VH|/2, a non-negative VH a sharp width. Parity
+        // decks therefore compare only the fully-on / fully-off regions.
+        let half = self.ast_num(0.5);
+        let width = if vh.numeric.map(|v| v < 0.0).unwrap_or(true) {
+            self.ast_mul(half, self.ast_abs(vh))
+        } else {
+            let sharp = self.ast_mul(self.ast_num(0.1), self.ast_abs(vh));
+            // `max(sharp, 1e-3)` as a smooth sqrt.
+            let floor = self.ast_num(1e-3);
+            let s2 = self.ast_mul(sharp, sharp);
+            let f2 = self.ast_mul(floor, floor);
+            let root = self.net.arena().intern_fun(
+                RegionKind::Base,
+                FunKind::Sqrt,
+                &[self.net.arena().add(RegionKind::Base, &[s2.expr, f2.expr])],
+            );
+            ExprVal {
+                expr: root,
+                numeric: sharp.numeric.map(|v| v.hypot(1e-3)).or(Some(1e-3)),
+                live: sharp.live,
+                sym: None,
+            }
+        };
+        self.net
+            .add_smooth_switch(
+                nodes[0],
+                nodes[1],
+                nodes[2],
+                nodes[3],
+                ron.into_elem(),
+                roff.into_elem(),
+                vt.into_elem(),
+                width.into_elem(),
+            )
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
         Ok(())
     }
 
@@ -1871,8 +2165,8 @@ impl<'a> Parser<'a> {
         let tt_num = self.model_num_or(&model, "tt", 0.0) * area;
         let rs = self.model_num_or(&model, "rs", 0.0);
         let (p, q) = (nodes[0], nodes[1]);
-        let emit = |this: &mut Self, p: NodeId, q: NodeId| -> Result<(), SpiceError> {
-            if cjo_num != 0.0 || tt_num != 0.0 {
+        let emit = |this: &mut Self, p: NodeId, q: NodeId| -> Result<usize, SpiceError> {
+            let index = if cjo_num != 0.0 || tt_num != 0.0 {
                 this.net
                     .add_diode_with_cap(
                         p,
@@ -1885,24 +2179,37 @@ impl<'a> Parser<'a> {
                         fc.into_elem(),
                         tt.into_elem(),
                     )
-                    .map(|_| ())
+                    .map_err(|e| SpiceError::Syntax {
+                        line,
+                        message: e.to_string(),
+                    })?
+                    .0
             } else {
                 this.net
                     .add_diode(p, q, is.into_elem(), nvt.into_elem())
-                    .map(|_| ())
-            }
+                    .map_err(|e| SpiceError::Syntax {
+                        line,
+                        message: e.to_string(),
+                    })?
+            };
+            Ok(index)
+        };
+        let device = if rs > 0.0 && rs.is_finite() {
+            let mid = self.internal_node(scope, &tokens[0]);
+            self.net.add_resistor(p, mid, rs);
+            emit(self, mid, q)?
+        } else {
+            emit(self, p, q)?
+        };
+        let kf = self.model_val(&model, "kf", 0.0);
+        let af = self.model_val(&model, "af", 1.0);
+        let ef = self.model_num_or(&model, "ef", 1.0);
+        self.net
+            .attach_junction_noise(device, kf.into_elem(), af.into_elem(), ef, &tokens[0])
             .map_err(|e| SpiceError::Syntax {
                 line,
                 message: e.to_string(),
-            })
-        };
-        if rs > 0.0 && rs.is_finite() {
-            let mid = self.internal_node(scope, &tokens[0]);
-            self.net.add_resistor(p, mid, rs);
-            emit(self, mid, q)?;
-        } else {
-            emit(self, p, q)?;
-        }
+            })?;
         Ok(())
     }
 
@@ -1989,7 +2296,7 @@ impl<'a> Parser<'a> {
         };
         let vto = self.model_val_alias(&model, &["vto", "vth"], 0.0);
         let lambda = self.model_val(&model, "lambda", 0.0);
-        if pmos {
+        let device = if pmos {
             // SPICE writes a negative VTO for PMOS while Zym's low-level
             // builder takes the threshold magnitude in V_sg/V_sd.  `|VTO|`
             // also keeps the historical positive-VTO Zym decks working.
@@ -2007,7 +2314,7 @@ impl<'a> Parser<'a> {
                 .map_err(|e| SpiceError::Syntax {
                     line,
                     message: e.to_string(),
-                })?;
+                })?
         } else {
             self.net
                 .add_mosfet_smooth(
@@ -2022,8 +2329,38 @@ impl<'a> Parser<'a> {
                 .map_err(|e| SpiceError::Syntax {
                     line,
                     message: e.to_string(),
-                })?;
-        }
+                })?
+        };
+        // Level-1 noise: `8/3 kT gm` thermal + ngspice `NLEV` flicker law
+        // (default NLEV=2 in ngspice-47).
+        let w_noise = w_num.unwrap_or(1e-4).abs().max(1e-12);
+        let l_noise = l_num.unwrap_or(1e-4).abs().max(1e-12);
+        let tox = self.model_num_or(&model, "tox", 0.0);
+        let cox = if tox > 0.0 {
+            3.9 * 8.854_214_871e-12 / tox
+        } else {
+            3.9 * 8.854_214_871e-12 / 1e-7
+        };
+        let nlev = self.model_num_or(&model, "nlev", 2.0).max(0.0) as u32;
+        let kf = self.model_val(&model, "kf", 0.0);
+        let af = self.model_val(&model, "af", 1.0);
+        let ef = self.model_num_or(&model, "ef", 1.0);
+        self.net
+            .attach_mos_noise(
+                device,
+                kf.into_elem(),
+                af.into_elem(),
+                ef,
+                w_noise,
+                l_noise,
+                cox,
+                nlev,
+                &tokens[0],
+            )
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
         // Overlap / junction capacitances when the model declares them.
         let w_cap = w_num.unwrap_or(1e-4).abs().max(1e-12);
         let l_cap = l_num.unwrap_or(1e-4).abs().max(1e-12);
@@ -2152,7 +2489,7 @@ impl<'a> Parser<'a> {
         let has_charge = [("cje", &cje), ("cjc", &cjc), ("tf", &tf), ("tr", &tr)]
             .iter()
             .any(|(_, v)| v.numeric.map(|n| n != 0.0).unwrap_or(true));
-        if has_charge {
+        let first = if has_charge {
             self.net
                 .add_bjt_with_cap_polarity(
                     c,
@@ -2176,7 +2513,7 @@ impl<'a> Parser<'a> {
                 .map_err(|err| SpiceError::Syntax {
                     line,
                     message: err.to_string(),
-                })?;
+                })?
         } else {
             self.net
                 .add_bjt_ebers_moll_polarity(
@@ -2192,8 +2529,24 @@ impl<'a> Parser<'a> {
                 .map_err(|err| SpiceError::Syntax {
                     line,
                     message: err.to_string(),
-                })?;
-        }
+                })?
+        };
+        let kf = self.model_val(&model, "kf", 0.0);
+        let af = self.model_val(&model, "af", 1.0);
+        let ef = self.model_num_or(&model, "ef", 1.0);
+        self.net
+            .attach_bjt_noise(
+                first,
+                first + 1,
+                kf.into_elem(),
+                af.into_elem(),
+                ef,
+                &tokens[0],
+            )
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
         Ok(())
     }
 

@@ -39,6 +39,7 @@ pub mod hb;
 pub mod hb_fft;
 mod hb_kernels;
 pub mod netlist;
+pub mod noise;
 pub mod sag;
 pub mod semi_symbolic;
 pub mod spice;
@@ -135,15 +136,18 @@ pub use batch::{
 };
 pub use dc_ac_adjoint::{BodeLossKind, CoupledDcAcAdjointPlan};
 pub use dc_nonlinear::{
-    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,
-    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
+    DcAcCornersResult, DcBatchResult, DcSolveConfig, NoiseSourceSpec, NonlinearAcTemplate,
+    NonlinearCharge, NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
 pub use hb::{
     harmonic_dbm, harmonic_mag_phase, thd, HarmonicBalancePlan, HbBatchResult, HbConfig,
     HbLinearSolver,
 };
 pub use hb_fft::{default_samples, minimal_samples, RealFftPlan};
-pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
+pub use netlist::{
+    BranchId, ElemValue, Element, MutualInductance, Netlist, NodeId, Subcircuit, GND,
+};
+pub use noise::{NoiseConfig, NoiseError, NoisePlan, NoisePoint};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};
 pub use semi_symbolic::{solve_semi_symbolic, SemiSymbolicPlan, SemiSymbolicTransfer};
 pub use stamp::ResistorStamp;

@@ -1,0 +1,9 @@
+Smooth voltage-controlled switch
+V1 c 0 dc 0 pulse(-1 1 1u 10n 10n 10u 20u)
+V2 in 0 dc 1
+S1 in out c 0 SM
+R1 out 0 1k
+C1 out 0 1n
+.model SM SW(VT=0 VH=-0.2 RON=10 ROFF=1e9)
+.tran 10n 30u
+.end

@@ -471,6 +471,17 @@ struct ParamLin {
     derivs: Vec<ParamDeriv>,
 }
 
+/// One mutual-inductance pair hoisted out of the HB solve.
+#[derive(Clone, Copy, Debug)]
+struct HbMutual {
+    k: LinValue,
+    la: LinValue,
+    lb: LinValue,
+    /// Coefficient indices of `(a,b)` and `(b,a)` in the forward stamp table.
+    coeff_ab: u32,
+    coeff_ba: u32,
+}
+
 #[derive(Clone, Debug)]
 struct StaticSource {
     row: u32,
@@ -756,6 +767,8 @@ pub struct HarmonicBalancePlan {
     n_lin: usize,
     base_slots: Vec<BaseSlot>,
     param_lin: Vec<ParamLin>,
+    /// Mutual-inductance couplings resolved per corner (`M = k sqrt(La Lb)`).
+    mutual_lin: Vec<HbMutual>,
     // -- nonlinear --------------------------------------------------------
     /// MNA unknowns with a time-domain voltage row (row index = position).
     nl_nodes: Vec<u32>,
@@ -865,6 +878,28 @@ fn lane_sqrt(v: [f64; 8]) -> [f64; 8] {
         out[lane] = v[lane].sqrt();
     }
     out
+}
+
+/// Parameter slots of a mutual coupling: `kind` 0 = `k`, 1 = `L_a`, 2 = `L_b`.
+fn mutual_param_slots(mutual: &HbMutual, out: &mut [(u32, u8); 6]) -> usize {
+    let mut n = 0usize;
+    let mut push = |value: LinValue, kind: u8| match value {
+        LinValue::Param { index, .. } => {
+            out[n] = (index, kind);
+            n += 1;
+        }
+        LinValue::Pair { a, b, .. } => {
+            out[n] = (a, kind);
+            n += 1;
+            out[n] = (b, kind);
+            n += 1;
+        }
+        LinValue::Static(_) => {}
+    };
+    push(mutual.k, 0);
+    push(mutual.la, 1);
+    push(mutual.lb, 2);
+    n
 }
 
 #[inline]
@@ -1570,16 +1605,20 @@ impl HarmonicBalancePlan {
         }
         let mut lin_stamps: Vec<HbLinStamp> = Vec::new();
         let mut lin_values: Vec<(LinValue, f64)> = Vec::new();
+        let mut mutual_lin: Vec<HbMutual> = Vec::new();
         {
-            let mut push_lin = |row: u32, col: u32, value: LinValue, sign: f64, reactive: bool| {
-                lin_stamps.push(HbLinStamp {
-                    row,
-                    col,
-                    coeff_idx: lin_values.len() as u32,
-                    reactive,
-                });
-                lin_values.push((value, sign));
-            };
+            let mut push_lin =
+                |row: u32, col: u32, value: LinValue, sign: f64, reactive: bool| -> u32 {
+                    let index = lin_values.len() as u32;
+                    lin_stamps.push(HbLinStamp {
+                        row,
+                        col,
+                        coeff_idx: index,
+                        reactive,
+                    });
+                    lin_values.push((value, sign));
+                    index
+                };
             for stamp in &linear {
                 push_lin(stamp.row, stamp.col, stamp.value, stamp.sign, false);
             }
@@ -1596,6 +1635,36 @@ impl HarmonicBalancePlan {
                 if (ind.diag_row as usize) < n {
                     push_lin(ind.diag_row, ind.diag_row, ind.value, -1.0, true);
                 }
+            }
+            // Mutual inductances: two off-diagonal `-M` reactive entries. The
+            // values are placeholders resolved per corner in `prepare_block`.
+            for record in netlist.net().mutual_inductances() {
+                let branch_a = netlist.net().inductor_branch(record.ind_a).ok_or_else(|| {
+                    CircuitError::Shape("mutual inductance references a non-inductor".into())
+                })?;
+                let branch_b = netlist.net().inductor_branch(record.ind_b).ok_or_else(|| {
+                    CircuitError::Shape("mutual inductance references a non-inductor".into())
+                })?;
+                let ba = netlist.net().branch_unknown(branch_a) as u32;
+                let bb = netlist.net().branch_unknown(branch_b) as u32;
+                let k = crate::dc_nonlinear::elem_lin_value(netlist, record.coupling)?;
+                let la = crate::dc_nonlinear::elem_lin_value(
+                    netlist,
+                    netlist.net().elements()[record.ind_a].value(),
+                )?;
+                let lb = crate::dc_nonlinear::elem_lin_value(
+                    netlist,
+                    netlist.net().elements()[record.ind_b].value(),
+                )?;
+                let coeff_ab = push_lin(ba, bb, LinValue::Static(0.0), -1.0, true);
+                let coeff_ba = push_lin(bb, ba, LinValue::Static(0.0), -1.0, true);
+                mutual_lin.push(HbMutual {
+                    k,
+                    la,
+                    lb,
+                    coeff_ab,
+                    coeff_ba,
+                });
             }
             // A zero `gmin` stays out of the pattern altogether: a
             // structurally present but numerically zero diagonal could be
@@ -2071,6 +2140,7 @@ impl HarmonicBalancePlan {
             n_lin,
             base_slots,
             param_lin,
+            mutual_lin,
             nl_nodes,
             inputs,
             nl_prog,
@@ -2619,6 +2689,21 @@ impl HarmonicBalancePlan {
                     let v = sign * resolve_lin(value, row);
                     coeff[i * w + lane] = v;
                     coeff[(self.n_lin + i) * w + lane] = if reactive { -v } else { v };
+                }
+            }
+            for mutual in &self.mutual_lin {
+                for lane in 0..w {
+                    let row = &pad[lane * n_params..(lane + 1) * n_params];
+                    let k = resolve_lin(mutual.k, row);
+                    let la = resolve_lin(mutual.la, row);
+                    let lb = resolve_lin(mutual.lb, row);
+                    let m = k * (la * lb).max(0.0).sqrt();
+                    // Forward entry `-j omega M`, transposed entry `+j omega M`
+                    // in the same even/odd convention as the self inductor.
+                    coeff[mutual.coeff_ab as usize * w + lane] = -m;
+                    coeff[mutual.coeff_ba as usize * w + lane] = -m;
+                    coeff[(self.n_lin + mutual.coeff_ab as usize) * w + lane] = m;
+                    coeff[(self.n_lin + mutual.coeff_ba as usize) * w + lane] = m;
                 }
             }
         }
@@ -4448,6 +4533,48 @@ impl HarmonicBalancePlan {
                         let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
                         let dval = param_deriv_factor(deriv, row);
                         grad[deriv.param as usize * w + lane] -= pl.sign * acc[lane] * dval;
+                    }
+                }
+            }
+            // Mutual-inductance chain rule: both off-diagonal reactive stamps
+            // contribute, scaled by dM/dk, dM/dLa and dM/dLb.
+            for mutual in &self.mutual_lin {
+                let mut slots = [(0u32, 0u8); 6];
+                let n_slots = mutual_param_slots(mutual, &mut slots);
+                if n_slots == 0 {
+                    continue;
+                }
+                for &coeff_idx in &[mutual.coeff_ab, mutual.coeff_ba] {
+                    let stamp = &self.lin_stamps[coeff_idx as usize];
+                    let rb = stamp.row as usize * k * w;
+                    let cb = stamp.col as usize * k * w;
+                    let mut acc = [0.0f64; 8];
+                    for kk in 1..=h {
+                        let wk_ = self.omega[kk];
+                        let c = rb + (2 * kk - 1) * w;
+                        let s = rb + 2 * kk * w;
+                        let xc = cb + (2 * kk - 1) * w;
+                        let xs = cb + 2 * kk * w;
+                        for lane in 0..w {
+                            acc[lane] += wk_
+                                * (lambda[c + lane] * x[xs + lane]
+                                    - lambda[s + lane] * x[xc + lane]);
+                        }
+                    }
+                    for lane in 0..w {
+                        let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                        let kk = resolve_lin(mutual.k, row);
+                        let la = resolve_lin(mutual.la, row);
+                        let lb = resolve_lin(mutual.lb, row);
+                        for &(param, kind) in &slots[..n_slots] {
+                            let factor = match kind {
+                                0 => (la * lb).max(0.0).sqrt(),
+                                1 => 0.5 * kk * (lb / la).max(0.0).sqrt(),
+                                _ => 0.5 * kk * (la / lb).max(0.0).sqrt(),
+                            };
+                            // The stamp sign is -1: `grad -= (-1)*acc*dM/dp`.
+                            grad[param as usize * w + lane] += acc[lane] * factor;
+                        }
                     }
                 }
             }

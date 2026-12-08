@@ -237,12 +237,39 @@ pub struct NonlinearCharge {
     pub charge: ExprId,
 }
 
+/// One compact noise source attached to a device or user expression.
+///
+/// The white and flicker terms are current power spectral densities in
+/// `A^2/Hz` and `A^2` respectively, evaluated at the converged DC operating
+/// point: `S_i(f) = white + flicker / f^ef`. `ports` uses the same
+/// `v_j = V(ports[j].0) - V(ports[j].1)` convention as [`NonlinearCurrent`],
+/// so every expression differentiates through the compiled device ports.
+#[derive(Clone, Debug)]
+pub struct NoiseSourceSpec {
+    pub out_p: NodeId,
+    pub out_n: NodeId,
+    pub ports: Vec<(NodeId, NodeId)>,
+    /// White current PSD `A^2/Hz`.
+    pub white: ExprId,
+    /// Flicker coefficient `A^2` (divided by `f^ef`).
+    pub flicker: ExprId,
+    /// Flicker exponent (ngspice `EF`, default `1`).
+    pub ef: f64,
+    /// Stable contributor name (`d1`, `q1_ic`, ...).
+    pub name: String,
+    /// Device index this source mirrors, when it belongs to a device.
+    pub device: Option<usize>,
+}
+
 /// A netlist that keeps the linear [`Netlist`] intact and adds symbolic
 /// nonlinear current devices.
 pub struct NonlinearNetlist {
     net: Netlist,
     devices: Vec<NonlinearCurrent>,
     charges: Vec<NonlinearCharge>,
+    noise_sources: Vec<NoiseSourceSpec>,
+    /// Element indices of resistors excluded from `.noise` (SPICE `noiseless`).
+    noiseless_elements: Vec<usize>,
     arena: Arena,
     params: Vec<SymbolId>,
     param_index: HashMap<u32, usize>,
@@ -264,6 +291,14 @@ impl Default for NonlinearNetlist {
 }
 
 impl NonlinearNetlist {
+    /// Compiles a `.noise` plan for this netlist.
+    pub fn compile_noise_plan(
+        &self,
+        config: crate::noise::NoiseConfig,
+    ) -> Result<crate::noise::NoisePlan, CircuitError> {
+        crate::noise::NoisePlan::compile(self, config)
+    }
+
     /// Compiles a coupled DC→AC total-derivative adjoint plan for `probes`.
     pub fn compile_dc_ac_adjoint_plan(
         &self,
@@ -278,6 +313,8 @@ impl NonlinearNetlist {
             net: Netlist::new(),
             devices: Vec::new(),
             charges: Vec::new(),
+            noise_sources: Vec::new(),
+            noiseless_elements: Vec::new(),
             arena: Arena::new(4),
             params: Vec::new(),
             param_index: HashMap::new(),
@@ -308,6 +345,61 @@ impl NonlinearNetlist {
     /// Charge-conserving nonlinear elements in registration order.
     pub fn charges(&self) -> &[NonlinearCharge] {
         &self.charges
+    }
+
+    /// Explicit noise sources (resistor thermal noise is derived from the
+    /// linear netlist by the compiled noise plan).
+    pub fn noise_sources(&self) -> &[NoiseSourceSpec] {
+        &self.noise_sources
+    }
+
+    /// Elements excluded from `.noise` (`noiseless` resistors).
+    pub fn noiseless_elements(&self) -> &[usize] {
+        &self.noiseless_elements
+    }
+
+    /// Marks a linear element (typically a resistor) as noiseless.
+    pub fn mark_noiseless(&mut self, element: usize) {
+        if !self.noiseless_elements.contains(&element) {
+            self.noiseless_elements.push(element);
+        }
+    }
+
+    /// Registers a user noise current source with symbolic white/flicker PSDs.
+    pub fn add_noise_source(
+        &mut self,
+        out_p: NodeId,
+        out_n: NodeId,
+        ports: &[(NodeId, NodeId)],
+        white_psd: ExprId,
+        flicker_coeff: ExprId,
+        ef: f64,
+        name: &str,
+    ) -> usize {
+        let index = self.noise_sources.len();
+        self.noise_sources.push(NoiseSourceSpec {
+            out_p,
+            out_n,
+            ports: ports.to_vec(),
+            white: white_psd,
+            flicker: flicker_coeff,
+            ef: if ef.is_finite() && ef > 0.0 { ef } else { 1.0 },
+            name: name.to_string(),
+            device: None,
+        });
+        index
+    }
+
+    /// Adds a mutual-inductance coupling `K L_a L_b k`.
+    pub fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let value = coupling.into();
+        self.note_value(value);
+        self.net.add_mutual_inductance(ind_a, ind_b, value)
     }
 
     pub fn charge_count(&self) -> usize {
@@ -672,6 +764,254 @@ impl NonlinearNetlist {
         index
     }
 
+    /// Overflow-safe `C-infinity` voltage-controlled switch.
+    ///
+    /// `G(v_c) = exp(ln G_off + (ln G_on - ln G_off)/2 * (1 + tanh((v_c - V_T)/w)))`
+    /// with `G_on = 1/R_on`, `G_off = 1/R_off` and `w = max(|V_width|, 1e-6)`.
+    /// The current `I = G(v_c) * (V_out+ - V_out-)` lowers directly into
+    /// [`Self::add_nonlinear_current`], so the exact analytical Jacobian,
+    /// transconductance, AVX-512/AVX2 transcendental JIT and every adjoint
+    /// path work without special cases. A thermal noise source `4kT G(v_c)`
+    /// is attached to the output port, matching ngspice's `SW` in its
+    /// fully-on / fully-off limits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_smooth_switch(
+        &mut self,
+        out_p: NodeId,
+        out_n: NodeId,
+        ctrl_p: NodeId,
+        ctrl_n: NodeId,
+        ron: impl Into<ElemValue>,
+        roff: impl Into<ElemValue>,
+        vth: impl Into<ElemValue>,
+        v_width: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        let ron = ron.into();
+        let roff = roff.into();
+        let vth = vth.into();
+        let v_width = v_width.into();
+        self.note_value(ron);
+        self.note_value(roff);
+        self.note_value(vth);
+        self.note_value(v_width);
+        let ron = self.value_expr(ron)?;
+        let roff = self.value_expr(roff)?;
+        let vth = self.value_expr(vth)?;
+        let v_width = self.value_expr(v_width)?;
+        let ln_on = self.mul(self.f64_expr(-1.0)?, self.fun(FunKind::Log, ron));
+        let ln_off = self.mul(self.f64_expr(-1.0)?, self.fun(FunKind::Log, roff));
+        let half = self.f64_expr(0.5)?;
+        let tiny = self.f64_expr(1e-6)?;
+        // `w = sqrt(v_width^2 + 1e-12)` is the smooth `max(|v_width|, 1e-6)`.
+        let w2 = self.mul(v_width, v_width);
+        let w = self.sqrt(self.add(w2, self.f64_expr(1e-12)?));
+        let _ = tiny;
+        let vc = self.port_expr(1);
+        let arg = self.div(self.sub(vc, vth), w);
+        let sig = self.fun(FunKind::Tanh, arg);
+        let ratio = self.sub(ln_on, ln_off);
+        let exponent = self.add(
+            ln_off,
+            self.mul(half, self.mul(ratio, self.add(ExprId::ONE, sig))),
+        );
+        let g = self.fun(FunKind::Exp, exponent);
+        let vout = self.port_expr(0);
+        let current = self.simplified(self.mul(g, vout));
+        let ports = [(out_p, out_n), (ctrl_p, ctrl_n)];
+        let device = self.add_nonlinear_current(out_p, out_n, &ports, current);
+        // Thermal noise `4kT G(v_c)` at the output port.
+        let kt = crate::noise::BOLTZMANN * crate::noise::default_temp_k();
+        let white = self.mul(self.f64_expr(4.0 * kt)?, g);
+        self.noise_sources.push(NoiseSourceSpec {
+            out_p,
+            out_n,
+            ports: ports.to_vec(),
+            white,
+            flicker: ExprId::ZERO,
+            ef: 1.0,
+            name: format!("sw{}", self.noise_sources.len()),
+            device: Some(device),
+        });
+        Ok(device)
+    }
+
+    /// Attaches ngspice-calibrated shot + flicker noise to a two-terminal
+    /// junction device (diode). `current` is the device's own current
+    /// expression; `kf`/`af` are the model flicker parameters.
+    pub(crate) fn attach_junction_noise(
+        &mut self,
+        device: usize,
+        kf: impl Into<ElemValue>,
+        af: impl Into<ElemValue>,
+        ef: f64,
+        name: &str,
+    ) -> Result<(), CircuitError> {
+        let Some(entry) = self.devices.get(device).cloned() else {
+            return Err(CircuitError::Shape(
+                "noise attachment device is missing".into(),
+            ));
+        };
+        let kf = kf.into();
+        let af = af.into();
+        self.note_value(kf);
+        self.note_value(af);
+        let kf = self.value_expr(kf)?;
+        let af = self.value_expr(af)?;
+        self.noise_sources.retain(|s| s.device != Some(device));
+        let abs_i = self.smooth_abs(entry.current);
+        let white = self.mul(self.f64_expr(2.0 * crate::noise::ELEMENTARY_CHARGE)?, abs_i);
+        let flicker = self.mul(kf, self.pow(abs_i, af));
+        self.noise_sources.push(NoiseSourceSpec {
+            out_p: entry.out_p,
+            out_n: entry.out_n,
+            ports: entry.ports,
+            white,
+            flicker,
+            ef: if ef.is_finite() && ef > 0.0 { ef } else { 1.0 },
+            name: name.to_string(),
+            device: Some(device),
+        });
+        Ok(())
+    }
+
+    /// Attaches BJT collector/base shot noise and base flicker noise.
+    ///
+    /// `ic_device` and `ib_device` are the two [`NonlinearCurrent`] entries
+    /// created by the Ebers-Moll builder; both share the same port list.
+    pub(crate) fn attach_bjt_noise(
+        &mut self,
+        ic_device: usize,
+        ib_device: usize,
+        kf: impl Into<ElemValue>,
+        af: impl Into<ElemValue>,
+        ef: f64,
+        name: &str,
+    ) -> Result<(), CircuitError> {
+        let (Some(ic), Some(ib)) = (
+            self.devices.get(ic_device).cloned(),
+            self.devices.get(ib_device).cloned(),
+        ) else {
+            return Err(CircuitError::Shape(
+                "BJT noise attachment device is missing".into(),
+            ));
+        };
+        let q = crate::noise::ELEMENTARY_CHARGE;
+        self.noise_sources
+            .retain(|s| s.device != Some(ic_device) && s.device != Some(ib_device));
+        let ic_abs = self.smooth_abs(ic.current);
+        let ib_abs = self.smooth_abs(ib.current);
+        self.noise_sources.push(NoiseSourceSpec {
+            out_p: ic.out_p,
+            out_n: ic.out_n,
+            ports: ic.ports.clone(),
+            white: self.mul(self.f64_expr(2.0 * q)?, ic_abs),
+            flicker: ExprId::ZERO,
+            ef: 1.0,
+            name: format!("{name}_ic"),
+            device: Some(ic_device),
+        });
+        let kf = kf.into();
+        let af = af.into();
+        self.note_value(kf);
+        self.note_value(af);
+        let kf = self.value_expr(kf)?;
+        let af = self.value_expr(af)?;
+        self.noise_sources.push(NoiseSourceSpec {
+            out_p: ib.out_p,
+            out_n: ib.out_n,
+            ports: ib.ports,
+            white: self.mul(self.f64_expr(2.0 * q)?, ib_abs),
+            flicker: self.mul(kf, self.pow(ib_abs, af)),
+            ef: if ef.is_finite() && ef > 0.0 { ef } else { 1.0 },
+            name: format!("{name}_ib"),
+            device: Some(ib_device),
+        });
+        Ok(())
+    }
+
+    /// Attaches level-1 MOSFET channel thermal (`8/3 kT g_m`) and flicker
+    /// noise. `nlev` selects the ngspice flicker law: 0 uses `L^2*Cox`, 1 uses
+    /// `W*L*Cox`, 2/3 use `g_m^2/(W*L*Cox)`. The ngspice-47 default is
+    /// `NLEV = 2`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_mos_noise(
+        &mut self,
+        device: usize,
+        kf: impl Into<ElemValue>,
+        af: impl Into<ElemValue>,
+        ef: f64,
+        w: f64,
+        l: f64,
+        cox: f64,
+        nlev: u32,
+        name: &str,
+    ) -> Result<(), CircuitError> {
+        let Some(entry) = self.devices.get(device).cloned() else {
+            return Err(CircuitError::Shape(
+                "MOS noise attachment device is missing".into(),
+            ));
+        };
+        if entry.ports.len() < 1 {
+            return Err(CircuitError::Shape(
+                "MOS noise attachment needs a gate port".into(),
+            ));
+        }
+        self.noise_sources.retain(|s| s.device != Some(device));
+        let gm = self.simplified(zym_rules::diff(
+            &self.arena,
+            entry.current,
+            self.port_symbol(0),
+        ));
+        // Smooth |gm|: sqrt(gm^2 + eps^2) with eps tiny relative to a typical
+        // transconductance, keeping the derivative finite at gm = 0.
+        let gm_abs = self.smooth_abs(gm);
+        let kt = crate::noise::BOLTZMANN * crate::noise::default_temp_k();
+        let thermal = self.mul(self.f64_expr(8.0 / 3.0 * kt)?, gm_abs);
+        let kf = kf.into();
+        let af = af.into();
+        self.note_value(kf);
+        self.note_value(af);
+        let kf = self.value_expr(kf)?;
+        let af = self.value_expr(af)?;
+        let w = w.max(1e-12);
+        let l = l.max(1e-12);
+        let cox = cox.max(1e-30);
+        let flicker = match nlev {
+            0 => {
+                let abs_i = self.smooth_abs(entry.current);
+                let denom = self.f64_expr(l * l * cox)?;
+                self.div(self.mul(kf, self.pow(abs_i, af)), denom)
+            }
+            1 => {
+                let abs_i = self.smooth_abs(entry.current);
+                let denom = self.f64_expr(w * l * cox)?;
+                self.div(self.mul(kf, self.pow(abs_i, af)), denom)
+            }
+            _ => {
+                let denom = self.f64_expr(w * l * cox)?;
+                self.div(self.mul(kf, self.mul(gm_abs, gm_abs)), denom)
+            }
+        };
+        self.noise_sources.push(NoiseSourceSpec {
+            out_p: entry.out_p,
+            out_n: entry.out_n,
+            ports: entry.ports,
+            white: thermal,
+            flicker,
+            ef: if ef.is_finite() && ef > 0.0 { ef } else { 1.0 },
+            name: name.to_string(),
+            device: Some(device),
+        });
+        Ok(())
+    }
+
+    /// `C-infinity` absolute value `sqrt(x^2 + eps^2)` with `eps = 1e-30`.
+    fn smooth_abs(&self, x: ExprId) -> ExprId {
+        let eps = 1e-30f64;
+        let sq = self.mul(x, x);
+        self.sqrt(self.add(sq, self.f64_expr(eps * eps).unwrap_or(ExprId::ZERO)))
+    }
+
     /// Shockley diode `I = Is * (exp(Vd / (n Vt)) - 1)` with the smooth
     /// overflow-safe exponential knee described on [`Self::capped_exp`].
     pub fn add_diode(
@@ -692,7 +1032,9 @@ impl NonlinearNetlist {
         let e = self.capped_exp(x);
         let cur = self.mul(is, self.sub(e, ExprId::ONE));
         let cur = self.simplified(cur);
-        Ok(self.add_nonlinear_current(p, n, &[(p, n)], cur))
+        let device = self.add_nonlinear_current(p, n, &[(p, n)], cur);
+        self.attach_junction_noise(device, 0.0, 1.0, 1.0, &format!("d{device}"))?;
+        Ok(device)
     }
 
     /// Smooth `C-infinity` level-1 NMOS.
@@ -747,7 +1089,19 @@ impl NonlinearNetlist {
                 cur
             }
         };
-        Ok(self.add_nonlinear_current(d, s, &[(g, s), (d, s)], cur))
+        let device = self.add_nonlinear_current(d, s, &[(g, s), (d, s)], cur);
+        self.attach_mos_noise(
+            device,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            2,
+            &format!("m{device}"),
+        )?;
+        Ok(device)
     }
 
     /// Smooth `C-infinity` PMOS companion. `d`/`g`/`s` are the physical
@@ -798,7 +1152,19 @@ impl NonlinearNetlist {
                 cur
             }
         };
-        Ok(self.add_nonlinear_current(s, d, &[(s, g), (s, d)], cur))
+        let device = self.add_nonlinear_current(s, d, &[(s, g), (s, d)], cur);
+        self.attach_mos_noise(
+            device,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            2,
+            &format!("m{device}"),
+        )?;
+        Ok(device)
     }
 
     /// Ebers-Moll BJT **plus** its charge-conserving capacitance model:
@@ -913,6 +1279,7 @@ impl NonlinearNetlist {
             let bc_charge = self.simplified(bc_charge);
             self.add_nonlinear_charge(qbc_p, qbc_n, &ports, bc_charge);
         }
+        self.attach_bjt_noise(first, first + 1, 0.0, 1.0, 1.0, &format!("q{first}"))?;
         Ok(first)
     }
 
@@ -977,6 +1344,7 @@ impl NonlinearNetlist {
         let (ib_p, ib_n) = if pnp { (e, b) } else { (b, e) };
         let first = self.add_nonlinear_current(ic_p, ic_n, &ports, ic);
         self.add_nonlinear_current(ib_p, ib_n, &ports, ib);
+        self.attach_bjt_noise(first, first + 1, 0.0, 1.0, 1.0, &format!("q{first}"))?;
         Ok(first)
     }
 
@@ -1302,6 +1670,46 @@ pub(crate) struct RhsStamp {
     pub sign: f64,
 }
 
+/// Resolves an element/coupling value to the numeric-or-parametric `LinValue`
+/// form used by the compiled linear/reactive tables.
+pub(crate) fn elem_lin_value(
+    netlist: &NonlinearNetlist,
+    value: ElemValue,
+) -> Result<LinValue, CircuitError> {
+    match value {
+        ElemValue::Numeric(v) => {
+            if v.is_finite() {
+                Ok(LinValue::Static(v))
+            } else {
+                Err(CircuitError::NonRationalValue)
+            }
+        }
+        ElemValue::Rational(n, d) => Ok(LinValue::Static(n as f64 / d as f64)),
+        ElemValue::Sym(s) => {
+            let index = *netlist
+                .param_index
+                .get(&s.0)
+                .ok_or(CircuitError::NonNumericValue)?;
+            Ok(LinValue::Param {
+                index: index as u32,
+                inverse: false,
+            })
+        }
+        ElemValue::Expr(e) => match zym_jit::eval_f64(&netlist.arena, e) {
+            Ok(v) if v.is_finite() => Ok(LinValue::Static(v)),
+            Ok(_) => Err(CircuitError::NonRationalValue),
+            Err(err) => match parse_param_pair(netlist, e) {
+                Some((a, b)) => Ok(LinValue::Pair {
+                    a,
+                    b,
+                    inverse: false,
+                }),
+                None => Err(CircuitError::Jit(err)),
+            },
+        },
+    }
+}
+
 /// One capacitor collected during transient compilation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CapacitorStamp {
@@ -1327,11 +1735,25 @@ pub(crate) struct InductorStamp {
     pub history_row: u32,
 }
 
+/// One mutual-inductance coupling collected during transient compilation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MutualStamp {
+    /// Coupling coefficient `k`.
+    pub k: LinValue,
+    /// Inductance of the first winding (element `ind_a`).
+    pub la: LinValue,
+    /// Inductance of the second winding (element `ind_b`).
+    pub lb: LinValue,
+    pub branch_a: u32,
+    pub branch_b: u32,
+}
+
 /// Reactive elements collected while a transient plan's pattern is built.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReactiveStamps {
     pub caps: Vec<CapacitorStamp>,
     pub inductors: Vec<InductorStamp>,
+    pub mutuals: Vec<MutualStamp>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1483,6 +1905,8 @@ pub struct NonlinearDcPlan {
     reverse_jac_stamps: Vec<JacStamp>,
     ac_deriv_outs: Vec<u32>,
     ac_base_values: Vec<AcBaseValue>,
+    /// Coupling coefficients of the mutual inductances, in record order.
+    mutual_values: Vec<AcBaseValue>,
     n_params: usize,
     param_names: Vec<String>,
     param_symbols: Vec<SymbolId>,
@@ -1920,6 +2344,35 @@ impl NonlinearDcPlan {
             };
             ac_base_values.push(value);
         }
+        let mut mutual_values: Vec<AcBaseValue> =
+            Vec::with_capacity(netlist.net.mutual_inductances().len());
+        for record in netlist.net.mutual_inductances() {
+            let value = match record.coupling {
+                ElemValue::Numeric(v) if v.is_finite() => AcBaseValue::Static(v),
+                ElemValue::Rational(n, d) => AcBaseValue::Static(n as f64 / d as f64),
+                ElemValue::Sym(sym) => {
+                    let index = *netlist
+                        .param_index
+                        .get(&sym.0)
+                        .ok_or(CircuitError::NonNumericValue)?;
+                    AcBaseValue::Param(index as u32)
+                }
+                ElemValue::Expr(expr) => match zym_jit::eval_f64(arena, expr) {
+                    Ok(v) if v.is_finite() => AcBaseValue::Static(v),
+                    Ok(_) => return Err(CircuitError::NonRationalValue),
+                    Err(_) => match parse_param_pair(netlist, expr) {
+                        Some((a, b)) => AcBaseValue::Pair {
+                            a,
+                            b,
+                            inverse: false,
+                        },
+                        None => return Err(CircuitError::NonNumericValue),
+                    },
+                },
+                ElemValue::Numeric(_) => return Err(CircuitError::NonRationalValue),
+            };
+            mutual_values.push(value);
+        }
         let mut ac_expr_program = None;
         if !ac_expr_outputs.is_empty() {
             // Register any parameter used only by an element value.
@@ -1969,6 +2422,7 @@ impl NonlinearDcPlan {
             reverse_jac_stamps,
             ac_deriv_outs,
             ac_base_values,
+            mutual_values,
             n_params: param_names.len(),
             param_names,
             param_symbols,
@@ -4145,6 +4599,7 @@ impl NonlinearDcPlan {
             plan,
             ac_net,
             base_values: self.ac_base_values.clone(),
+            mutual_values: self.mutual_values.clone(),
             deriv_elems,
             ac_expr_exprs: self.ac_expr_exprs.clone(),
             charge_specs,
@@ -4313,6 +4768,8 @@ pub struct NonlinearAcTemplate {
     plan: SparseAcPlan,
     ac_net: Netlist,
     base_values: Vec<AcBaseValue>,
+    /// Coupling coefficients of the mutual inductances, in record order.
+    mutual_values: Vec<AcBaseValue>,
     deriv_elems: Vec<usize>,
     /// `(charge derivative output, stamp sign)` for each extra reactive slot.
     charge_specs: Vec<(u32, f64)>,
@@ -4322,7 +4779,9 @@ pub struct NonlinearAcTemplate {
 
 impl NonlinearAcTemplate {
     pub fn value_count(&self) -> usize {
-        self.ac_net.elements().len() + self.charge_specs.len()
+        self.ac_net.elements().len()
+            + self.ac_net.mutual_inductances().len()
+            + self.charge_specs.len()
     }
 
     pub fn unknowns(&self) -> usize {
@@ -4390,12 +4849,8 @@ impl NonlinearAcTemplate {
         self.dc
             .eval_outputs_into(dc_solution, params, 1, mode, outs)?;
         if self.dc.ac_expr_count > 0 {
-            // The general-expression evaluator allocates its own private
-            // buffers; this path is only reachable for `{a*b+c}`-style element
-            // values, never for plain resistors/capacitors.
-            let mut scratch = vec![0.0f64; self.dc.ac_expr_count];
-            self.dc.eval_ac_base_exprs_into(params, 1, &mut scratch)?;
-            ac_exprs[..self.dc.ac_expr_count].copy_from_slice(&scratch);
+            self.dc
+                .eval_ac_base_exprs_into(params, 1, &mut ac_exprs[..self.dc.ac_expr_count])?;
         }
         for (index, value) in self.base_values.iter().enumerate() {
             out[index] = match *value {
@@ -4412,7 +4867,23 @@ impl NonlinearAcTemplate {
                 AcBaseValue::Expr(k) => ac_exprs[k as usize],
             };
         }
-        let base = self.ac_net.elements().len();
+        let n_base = self.ac_net.elements().len();
+        for (k, value) in self.mutual_values.iter().enumerate() {
+            out[n_base + k] = match *value {
+                AcBaseValue::Static(v) => v,
+                AcBaseValue::Param(p) => params[p as usize],
+                AcBaseValue::Pair { a, b, inverse } => {
+                    let v = params[a as usize] * params[b as usize];
+                    if inverse {
+                        1.0 / v
+                    } else {
+                        v
+                    }
+                }
+                AcBaseValue::Expr(k) => ac_exprs[k as usize],
+            };
+        }
+        let base = self.ac_net.elements().len() + self.ac_net.mutual_inductances().len();
         for (k, &element) in self.deriv_elems.iter().enumerate() {
             let value = outs[self.dc.ac_deriv_outs[k] as usize];
             out[element] = if value.is_finite() { value } else { 0.0 };
@@ -4433,6 +4904,99 @@ impl NonlinearAcTemplate {
                 }
                 Ok::<(), CircuitError>(())
             })?;
+        }
+        Ok(())
+    }
+
+    /// Number of charge-derivative outputs in the compiled charge program.
+    pub(crate) fn charge_output_count(&self) -> usize {
+        self.dc.charge_n_outs
+    }
+
+    /// `W_dc`-wide AC linearisation: one output/charge JIT batch for the
+    /// block, then cheap per-corner assembly of the element value rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linearize_values_block_into(
+        &self,
+        dc_block: &[f64],
+        params_block: &[f64],
+        real: usize,
+        mode: SimdMode,
+        out_block: &mut [f64],
+        outs_block: &mut [f64],
+        ac_exprs_block: &mut [f64],
+        charge_block: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let n_outs = self.dc.n_outs;
+        let n_expr = self.dc.ac_expr_count;
+        let n_charge = self.dc.charge_n_outs;
+        let n_values = self.value_count();
+        if out_block.len() < real * n_values
+            || outs_block.len() < real * n_outs
+            || ac_exprs_block.len() < real * n_expr
+            || charge_block.len() < real * n_charge
+        {
+            return Err(CircuitError::Shape(
+                "AC block linearisation buffer too short".into(),
+            ));
+        }
+        self.dc
+            .eval_outputs_into(dc_block, params_block, real, mode, outs_block)?;
+        if n_expr > 0 {
+            self.dc
+                .eval_ac_base_exprs_into(params_block, real, ac_exprs_block)?;
+        }
+        if !self.charge_specs.is_empty() {
+            self.dc
+                .eval_charge_derivs_into(dc_block, params_block, real, mode, charge_block)?;
+        }
+        let n_params = self.dc.n_params;
+        for corner in 0..real {
+            let params = &params_block[corner * n_params..(corner + 1) * n_params];
+            let ac_exprs = &ac_exprs_block[corner * n_expr..(corner + 1) * n_expr];
+            let outs = &outs_block[corner * n_outs..(corner + 1) * n_outs];
+            let couts = &charge_block[corner * n_charge..(corner + 1) * n_charge];
+            let out = &mut out_block[corner * n_values..(corner + 1) * n_values];
+            for (index, value) in self.base_values.iter().enumerate() {
+                out[index] = match *value {
+                    AcBaseValue::Static(v) => v,
+                    AcBaseValue::Param(p) => params[p as usize],
+                    AcBaseValue::Pair { a, b, inverse } => {
+                        let v = params[a as usize] * params[b as usize];
+                        if inverse {
+                            1.0 / v
+                        } else {
+                            v
+                        }
+                    }
+                    AcBaseValue::Expr(k) => ac_exprs[k as usize],
+                };
+            }
+            let n_base = self.ac_net.elements().len();
+            for (k, value) in self.mutual_values.iter().enumerate() {
+                out[n_base + k] = match *value {
+                    AcBaseValue::Static(v) => v,
+                    AcBaseValue::Param(p) => params[p as usize],
+                    AcBaseValue::Pair { a, b, inverse } => {
+                        let v = params[a as usize] * params[b as usize];
+                        if inverse {
+                            1.0 / v
+                        } else {
+                            v
+                        }
+                    }
+                    AcBaseValue::Expr(k) => ac_exprs[k as usize],
+                };
+            }
+            let base = self.ac_net.elements().len() + self.ac_net.mutual_inductances().len();
+            for (k, &element) in self.deriv_elems.iter().enumerate() {
+                let value = outs[self.dc.ac_deriv_outs[k] as usize];
+                out[element] = if value.is_finite() { value } else { 0.0 };
+            }
+            for (k, &(out_idx, sign)) in self.charge_specs.iter().enumerate() {
+                let value = couts[out_idx as usize];
+                out[base + k] = if value.is_finite() { sign * value } else { 0.0 };
+            }
         }
         Ok(())
     }
@@ -4470,12 +5034,28 @@ impl NonlinearAcTemplate {
                 AcBaseValue::Expr(k) => ac_exprs[k as usize],
             };
         }
+        let n_base = self.ac_net.elements().len();
+        for (k, value) in self.mutual_values.iter().enumerate() {
+            out[n_base + k] = match *value {
+                AcBaseValue::Static(v) => v,
+                AcBaseValue::Param(p) => params[p as usize],
+                AcBaseValue::Pair { a, b, inverse } => {
+                    let v = params[a as usize] * params[b as usize];
+                    if inverse {
+                        1.0 / v
+                    } else {
+                        v
+                    }
+                }
+                AcBaseValue::Expr(k) => ac_exprs[k as usize],
+            };
+        }
         for (k, &element) in self.deriv_elems.iter().enumerate() {
             let value = outs[self.dc.ac_deriv_outs[k] as usize];
             out[element] = if value.is_finite() { value } else { 0.0 };
         }
         if !self.charge_specs.is_empty() {
-            let base = self.ac_net.elements().len();
+            let base = self.ac_net.elements().len() + self.ac_net.mutual_inductances().len();
             let mut couts = vec![0.0f64; self.dc.charge_n_outs];
             self.dc
                 .eval_charge_derivs_into(dc_solution, params, 1, mode, &mut couts)?;
@@ -4529,6 +5109,22 @@ impl NonlinearAcTemplate {
                     AcBaseValue::Expr(k) => ac_exprs[case * self.dc.ac_expr_count + k as usize],
                 };
             }
+            let n_base = self.ac_net.elements().len();
+            for (k, value) in self.mutual_values.iter().enumerate() {
+                row[n_base + k] = match *value {
+                    AcBaseValue::Static(v) => v,
+                    AcBaseValue::Param(p) => params[p as usize],
+                    AcBaseValue::Pair { a, b, inverse } => {
+                        let v = params[a as usize] * params[b as usize];
+                        if inverse {
+                            1.0 / v
+                        } else {
+                            v
+                        }
+                    }
+                    AcBaseValue::Expr(k) => ac_exprs[case * self.dc.ac_expr_count + k as usize],
+                };
+            }
             let outputs = &outs[case * self.dc.n_outs..(case + 1) * self.dc.n_outs];
             for (k, &element) in self.deriv_elems.iter().enumerate() {
                 let value = outputs[self.dc.ac_deriv_outs[k] as usize];
@@ -4536,7 +5132,7 @@ impl NonlinearAcTemplate {
             }
         }
         if !self.charge_specs.is_empty() {
-            let base = self.ac_net.elements().len();
+            let base = self.ac_net.elements().len() + self.ac_net.mutual_inductances().len();
             let mut couts = vec![0.0f64; n_corners * self.dc.charge_n_outs];
             self.dc.eval_charge_derivs_into(
                 dc_solutions,
@@ -4660,38 +5256,7 @@ pub(crate) fn compile_linear_stamps(
         }
     }
     fn lin_value(netlist: &NonlinearNetlist, value: ElemValue) -> Result<LinValue, CircuitError> {
-        match value {
-            ElemValue::Numeric(v) => {
-                if v.is_finite() {
-                    Ok(LinValue::Static(v))
-                } else {
-                    Err(CircuitError::NonRationalValue)
-                }
-            }
-            ElemValue::Rational(n, d) => Ok(LinValue::Static(n as f64 / d as f64)),
-            ElemValue::Sym(s) => {
-                let index = *netlist
-                    .param_index
-                    .get(&s.0)
-                    .ok_or(CircuitError::NonNumericValue)?;
-                Ok(LinValue::Param {
-                    index: index as u32,
-                    inverse: false,
-                })
-            }
-            ElemValue::Expr(e) => match zym_jit::eval_f64(&netlist.arena, e) {
-                Ok(v) if v.is_finite() => Ok(LinValue::Static(v)),
-                Ok(_) => Err(CircuitError::NonRationalValue),
-                Err(err) => match parse_param_pair(netlist, e) {
-                    Some((a, b)) => Ok(LinValue::Pair {
-                        a,
-                        b,
-                        inverse: false,
-                    }),
-                    None => Err(CircuitError::Jit(err)),
-                },
-            },
-        }
+        elem_lin_value(netlist, value)
     }
     fn rhs_value(netlist: &NonlinearNetlist, value: ElemValue) -> Result<RhsValue, CircuitError> {
         match value {
@@ -4966,6 +5531,29 @@ pub(crate) fn compile_linear_stamps(
                     });
                 }
             }
+        }
+    }
+    // Mutual inductances: off-diagonal `-alpha_0*M` branch entries plus the
+    // coupled history voltage. DC ignores them (both inductors are shorts).
+    if let Some(react) = reactive.as_deref_mut() {
+        for record in net.mutual_inductances() {
+            let branch_a = net.inductor_branch(record.ind_a).ok_or_else(|| {
+                CircuitError::Shape("mutual inductance references a non-inductor".into())
+            })?;
+            let branch_b = net.inductor_branch(record.ind_b).ok_or_else(|| {
+                CircuitError::Shape("mutual inductance references a non-inductor".into())
+            })?;
+            let ba = net.branch_unknown(branch_a);
+            let bb = net.branch_unknown(branch_b);
+            extra_pattern.push((ba, bb));
+            extra_pattern.push((bb, ba));
+            react.mutuals.push(MutualStamp {
+                k: lin_value(netlist, record.coupling)?,
+                la: lin_value(netlist, net.elements()[record.ind_a].value())?,
+                lb: lin_value(netlist, net.elements()[record.ind_b].value())?,
+                branch_a: ba as u32,
+                branch_b: bb as u32,
+            });
         }
     }
     for &(row, col) in &extra_pattern {

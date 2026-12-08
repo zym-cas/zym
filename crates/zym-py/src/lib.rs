@@ -618,6 +618,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNonlinearNetlist>()?;
     m.add_class::<circuit::PyNonlinearDcPlan>()?;
     m.add_class::<circuit::PyCoupledDcAcAdjointPlan>()?;
+    m.add_class::<circuit::PyNoisePlan>()?;
     m.add_class::<circuit::PyNonlinearTransientPlan>()?;
     m.add_class::<circuit::PyHarmonicBalancePlan>()?;
     m.add_class::<circuit::PySpiceCircuit>()?;

@@ -666,6 +666,35 @@ struct InductorPlan {
     branch: u32,
 }
 
+/// One mutual-inductance companion pair (`M = k*sqrt(L_a*L_b)`).
+#[derive(Clone, Copy, Debug)]
+struct MutualPlan {
+    k: LinValue,
+    la: LinValue,
+    lb: LinValue,
+    /// Branch row/column of winding `a`.
+    row_a: u32,
+    /// Branch row/column of winding `b`.
+    row_b: u32,
+    /// Matrix slot of `(row_a, row_b)` and `(row_b, row_a)`.
+    slot_ab: u32,
+    slot_ba: u32,
+    /// Coefficient-column indices of the two off-diagonal entries.
+    coeff_ab: u32,
+    coeff_ba: u32,
+    /// Positions of the two windings in `inductors`.
+    ind_a: u32,
+    ind_b: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MutualGradPlan {
+    kernel_index: u32,
+    k: LinValue,
+    la: LinValue,
+    lb: LinValue,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WaveValue {
     /// Index into the plan's waveform snapshot, evaluated on the host.
@@ -777,6 +806,10 @@ struct StepBufs {
     cap_i: AlignedBuf,
     ind_val: AlignedBuf,
     ind_hist: AlignedBuf,
+    /// Coupled history voltages: `[2*mutual + 0/1][lane]`.
+    mut_hist: AlignedBuf,
+    /// Per-mutual `M` at the current step, lane-strided.
+    mut_val: AlignedBuf,
     ind_v: AlignedBuf,
     /// `Q(x_n)` of every nonlinear charge, lane-strided.
     q_val: AlignedBuf,
@@ -838,6 +871,8 @@ impl StepBufs {
         self.cap_i.ensure(n_caps.max(1) * w);
         self.ind_val.ensure(n_inds.max(1) * w);
         self.ind_hist.ensure(n_inds.max(1) * w);
+        self.mut_hist.ensure(128);
+        self.mut_val.ensure(64);
         self.ind_v.ensure(n_inds.max(1) * w);
         if n_charges > 0 {
             self.q_val.ensure(n_charges * w);
@@ -983,6 +1018,7 @@ pub struct NonlinearTransientPlan {
     n_coeff: usize,
     caps: Vec<CapacitorPlan>,
     inductors: Vec<InductorPlan>,
+    mutuals: Vec<MutualPlan>,
     waves: Vec<WaveSource>,
     waveform_snapshot: Vec<Waveform>,
     program: FlatProgram,
@@ -1000,6 +1036,8 @@ pub struct NonlinearTransientPlan {
     adj_reac_plans: Vec<crate::adjoint::ReactiveBranchPlan>,
     adj_lin_kernels: Vec<crate::adjoint_kernels::LinKernel>,
     adj_reac_kernels: Vec<crate::adjoint_kernels::ReacKernel>,
+    mutual_grad_plans: Vec<MutualGradPlan>,
+    adj_mut_mt_kernels: Vec<crate::adjoint_kernels::MtKernel>,
     adj_rhs_meta: Vec<(u32, f64)>,
     adj_rhs_kernels: Vec<crate::adjoint_kernels::RhsKernel>,
     adj_nl_kernels: Vec<crate::adjoint_kernels::NlKernel>,
@@ -1617,6 +1655,43 @@ impl NonlinearTransientPlan {
             });
         }
 
+        let mut mutuals: Vec<MutualPlan> = Vec::with_capacity(reactive_stamps.mutuals.len());
+        for mutual in &reactive_stamps.mutuals {
+            let coeff_ab = n_coeff as u32;
+            n_coeff += 1;
+            let coeff_ba = n_coeff as u32;
+            n_coeff += 1;
+            let slot_ab = slot(mutual.branch_a, mutual.branch_b)?;
+            let slot_ba = slot(mutual.branch_b, mutual.branch_a)?;
+            matrix.push((mutual.branch_a, mutual.branch_b, coeff_ab));
+            matrix.push((mutual.branch_b, mutual.branch_a, coeff_ba));
+            let ind_a = inductors
+                .iter()
+                .position(|ind| ind.branch == mutual.branch_a)
+                .ok_or_else(|| {
+                    CircuitError::Shape("mutual winding is not in the reactive plan".into())
+                })? as u32;
+            let ind_b = inductors
+                .iter()
+                .position(|ind| ind.branch == mutual.branch_b)
+                .ok_or_else(|| {
+                    CircuitError::Shape("mutual winding is not in the reactive plan".into())
+                })? as u32;
+            mutuals.push(MutualPlan {
+                k: mutual.k,
+                la: mutual.la,
+                lb: mutual.lb,
+                row_a: mutual.branch_a,
+                row_b: mutual.branch_b,
+                slot_ab,
+                slot_ba,
+                coeff_ab,
+                coeff_ba,
+                ind_a,
+                ind_b,
+            });
+        }
+
         let mut adjoint_reactive = Vec::new();
         for (index, cap) in caps.iter().enumerate() {
             match cap.value {
@@ -1719,6 +1794,8 @@ impl NonlinearTransientPlan {
                             va: p,
                             vb: q,
                             bdf_sign: 1.0,
+                            mu_idx: u32::MAX,
+                            trap_lambda: false,
                         }
                     }
                     crate::adjoint::ReactiveKind::Inductor => {
@@ -1729,6 +1806,8 @@ impl NonlinearTransientPlan {
                             va: ind.branch,
                             vb: zero_slot,
                             bdf_sign: -1.0,
+                            mu_idx: u32::MAX,
+                            trap_lambda: false,
                         }
                     }
                 };
@@ -1740,6 +1819,33 @@ impl NonlinearTransientPlan {
         }
         let adj_lin_kernels: Vec<crate::adjoint_kernels::LinKernel> =
             adj_lin_plans.iter().map(|plan| plan.kernel).collect();
+        let mut mutual_grad_plans: Vec<MutualGradPlan> = Vec::new();
+        for mutual in &mutuals {
+            for (la, va, mi) in [
+                (mutual.row_a, mutual.row_b, mutual.ind_a),
+                (mutual.row_b, mutual.row_a, mutual.ind_b),
+            ] {
+                let kernel_index = adj_reac_plans.len() as u32;
+                adj_reac_plans.push(crate::adjoint::ReactiveBranchPlan {
+                    kernel: crate::adjoint_kernels::ReacKernel {
+                        la,
+                        lb: zero_slot,
+                        va,
+                        vb: zero_slot,
+                        bdf_sign: -1.0,
+                        mu_idx: (caps.len() + mi as usize) as u32,
+                        trap_lambda: false,
+                    },
+                    derivs: Vec::new(),
+                });
+                mutual_grad_plans.push(MutualGradPlan {
+                    kernel_index,
+                    k: mutual.k,
+                    la: mutual.la,
+                    lb: mutual.lb,
+                });
+            }
+        }
         let adj_reac_kernels: Vec<crate::adjoint_kernels::ReacKernel> =
             adj_reac_plans.iter().map(|plan| plan.kernel).collect();
         let adj_rhs_meta: Vec<(u32, f64)> = adjoint_rhs.iter().map(|d| (d.param, d.sign)).collect();
@@ -1769,6 +1875,8 @@ impl NonlinearTransientPlan {
                 row_a: p,
                 row_b: q,
                 coef_sign: 1.0,
+                coef_idx: u32::MAX,
+                mu_idx: u32::MAX,
             });
             adj_mu_kernels.push(crate::adjoint_kernels::MuKernel {
                 la: p,
@@ -1784,11 +1892,36 @@ impl NonlinearTransientPlan {
                 row_a: b,
                 row_b: zero_slot,
                 coef_sign: -1.0,
+                coef_idx: u32::MAX,
+                mu_idx: u32::MAX,
             });
             adj_mu_kernels.push(crate::adjoint_kernels::MuKernel {
                 la: b,
                 lb: zero_slot,
                 mu_sign: 1.0,
+            });
+        }
+        let mut adj_mut_mt_kernels: Vec<crate::adjoint_kernels::MtKernel> =
+            Vec::with_capacity(mutuals.len() * 2);
+        for (mi, mutual) in mutuals.iter().enumerate() {
+            let coef_idx = (caps.len() + inductors.len() + mi) as u32;
+            adj_mut_mt_kernels.push(crate::adjoint_kernels::MtKernel {
+                la: mutual.row_a,
+                lb: zero_slot,
+                row_a: mutual.row_b,
+                row_b: zero_slot,
+                coef_sign: -1.0,
+                coef_idx,
+                mu_idx: (caps.len() + mutual.ind_a as usize) as u32,
+            });
+            adj_mut_mt_kernels.push(crate::adjoint_kernels::MtKernel {
+                la: mutual.row_b,
+                lb: zero_slot,
+                row_a: mutual.row_a,
+                row_b: zero_slot,
+                coef_sign: -1.0,
+                coef_idx,
+                mu_idx: (caps.len() + mutual.ind_b as usize) as u32,
             });
         }
 
@@ -1824,6 +1957,7 @@ impl NonlinearTransientPlan {
             n_coeff,
             caps,
             inductors,
+            mutuals,
             waves,
             waveform_snapshot,
             program,
@@ -1841,6 +1975,8 @@ impl NonlinearTransientPlan {
             adj_reac_plans,
             adj_lin_kernels,
             adj_reac_kernels,
+            mutual_grad_plans,
+            adj_mut_mt_kernels,
             adj_rhs_meta,
             adj_rhs_kernels,
             adj_nl_kernels,
@@ -2223,6 +2359,10 @@ impl NonlinearTransientPlan {
             cap_hist[..self.caps.len().max(1) * w].fill(0.0);
             let ind_hist = b.ind_hist.as_mut_slice();
             ind_hist[..self.inductors.len().max(1) * w].fill(0.0);
+            let mut_hist = b.mut_hist.as_mut_slice();
+            mut_hist[..self.mutuals.len().max(1) * 2 * w].fill(0.0);
+            let mut_val = b.mut_val.as_mut_slice();
+            mut_val[..self.mutuals.len().max(1) * w].fill(0.0);
             let coeff = b.coeff.as_mut_slice();
             for cap in &self.caps {
                 for t in 0..cap.n_terms as usize {
@@ -2235,6 +2375,12 @@ impl NonlinearTransientPlan {
             for ind in &self.inductors {
                 for lane in 0..w {
                     coeff[ind.coeff as usize * w + lane] = 0.0;
+                }
+            }
+            for mutual in &self.mutuals {
+                for lane in 0..w {
+                    coeff[mutual.coeff_ab as usize * w + lane] = 0.0;
+                    coeff[mutual.coeff_ba as usize * w + lane] = 0.0;
                 }
             }
             return;
@@ -2305,6 +2451,52 @@ impl NonlinearTransientPlan {
                 }
             }
         }
+        {
+            // Coupled windings: `-a0*M` at both off-diagonal branch entries and
+            // the coupled history voltage on each branch row.
+            let x_prev = b.x_prev.as_mut_slice();
+            let x_prev2 = b.x_prev2.as_mut_slice();
+            let coeff = b.coeff.as_mut_slice();
+            let mut_hist = b.mut_hist.as_mut_slice();
+            let mut_val = b.mut_val.as_mut_slice();
+            let pad = b.params_pad.as_mut_slice();
+            for (mi, mutual) in self.mutuals.iter().enumerate() {
+                for lane in 0..w {
+                    let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                    let k = self.resolve(mutual.k, row);
+                    let la = self.resolve(mutual.la, row) * scales[lane].l;
+                    let lb = self.resolve(mutual.lb, row) * scales[lane].l;
+                    let m = k * (la * lb).max(0.0).sqrt();
+                    let i_a_prev = x_prev[mutual.row_a as usize * w + lane];
+                    let i_b_prev = x_prev[mutual.row_b as usize * w + lane];
+                    let i_a_prev2 = if a.a2 == 0.0 {
+                        0.0
+                    } else {
+                        x_prev2[mutual.row_a as usize * w + lane]
+                    };
+                    let i_b_prev2 = if a.a2 == 0.0 {
+                        0.0
+                    } else {
+                        x_prev2[mutual.row_b as usize * w + lane]
+                    };
+                    // The vector trapezoidal companion is
+                    // `v_n + v_prev = a0 * L_mat * (i_n - i_prev)`, so row a
+                    // only carries its own previous voltage (already in the
+                    // self inductor history); the coupled history is the
+                    // current term alone.
+                    let hist_a = m * (a.a1 * i_b_prev + a.a2 * i_b_prev2);
+                    let hist_b = m * (a.a1 * i_a_prev + a.a2 * i_a_prev2);
+                    mut_hist[(2 * mi) * w + lane] = hist_a;
+                    mut_hist[(2 * mi + 1) * w + lane] = hist_b;
+                    mut_val[mi * w + lane] = m;
+                    let value = -a.a0 * m;
+                    coeff[mutual.coeff_ab as usize * w + lane] = value;
+                    coeff[mutual.coeff_ba as usize * w + lane] = value;
+                    b.lin_base.as_mut_slice()[mutual.slot_ab as usize * w + lane] += value;
+                    b.lin_base.as_mut_slice()[mutual.slot_ba as usize * w + lane] += value;
+                }
+            }
+        }
     }
 
     /// Builds only the per-step matrix (`lin_static` + reactive `alpha_0`
@@ -2337,6 +2529,12 @@ impl NonlinearTransientPlan {
             for ind in &self.inductors {
                 for lane in 0..w {
                     coeff[ind.coeff as usize * w + lane] = 0.0;
+                }
+            }
+            for mutual in &self.mutuals {
+                for lane in 0..w {
+                    coeff[mutual.coeff_ab as usize * w + lane] = 0.0;
+                    coeff[mutual.coeff_ba as usize * w + lane] = 0.0;
                 }
             }
             return;
@@ -2373,6 +2571,25 @@ impl NonlinearTransientPlan {
                 }
             }
         }
+        {
+            let coeff = b.coeff.as_mut_slice();
+            let lin_base = b.lin_base.as_mut_slice();
+            let pad = b.params_pad.as_mut_slice();
+            for mutual in &self.mutuals {
+                for lane in 0..w {
+                    let row = &pad[lane * self.n_params..(lane + 1) * self.n_params];
+                    let k = self.resolve(mutual.k, row);
+                    let la = self.resolve(mutual.la, row) * scales[lane].l;
+                    let lb = self.resolve(mutual.lb, row) * scales[lane].l;
+                    let m = k * (la * lb).max(0.0).sqrt();
+                    let value = -a.a0 * m;
+                    coeff[mutual.coeff_ab as usize * w + lane] = value;
+                    coeff[mutual.coeff_ba as usize * w + lane] = value;
+                    lin_base[mutual.slot_ab as usize * w + lane] += value;
+                    lin_base[mutual.slot_ba as usize * w + lane] += value;
+                }
+            }
+        }
     }
 
     /// Fills `src` from the static sources, reactive history and waveforms.
@@ -2400,6 +2617,13 @@ impl NonlinearTransientPlan {
             for (ii, ind) in self.inductors.iter().enumerate() {
                 for lane in 0..w {
                     src[ind.history_row as usize * w + lane] += ind_hist[ii * w + lane];
+                }
+            }
+            let mut_hist = b.mut_hist.as_slice();
+            for (mi, mutual) in self.mutuals.iter().enumerate() {
+                for lane in 0..w {
+                    src[mutual.row_a as usize * w + lane] += mut_hist[(2 * mi) * w + lane];
+                    src[mutual.row_b as usize * w + lane] += mut_hist[(2 * mi + 1) * w + lane];
                 }
             }
         }
@@ -2649,6 +2873,24 @@ impl NonlinearTransientPlan {
                 }
                 let i = x[ind.branch as usize * w + lane];
                 ind_v[ii * w + lane] = a.a0 * ind_val[ii * w + lane] * i + ind_hist[ii * w + lane];
+            }
+        }
+        // The coupled `a0*M*i_other` term completes the winding voltage, which
+        // the trapezoidal history needs.
+        let mut_val = b.mut_val.as_slice();
+        let mut_hist = b.mut_hist.as_slice();
+        for (mi, mutual) in self.mutuals.iter().enumerate() {
+            for lane in 0..8 {
+                if lanes & (1 << lane) == 0 {
+                    continue;
+                }
+                let i_a = x[mutual.row_a as usize * w + lane];
+                let i_b = x[mutual.row_b as usize * w + lane];
+                let m = mut_val[mi * w + lane];
+                ind_v[mutual.ind_a as usize * w + lane] +=
+                    a.a0 * m * i_b + mut_hist[(2 * mi) * w + lane];
+                ind_v[mutual.ind_b as usize * w + lane] +=
+                    a.a0 * m * i_a + mut_hist[(2 * mi + 1) * w + lane];
             }
         }
         let n_charges = self.charge_outs.len();
@@ -3165,7 +3407,8 @@ impl NonlinearTransientPlan {
             }
             adj.base_common.ensure(self.slots * w);
             adj.base_step1.ensure(self.slots * w);
-            adj.coefs.ensure(self.adj_mt_kernels.len().max(1) * w);
+            adj.coefs
+                .ensure((self.caps.len() + self.inductors.len() + self.mutuals.len()).max(1) * w);
             adj.a_lin.ensure(self.adj_lin_kernels.len().max(1) * w);
             adj.a_reac.ensure(self.adj_reac_kernels.len().max(1) * w);
             adj.a_rhs.ensure(self.adj_rhs_kernels.len().max(1) * w);
@@ -3184,6 +3427,13 @@ impl NonlinearTransientPlan {
                     }
                     for ind in &self.inductors {
                         coefs[e * w + lane] = self.resolve(ind.value, lane_params) * scales[lane].l;
+                        e += 1;
+                    }
+                    for mutual in &self.mutuals {
+                        let k = self.resolve(mutual.k, lane_params);
+                        let la = self.resolve(mutual.la, lane_params) * scales[lane].l;
+                        let lb = self.resolve(mutual.lb, lane_params) * scales[lane].l;
+                        coefs[e * w + lane] = k * (la * lb).max(0.0).sqrt();
                         e += 1;
                     }
                 }
@@ -3566,11 +3816,22 @@ impl NonlinearTransientPlan {
                                 -coupling,
                                 rhs,
                             );
+                            if !self.adj_mut_mt_kernels.is_empty() {
+                                crate::adjoint_kernels::accum_bt(
+                                    kernel,
+                                    w,
+                                    &self.adj_mut_mt_kernels,
+                                    adj.coefs.as_mut_slice(),
+                                    adj.mu_next.as_mut_slice(),
+                                    -coupling,
+                                    rhs,
+                                );
+                            }
                         } else {
                             // Step 1 is a BDF-1 bootstrap, but F_2 and F_3 still
                             // depend on x_1 through the BDF-2 coefficients.
                             let mut coupling = a;
-                            if config.method == TransientMethod::Bdf2 && step == 1 {
+                            if self.config.method == TransientMethod::Bdf2 && step == 1 {
                                 coupling = Coeffs::bdf2(h, h);
                             }
                             if coupling.a2 != 0.0 {
@@ -3585,6 +3846,19 @@ impl NonlinearTransientPlan {
                                     -coupling.a2,
                                     rhs,
                                 );
+                                if !self.adj_mut_mt_kernels.is_empty() {
+                                    crate::adjoint_kernels::accum_mt2(
+                                        kernel,
+                                        w,
+                                        &self.adj_mut_mt_kernels,
+                                        adj.coefs.as_mut_slice(),
+                                        adj.lam_next.as_mut_slice(),
+                                        -coupling.a1,
+                                        adj.lam_next2.as_mut_slice(),
+                                        -coupling.a2,
+                                        rhs,
+                                    );
+                                }
                             } else {
                                 crate::adjoint_kernels::accum_mt(
                                     kernel,
@@ -3595,6 +3869,17 @@ impl NonlinearTransientPlan {
                                     -coupling.a1,
                                     rhs,
                                 );
+                                if !self.adj_mut_mt_kernels.is_empty() {
+                                    crate::adjoint_kernels::accum_mt(
+                                        kernel,
+                                        w,
+                                        &self.adj_mut_mt_kernels,
+                                        adj.coefs.as_mut_slice(),
+                                        adj.lam_next.as_mut_slice(),
+                                        -coupling.a1,
+                                        rhs,
+                                    );
+                                }
                             }
                         }
                         if !self.charge_outs.is_empty() {
@@ -3787,7 +4072,7 @@ impl NonlinearTransientPlan {
                                 rhs,
                             );
                         } else {
-                            if config.method == TransientMethod::Bdf2 && n_steps >= 2 {
+                            if self.config.method == TransientMethod::Bdf2 && n_steps >= 2 {
                                 let alpha2 = Coeffs::bdf2(h, h).a2;
                                 crate::adjoint_kernels::accum_mt2(
                                     kernel,
@@ -3906,6 +4191,15 @@ impl NonlinearTransientPlan {
                     self.n_params,
                     adj.grad_vec.as_mut_slice(),
                 );
+                if !self.mutual_grad_plans.is_empty() {
+                    self.contract_mutual_grads(
+                        adj.a_reac.as_mut_slice(),
+                        w,
+                        real,
+                        params,
+                        adj.grad_vec.as_mut_slice(),
+                    );
+                }
                 {
                     let grad = adj.grad_vec.as_mut_slice();
                     let a_rhs = adj.a_rhs.as_mut_slice();
@@ -3956,6 +4250,67 @@ impl NonlinearTransientPlan {
             }
             Ok(())
         })
+    }
+
+    fn contract_mutual_grads(
+        &self,
+        acc: &[f64],
+        w: usize,
+        real: usize,
+        params: &[f64],
+        grad: &mut [f64],
+    ) {
+        use crate::adjoint::{param_deriv_factor, ParamDeriv};
+        fn apply(
+            value: LinValue,
+            weight: f64,
+            params: &[f64],
+            lane: usize,
+            n_params: usize,
+            grad: &mut [f64],
+            w: usize,
+        ) {
+            let mut one = |deriv: ParamDeriv| {
+                grad[deriv.param as usize * w + lane] -=
+                    weight * param_deriv_factor(&deriv, params, lane, n_params);
+            };
+            match value {
+                LinValue::Static(_) => {}
+                LinValue::Param { index, inverse } => one(ParamDeriv {
+                    param: index,
+                    inverse,
+                    other: u32::MAX,
+                }),
+                LinValue::Pair { a, b, inverse } => {
+                    one(ParamDeriv {
+                        param: a,
+                        inverse,
+                        other: b,
+                    });
+                    one(ParamDeriv {
+                        param: b,
+                        inverse,
+                        other: a,
+                    });
+                }
+            }
+        }
+        for plan in &self.mutual_grad_plans {
+            let e = plan.kernel_index as usize;
+            for lane in 0..real {
+                let row = &params[lane * self.n_params..(lane + 1) * self.n_params];
+                let k = self.resolve(plan.k, row);
+                let la = self.resolve(plan.la, row);
+                let lb = self.resolve(plan.lb, row);
+                let dmdk = (la * lb).max(0.0).sqrt();
+                let dmdla = 0.5 * k * (lb / la).max(0.0).sqrt();
+                let dmdb = 0.5 * k * (la / lb).max(0.0).sqrt();
+                let a = acc[e * w + lane];
+                apply(plan.k, a * dmdk, params, lane, self.n_params, grad, w);
+                apply(plan.la, a * dmdla, params, lane, self.n_params, grad, w);
+                apply(plan.lb, a * dmdb, params, lane, self.n_params, grad, w);
+            }
+        }
     }
 
     /// Lockstep fixed-step multi-corner integration into a caller-owned flat
@@ -4555,7 +4910,7 @@ impl NonlinearTransientPlan {
             let s_next = q.s_next.as_mut_slice();
             let s_next2 = q.s_next2.as_mut_slice();
             let mut coupling = a;
-            if config.method == TransientMethod::Bdf2 && step == 1 {
+            if self.config.method == TransientMethod::Bdf2 && step == 1 {
                 coupling = Coeffs::bdf2(h, h);
             }
             for k in 0..len {
@@ -4613,7 +4968,7 @@ impl NonlinearTransientPlan {
                 }
             } else {
                 let mut coupling = a;
-                if config.method == TransientMethod::Bdf2 && step == 1 {
+                if self.config.method == TransientMethod::Bdf2 && step == 1 {
                     coupling = Coeffs::bdf2(h, h);
                 }
                 let c = if step >= 2 { a.a0 } else { 1.0 / h };
@@ -4650,7 +5005,7 @@ impl NonlinearTransientPlan {
         } else {
             let s_next = q.s_next.as_mut_slice();
             let s_next2 = q.s_next2.as_mut_slice();
-            let alpha2 = if config.method == TransientMethod::Bdf2 {
+            let alpha2 = if self.config.method == TransientMethod::Bdf2 {
                 Coeffs::bdf2(h, h).a2
             } else {
                 0.0

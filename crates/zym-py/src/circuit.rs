@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
     AcPlanConfig, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan,
-    HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
-    SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NoiseConfig, NoisePlan,
+    NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -211,6 +211,20 @@ impl PyNetlist {
     fn add_inductor(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
         let val = self.value(val)?;
         Ok(self.net.add_inductor(NodeId(p), NodeId(n), val))
+    }
+
+    /// Adds a mutual-inductance coupling `K L_a L_b k` between two inductor
+    /// element indices.
+    fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let coupling = self.value(coupling)?;
+        self.net
+            .add_mutual_inductance(ind_a, ind_b, coupling)
+            .map_err(map_error)
     }
 
     fn add_vccs(
@@ -1104,6 +1118,101 @@ impl PyNonlinearNetlist {
     fn add_inductor(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
         let v = self.value(val)?;
         Ok(self.net.add_inductor(NodeId(p), NodeId(n), v))
+    }
+
+    /// Adds a mutual-inductance coupling `K L_a L_b k`.
+    fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let coupling = self.value(coupling)?;
+        self.net
+            .add_mutual_inductance(ind_a, ind_b, coupling)
+            .map_err(map_error)
+    }
+
+    /// Adds a `C-infinity` voltage-controlled switch.
+    #[allow(clippy::too_many_arguments)]
+    fn add_smooth_switch(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_p: u32,
+        ctrl_n: u32,
+        ron: &Bound<'_, PyAny>,
+        roff: &Bound<'_, PyAny>,
+        vth: &Bound<'_, PyAny>,
+        v_width: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let ron = self.value(ron)?;
+        let roff = self.value(roff)?;
+        let vth = self.value(vth)?;
+        let v_width = self.value(v_width)?;
+        self.net
+            .add_smooth_switch(
+                NodeId(out_p),
+                NodeId(out_n),
+                NodeId(ctrl_p),
+                NodeId(ctrl_n),
+                ron,
+                roff,
+                vth,
+                v_width,
+            )
+            .map_err(map_error)
+    }
+
+    /// Registers a user symbolic noise current source.
+    #[allow(clippy::too_many_arguments)]
+    fn add_noise_source(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ports: Vec<(u32, u32)>,
+        white_psd: &PyExpr,
+        flicker_coeff: &PyExpr,
+        ef: f64,
+        name: &str,
+    ) -> PyResult<usize> {
+        if !Arc::ptr_eq(white_psd.state(), &self.ctx)
+            || !Arc::ptr_eq(flicker_coeff.state(), &self.ctx)
+        {
+            return Err(value("noise expressions must belong to this context"));
+        }
+        let ports: Vec<(NodeId, NodeId)> = ports
+            .into_iter()
+            .map(|(p, n)| (NodeId(p), NodeId(n)))
+            .collect();
+        Ok(self.net.add_noise_source(
+            NodeId(out_p),
+            NodeId(out_n),
+            &ports,
+            white_psd.id(),
+            flicker_coeff.id(),
+            ef,
+            name,
+        ))
+    }
+
+    /// Compiles the compiled `.noise` plan.
+    #[pyo3(signature = (out_p, out_n, *, input_source=None, temp_k=300.15))]
+    fn compile_noise_plan(
+        &self,
+        out_p: u32,
+        out_n: u32,
+        input_source: Option<usize>,
+        temp_k: f64,
+    ) -> PyResult<PyNoisePlan> {
+        let config = NoiseConfig {
+            out_p: NodeId(out_p),
+            out_n: NodeId(out_n),
+            input_source,
+            temp_k,
+        };
+        let plan = self.net.compile_noise_plan(config).map_err(map_error)?;
+        Ok(PyNoisePlan { plan })
     }
 
     fn add_vsrc(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -3638,6 +3747,31 @@ impl PySpiceCircuit {
                     uic,
                 } => list.append(("tran", *t_step, *t_stop, *t_start, *uic))?,
                 SpiceAnalysis::Hb { f0, harmonics } => list.append(("hb", *f0, *harmonics))?,
+                SpiceAnalysis::Noise {
+                    out_p,
+                    out_n,
+                    input_source,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    list.append((
+                        "noise",
+                        out_p.0,
+                        out_n.0,
+                        *input_source,
+                        kind,
+                        *n_points,
+                        *f_start,
+                        *f_stop,
+                    ))?
+                }
             }
         }
         Ok(list.into())
@@ -3647,6 +3781,74 @@ impl PySpiceCircuit {
     fn compile_dc_plan(&mut self) -> PyResult<PyNonlinearDcPlan> {
         let plan = NonlinearDcPlan::compile(self.net()?).map_err(map_error)?;
         Ok(PyNonlinearDcPlan { plan })
+    }
+
+    /// Compiles the first `.noise` directive.
+    fn compile_noise_plan(&mut self) -> PyResult<PyNoisePlan> {
+        use zym_circuit::spice::SpiceAnalysis;
+        let config = self
+            .analyses
+            .iter()
+            .find_map(|analysis| match analysis {
+                SpiceAnalysis::Noise {
+                    out_p,
+                    out_n,
+                    input_source,
+                    ..
+                } => Some(NoiseConfig {
+                    out_p: *out_p,
+                    out_n: *out_n,
+                    input_source: Some(*input_source),
+                    temp_k: 300.15,
+                }),
+                _ => None,
+            })
+            .ok_or_else(|| PyValueError::new_err("deck has no .noise analysis"))?;
+        let plan = self.net()?.compile_noise_plan(config).map_err(map_error)?;
+        Ok(PyNoisePlan { plan })
+    }
+
+    /// Frequencies of the first `.noise` directive, in Hz.
+    fn noise_frequencies(&self) -> Option<Vec<f64>> {
+        use zym_circuit::spice::{SpiceAnalysis, SpiceSweep};
+        self.analyses.iter().find_map(|analysis| match analysis {
+            SpiceAnalysis::Noise {
+                sweep,
+                n_points,
+                f_start,
+                f_stop,
+                ..
+            } => {
+                let mut out = Vec::new();
+                if *n_points == 0 || !(*f_start > 0.0) || !(*f_stop > 0.0) {
+                    return Some(out);
+                }
+                match sweep {
+                    SpiceSweep::Dec => {
+                        let count =
+                            ((f_stop / f_start).log10() * *n_points as f64).floor() as usize;
+                        for k in 0..=count {
+                            out.push(f_start * 10f64.powf(k as f64 / *n_points as f64));
+                        }
+                    }
+                    SpiceSweep::Oct => {
+                        let count = ((f_stop / f_start).log2() * *n_points as f64).floor() as usize;
+                        for k in 0..=count {
+                            out.push(f_start * 2f64.powf(k as f64 / *n_points as f64));
+                        }
+                    }
+                    SpiceSweep::Lin => {
+                        let step = (f_stop - f_start) / *n_points as f64;
+                        let count = ((f_stop - f_start) / step).floor() as usize;
+                        for k in 0..=count {
+                            out.push(f_start + step * k as f64);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        })
     }
 
     /// Compiles the coupled DC→AC total-derivative adjoint plan.
@@ -3774,4 +3976,150 @@ pub fn parse_spice(
     let circuit = zym_circuit::spice::parse_spice(text, &config)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PySpiceCircuit::from_circuit(circuit))
+}
+
+// ----------------------------------------------------------------------
+// NoisePlan
+// ----------------------------------------------------------------------
+
+/// A compiled `.noise` analysis with the O(1) coupled DC→noise adjoint.
+#[pyclass(name = "NoisePlan", module = "zym")]
+pub struct PyNoisePlan {
+    plan: NoisePlan,
+}
+
+#[pymethods]
+impl PyNoisePlan {
+    #[getter]
+    fn num_noise_sources(&self) -> usize {
+        self.plan.num_noise_sources()
+    }
+
+    #[getter]
+    fn noise_source_names(&self) -> Vec<String> {
+        self.plan
+            .noise_source_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.num_params()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn num_unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    /// Forward `.noise`: returns `(onoise, inoise, gain)` flat
+    /// `[corner * n_freq + k]` lists (`V^2/Hz`, `V^2/Hz`, `|H|`).
+    #[pyo3(signature = (corners, n_corners, freqs, mode="auto"))]
+    fn solve_noise(
+        &self,
+        py: Python<'_>,
+        corners: Vec<f64>,
+        n_corners: usize,
+        freqs: Vec<f64>,
+        mode: &str,
+    ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let simd = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (onoise, inoise, gain, _) = py
+            .detach(|| {
+                self.plan
+                    .solve_noise(&corners, n_corners, &freqs, &cfg, simd)
+            })
+            .map_err(map_error)?;
+        Ok((onoise, inoise, gain))
+    }
+
+    /// Exact VJP of a real loss over the `.noise` outputs. Returns
+    /// `(onoise, inoise, gain, grads)`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (corners, n_corners, freqs, onoise_cot, inoise_cot, *, gain_cot=None, mode="auto"))]
+    fn solve_noise_vjp(
+        &self,
+        py: Python<'_>,
+        corners: Vec<f64>,
+        n_corners: usize,
+        freqs: Vec<f64>,
+        onoise_cot: Vec<f64>,
+        inoise_cot: Vec<f64>,
+        gain_cot: Option<Vec<f64>>,
+        mode: &str,
+    ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let simd = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let len = n_corners * freqs.len();
+        let mut onoise = vec![0.0; len];
+        let mut inoise = vec![0.0; len];
+        let mut gain = vec![0.0; len];
+        let mut grads = vec![0.0; n_corners * self.plan.num_params()];
+        py.detach(|| {
+            self.plan.solve_noise_vjp_into(
+                &corners,
+                n_corners,
+                &freqs,
+                &onoise_cot,
+                &inoise_cot,
+                gain_cot.as_deref(),
+                &mut onoise,
+                &mut inoise,
+                &mut gain,
+                &mut grads,
+                &cfg,
+                simd,
+            )
+        })
+        .map_err(map_error)?;
+        Ok((onoise, inoise, gain, grads))
+    }
+
+    /// Exact VJP of the band-integrated RMS output / input-referred noise.
+    /// Returns `(rms, onoise, inoise, grads)`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (corners, n_corners, freqs, *, input_referred=false, mode="auto"))]
+    fn solve_integrated_noise_vjp(
+        &self,
+        py: Python<'_>,
+        corners: Vec<f64>,
+        n_corners: usize,
+        freqs: Vec<f64>,
+        input_referred: bool,
+        mode: &str,
+    ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let simd = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let len = n_corners * freqs.len();
+        let mut rms = vec![0.0; n_corners];
+        let mut onoise = vec![0.0; len];
+        let mut inoise = vec![0.0; len];
+        let mut device = vec![0.0; n_corners * self.plan.num_noise_sources()];
+        let mut grads = vec![0.0; n_corners * self.plan.num_params()];
+        py.detach(|| {
+            self.plan.solve_integrated_noise_vjp_into(
+                &corners,
+                n_corners,
+                &freqs,
+                input_referred,
+                &mut rms,
+                &mut onoise,
+                &mut inoise,
+                &mut device,
+                &mut grads,
+                &cfg,
+                simd,
+            )
+        })
+        .map_err(map_error)?;
+        Ok((rms, onoise, inoise, grads))
+    }
 }
