@@ -63,7 +63,9 @@ pub use rules_table::{
     apply_table_rule, provably_nonneg_expr, provably_unit_expr, validate_all, validate_rule, Guard,
     Pat, RuleViolation, TableRule, MAX_RULE_WILDS, MAX_TABLE_ARITY, RULES,
 };
-pub use simp_extra::{expand_log, logcombine, nsimplify, powdenest, powsimp, radsimp, sqrtdenest};
+pub use simp_extra::{
+    expand_log, expand_trig, logcombine, nsimplify, powdenest, powsimp, radsimp, sqrtdenest,
+};
 pub use skeleton::{
     alpha_canonicalize, extract_skeleton, ExpressionSkeleton, SKELETON_CONST_SYMBOL,
     SKELETON_VAR_SYMBOL,

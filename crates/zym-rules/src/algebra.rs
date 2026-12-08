@@ -3981,11 +3981,565 @@ fn egcd_dense(
     (r0, s0, t0)
 }
 
+// ----------------------------------------------------------------------
+// Symbolic-coefficient partial fractions
+// ----------------------------------------------------------------------
+
+/// Dense polynomial in the `apart` variable whose coefficients are opaque
+/// `ExprId`s. Symbolic parameters live inside the coefficients, so the exact
+/// rational-function field operations below never expand them into the
+/// polynomial ring.
+#[derive(Clone, Debug, Default)]
+struct SymDense {
+    c: Vec<ExprId>,
+}
+
+impl SymDense {
+    fn constant(x: ExprId) -> Self {
+        if x == ExprId::ZERO {
+            Self::default()
+        } else {
+            Self { c: vec![x] }
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.c.iter().all(|&x| x == ExprId::ZERO)
+    }
+
+    fn degree(&self) -> Option<usize> {
+        self.c.iter().rposition(|&x| x != ExprId::ZERO)
+    }
+
+    fn trim(mut self) -> Self {
+        while matches!(self.c.last(), Some(&ExprId::ZERO)) {
+            self.c.pop();
+        }
+        self
+    }
+
+    fn coeff(&self, degree: usize) -> ExprId {
+        self.c.get(degree).copied().unwrap_or(ExprId::ZERO)
+    }
+}
+
+fn sym_dense_add(arena: &Arena, region: RegionKind, a: &SymDense, b: &SymDense) -> SymDense {
+    let len = a.c.len().max(b.c.len());
+    let mut c = Vec::with_capacity(len);
+    for i in 0..len {
+        c.push(arena.add(region, &[a.coeff(i), b.coeff(i)]));
+    }
+    SymDense { c }.trim()
+}
+
+fn sym_dense_mul(arena: &Arena, region: RegionKind, a: &SymDense, b: &SymDense) -> SymDense {
+    if a.is_zero() || b.is_zero() {
+        return SymDense::default();
+    }
+    let mut c = vec![ExprId::ZERO; a.c.len() + b.c.len() - 1];
+    for (i, &x) in a.c.iter().enumerate() {
+        if x == ExprId::ZERO {
+            continue;
+        }
+        for (j, &y) in b.c.iter().enumerate() {
+            if y == ExprId::ZERO {
+                continue;
+            }
+            let prod = arena.mul(region, &[x, y]);
+            c[i + j] = arena.add(region, &[c[i + j], prod]);
+        }
+    }
+    SymDense { c }.trim()
+}
+
+fn sym_dense_pow(arena: &Arena, region: RegionKind, base: &SymDense, mut exp: u32) -> SymDense {
+    let mut acc = SymDense::constant(ExprId::ONE);
+    let mut cur = base.clone();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = sym_dense_mul(arena, region, &acc, &cur);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            cur = sym_dense_mul(arena, region, &cur, &cur);
+        }
+    }
+    acc
+}
+
+/// Exact integer exponent of a canonical `Int` leaf, if it fits in `i64`.
+fn sym_int_exp(arena: &Arena, id: ExprId) -> Option<i64> {
+    let c = arena.coeff_of(id)?;
+    arena.coeff_to_i64(region_of(id), c)
+}
+
+/// Whether `sym` occurs anywhere in `root` (with an O(1) feature-mask exit).
+fn expr_contains_symbol(arena: &Arena, root: ExprId, sym: SymbolId) -> bool {
+    if arena.meta(root).feat_mask & FeatFlags::HAS_SYM == 0 {
+        return false;
+    }
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let node = arena.node(id);
+        if node.op() == Op::Sym {
+            if node.payload == sym.0 {
+                return true;
+            }
+            continue;
+        }
+        if !node.is_leaf() {
+            for &c in arena.children_of(id) {
+                stack.push(c);
+            }
+        }
+    }
+    false
+}
+
+/// Converts one DAG subtree to a dense polynomial in `var`, treating every
+/// `var`-free subexpression as an opaque coefficient.
+fn sym_dense_from_expr(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    var: SymbolId,
+    depth: u32,
+) -> Option<SymDense> {
+    if depth > 256 {
+        return None;
+    }
+    match arena.op(id) {
+        Op::Zero | Op::Int | Op::Rat => Some(SymDense::constant(id)),
+        Op::Sym => {
+            if arena.node(id).payload == var.0 {
+                Some(SymDense {
+                    c: vec![ExprId::ZERO, ExprId::ONE],
+                })
+            } else {
+                Some(SymDense::constant(id))
+            }
+        }
+        Op::Add => {
+            let mut acc = SymDense::default();
+            for &c in arena.children_of(id) {
+                let p = sym_dense_from_expr(arena, region, c, var, depth + 1)?;
+                acc = sym_dense_add(arena, region, &acc, &p);
+            }
+            Some(acc)
+        }
+        Op::Mul => {
+            let mut acc = SymDense::constant(ExprId::ONE);
+            for &c in arena.children_of(id) {
+                let p = sym_dense_from_expr(arena, region, c, var, depth + 1)?;
+                acc = sym_dense_mul(arena, region, &acc, &p);
+            }
+            Some(acc)
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return None;
+            }
+            let exp = sym_int_exp(arena, ch[1])?;
+            if !(0..=64).contains(&exp) {
+                return None;
+            }
+            let base = sym_dense_from_expr(arena, region, ch[0], var, depth + 1)?;
+            Some(sym_dense_pow(arena, region, &base, exp as u32))
+        }
+        _ => {
+            if expr_contains_symbol(arena, id, var) {
+                None
+            } else {
+                Some(SymDense::constant(id))
+            }
+        }
+    }
+}
+
+/// Horner evaluation of a symbolic-coefficient polynomial at `x`.
+fn sym_dense_eval(arena: &Arena, region: RegionKind, p: &SymDense, x: ExprId) -> Option<ExprId> {
+    let mut acc = ExprId::ZERO;
+    for &c in p.c.iter().rev() {
+        acc = arena.add(region, &[arena.mul(region, &[acc, x]), c]);
+        if arena.meta(acc).n_ops > 8192 {
+            return None;
+        }
+    }
+    Some(rat_normal(arena, acc))
+}
+
+fn sym_dense_derivative(arena: &Arena, region: RegionKind, p: &SymDense) -> SymDense {
+    if p.c.len() <= 1 {
+        return SymDense::default();
+    }
+    let mut c = Vec::with_capacity(p.c.len() - 1);
+    for (k, &coeff) in p.c.iter().enumerate().skip(1) {
+        if coeff == ExprId::ZERO {
+            c.push(ExprId::ZERO);
+            continue;
+        }
+        let k_expr = arena.int(region, k as i64);
+        c.push(arena.mul(region, &[k_expr, coeff]));
+    }
+    SymDense { c }.trim()
+}
+
+/// Exact field division in the coefficient field of rational functions.
+fn sym_dense_div(arena: &Arena, region: RegionKind, num: ExprId, den: ExprId) -> Option<ExprId> {
+    if den == ExprId::ZERO {
+        return None;
+    }
+    if num == ExprId::ZERO {
+        return Some(ExprId::ZERO);
+    }
+    if den == ExprId::ONE {
+        return Some(num);
+    }
+    let inv = arena.pow(region, den, arena.int(region, -1));
+    Some(rat_normal(arena, arena.mul(region, &[num, inv])))
+}
+
+/// Exact dense division `n = q*d + r` over the symbolic coefficient field.
+fn sym_dense_divrem(
+    arena: &Arena,
+    region: RegionKind,
+    n: &SymDense,
+    d: &SymDense,
+) -> Option<(SymDense, SymDense)> {
+    let d_deg = d.degree()?;
+    let lead = d.c[d_deg];
+    if lead == ExprId::ZERO {
+        return None;
+    }
+    let mut r = n.clone();
+    let mut q = vec![ExprId::ZERO; n.degree().map(|v| v.saturating_sub(d_deg) + 1).unwrap_or(0)];
+    while let Some(r_deg) = r.degree() {
+        if r_deg < d_deg {
+            break;
+        }
+        let shift = r_deg - d_deg;
+        let coeff = sym_dense_div(arena, region, r.c[r_deg], lead)?;
+        q[shift] = coeff;
+        for k in 0..=d_deg {
+            if d.c[k] == ExprId::ZERO {
+                continue;
+            }
+            let prod = arena.mul(region, &[coeff, d.c[k]]);
+            let next = arena.add(
+                region,
+                &[
+                    r.c.get(shift + k).copied().unwrap_or(ExprId::ZERO),
+                    arena.neg(region, prod),
+                ],
+            );
+            if shift + k >= r.c.len() {
+                r.c.resize(shift + k + 1, ExprId::ZERO);
+            }
+            r.c[shift + k] = rat_normal(arena, next);
+        }
+        r = r.trim();
+        if r.degree() == Some(r_deg) {
+            return None;
+        }
+        if r.c.iter().any(|&c| arena.meta(c).n_ops > 8192) {
+            return None;
+        }
+    }
+    Some((SymDense { c: q }.trim(), r))
+}
+
+/// Extracts `scale * prod_i (linear_i)^(mult_i)` from a denominator, where
+/// every non-linear, `var`-free factor is absorbed into the scalar `scale`.
+fn sym_linear_factors(
+    arena: &Arena,
+    region: RegionKind,
+    den: ExprId,
+    var: SymbolId,
+) -> Option<(ExprId, Vec<(ExprId, u32)>)> {
+    let mut scale = ExprId::ONE;
+    let mut factors: Vec<(ExprId, u32)> = Vec::new();
+    collect_sym_linear_factors(arena, region, den, var, 1, &mut scale, &mut factors)?;
+    let total: u32 = factors.iter().map(|(_, m)| *m).sum();
+    if total > 12 {
+        return None;
+    }
+    Some((scale, factors))
+}
+
+fn collect_sym_linear_factors(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    var: SymbolId,
+    mult: u32,
+    scale: &mut ExprId,
+    factors: &mut Vec<(ExprId, u32)>,
+) -> Option<()> {
+    if mult == 0 {
+        return Some(());
+    }
+    match arena.op(id) {
+        Op::Mul => {
+            for &c in arena.children_of(id) {
+                collect_sym_linear_factors(arena, region, c, var, mult, scale, factors)?;
+            }
+            Some(())
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return None;
+            }
+            let exp = sym_int_exp(arena, ch[1])?;
+            if exp <= 0 {
+                return None;
+            }
+            let total = mult.checked_mul(exp as u32)?;
+            collect_sym_linear_factors(arena, region, ch[0], var, total, scale, factors)
+        }
+        _ => {
+            if !expr_contains_symbol(arena, id, var) {
+                let powered = if mult == 1 {
+                    id
+                } else {
+                    arena.pow(region, id, arena.int(region, mult as i64))
+                };
+                *scale = arena.mul(region, &[*scale, powered]);
+                return Some(());
+            }
+            let p = sym_dense_from_expr(arena, region, id, var, 0)?;
+            if p.degree() == Some(1) {
+                factors.push((id, mult));
+                Some(())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Exact Gaussian elimination over the rational-function coefficient field.
+fn sym_solve_linear(
+    arena: &Arena,
+    region: RegionKind,
+    mat: &mut [Vec<ExprId>],
+    rhs: &mut [ExprId],
+) -> Option<Vec<ExprId>> {
+    let n = rhs.len();
+    for col in 0..n {
+        let pivot = (col..n).find(|&r| mat[r][col] != ExprId::ZERO)?;
+        if pivot != col {
+            mat.swap(col, pivot);
+            rhs.swap(col, pivot);
+        }
+        let p = mat[col][col];
+        mat[col][col] = ExprId::ONE;
+        for k in (col + 1)..n {
+            mat[col][k] = sym_dense_div(arena, region, mat[col][k], p)?;
+        }
+        rhs[col] = sym_dense_div(arena, region, rhs[col], p)?;
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let factor = mat[r][col];
+            if factor == ExprId::ZERO {
+                continue;
+            }
+            mat[r][col] = ExprId::ZERO;
+            for k in (col + 1)..n {
+                let prod = arena.mul(region, &[factor, mat[col][k]]);
+                mat[r][k] = rat_normal(arena, arena.sub(region, mat[r][k], prod));
+                if arena.meta(mat[r][k]).n_ops > 8192 {
+                    return None;
+                }
+            }
+            let prod = arena.mul(region, &[factor, rhs[col]]);
+            rhs[r] = rat_normal(arena, arena.sub(region, rhs[r], prod));
+            if arena.meta(rhs[r]).n_ops > 8192 {
+                return None;
+            }
+        }
+    }
+    Some(rhs.to_vec())
+}
+
+fn sym_piece(arena: &Arena, region: RegionKind, coeff: ExprId, base: ExprId, power: u32) -> ExprId {
+    let denom = if power == 1 {
+        base
+    } else {
+        arena.pow(region, base, arena.int(region, power as i64))
+    };
+    let inv = arena.pow(region, denom, arena.int(region, -1));
+    if coeff == ExprId::ONE {
+        inv
+    } else {
+        arena.mul(region, &[coeff, inv])
+    }
+}
+
+fn sym_dense_to_expr(arena: &Arena, region: RegionKind, p: &SymDense, var_expr: ExprId) -> ExprId {
+    let mut terms = Vec::new();
+    for (e, &c) in p.c.iter().enumerate() {
+        if c == ExprId::ZERO {
+            continue;
+        }
+        if e == 0 {
+            terms.push(c);
+        } else if e == 1 {
+            terms.push(arena.mul(region, &[c, var_expr]));
+        } else {
+            terms.push(arena.mul(
+                region,
+                &[c, arena.pow(region, var_expr, arena.int(region, e as i64))],
+            ));
+        }
+    }
+    arena.add(region, &terms)
+}
+
+fn sym_dense_eq(a: &SymDense, b: &SymDense) -> bool {
+    let len = a.c.len().max(b.c.len());
+    (0..len).all(|i| a.coeff(i) == b.coeff(i))
+}
+
+/// Symbolic-coefficient partial fractions: Heaviside cover-up for distinct
+/// linear factors and a small exact linear solve for repeated factors.
+///
+/// Returns `None` whenever the denominator is not a product of linear factors
+/// in `var` or the result cannot be verified exactly; callers then fall back
+/// to `together`.
+fn apart_symbolic(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    region: RegionKind,
+) -> Option<ExprId> {
+    let (num, den) = num_den_combined(arena, region, expr);
+    if den == ExprId::ONE {
+        return None;
+    }
+    if arena.meta(num).n_ops > 4096 || arena.meta(den).n_ops > 4096 {
+        return None;
+    }
+    let (scale, factors) = sym_linear_factors(arena, region, den, var)?;
+    if factors.is_empty() {
+        return None;
+    }
+    let total: u32 = factors.iter().map(|(_, m)| *m).sum();
+    if total == 0 || total > 12 {
+        return None;
+    }
+    let var_expr = arena.intern_sym(region, var);
+    let numerator = sym_dense_from_expr(arena, region, num, var, 0)?;
+    let mut den_poly = SymDense::constant(scale);
+    let mut factor_polys: Vec<SymDense> = Vec::with_capacity(factors.len());
+    for &(base, mult) in &factors {
+        let p = sym_dense_from_expr(arena, region, base, var, 0)?;
+        if p.degree() != Some(1) {
+            return None;
+        }
+        den_poly = sym_dense_mul(
+            arena,
+            region,
+            &den_poly,
+            &sym_dense_pow(arena, region, &p, mult),
+        );
+        factor_polys.push(p);
+    }
+    // The extracted factors must reproduce the original denominator exactly.
+    let den_direct = sym_dense_from_expr(arena, region, den, var, 0)?;
+    if !sym_dense_eq(&den_poly, &den_direct) {
+        return None;
+    }
+    if den_poly.degree() != Some(total as usize) {
+        return None;
+    }
+    let (quot, rem) = sym_dense_divrem(arena, region, &numerator, &den_poly)?;
+    let mut pieces: Vec<ExprId> = Vec::new();
+    if !quot.is_zero() {
+        pieces.push(sym_dense_to_expr(arena, region, &quot, var_expr));
+    }
+    if rem.is_zero() {
+        return Some(arena.add(region, &pieces));
+    }
+
+    if factors.iter().all(|&(_, m)| m == 1) {
+        // Heaviside cover-up: R/D = sum B_i / (a_i x + b_i), with
+        // B_i = a_i * R(r_i) / D'(r_i) and r_i = -b_i / a_i.
+        let derivative = sym_dense_derivative(arena, region, &den_poly);
+        for (i, &(base, _)) in factors.iter().enumerate() {
+            let p = &factor_polys[i];
+            let a1 = p.coeff(1);
+            let b0 = p.coeff(0);
+            let r = sym_dense_div(arena, region, arena.neg(region, b0), a1)?;
+            let rv = sym_dense_eval(arena, region, &rem, r)?;
+            let dv = sym_dense_eval(arena, region, &derivative, r)?;
+            let residue = sym_dense_div(arena, region, arena.mul(region, &[a1, rv]), dv)?;
+            if residue == ExprId::ZERO {
+                continue;
+            }
+            pieces.push(sym_piece(arena, region, residue, base, 1));
+        }
+    } else {
+        // Repeated factors: equate coefficients of
+        // R = sum_{i,j} c_{i,j} * D / (a_i x + b_i)^j.
+        let mut unknowns: Vec<(usize, u32)> = Vec::new();
+        for (i, &(_, mult)) in factors.iter().enumerate() {
+            for j in 1..=mult {
+                unknowns.push((i, j));
+            }
+        }
+        let dim = unknowns.len();
+        if dim != total as usize {
+            return None;
+        }
+        let mut mat = vec![vec![ExprId::ZERO; dim]; dim];
+        for (u, &(i, j)) in unknowns.iter().enumerate() {
+            let mut basis = SymDense::constant(scale);
+            for (k, &(_, mult)) in factors.iter().enumerate() {
+                let exp = if k == i { mult - j } else { mult };
+                if exp > 0 {
+                    basis = sym_dense_mul(
+                        arena,
+                        region,
+                        &basis,
+                        &sym_dense_pow(arena, region, &factor_polys[k], exp),
+                    );
+                }
+            }
+            for degree in 0..dim {
+                mat[degree][u] = basis.coeff(degree);
+            }
+        }
+        let mut rhs: Vec<ExprId> = (0..dim).map(|k| rem.coeff(k)).collect();
+        let solution = sym_solve_linear(arena, region, &mut mat, &mut rhs)?;
+        for (u, &(i, j)) in unknowns.iter().enumerate() {
+            let coeff = solution[u];
+            if coeff == ExprId::ZERO {
+                continue;
+            }
+            pieces.push(sym_piece(arena, region, coeff, factors[i].0, j));
+        }
+    }
+    let result = arena.add(region, &pieces);
+    // Exact verification: together(result - original) must cancel to zero.
+    let diff = arena.sub(region, result, expr);
+    let collected = together(arena, diff);
+    if cancel(arena, collected) == ExprId::ZERO {
+        Some(result)
+    } else {
+        None
+    }
+}
+
 /// Partial fraction decomposition of a univariate rational expression.
 ///
-/// The coefficients must be rational (no residual symbols); unsupported input
-/// is returned as `together(expr)`.
-/// Partial-fraction decomposition.
+/// Rational-coefficient input uses the dense integer path; a rational
+/// function with symbolic parameters in the numerator and distinct linear
+/// factors in the denominator uses the Heaviside cover-up path, and repeated
+/// linear factors use an exact symbolic linear solve.
 ///
 /// Like [`factor_expr`], the decomposition is computed in a private arena and
 /// only the final expression is copied back into the caller's arena.
@@ -4022,13 +4576,15 @@ fn apart_impl(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
         MPoly::from_dag(arena, num, &gens, Ordering::Lex),
         MPoly::from_dag(arena, den, &gens, Ordering::Lex),
     ) else {
-        return fallback(arena);
+        // Symbolic coefficients in the numerator (or symbolic linear factors
+        // in the denominator) cannot enter the integer dense representation.
+        return apart_symbolic(arena, expr, var, region).unwrap_or_else(|| fallback(arena));
     };
     let (Some(mut n), Some(mut d)) = (
         dense_coeffs_in(&pnum, 0, arena),
         dense_coeffs_in(&pden, 0, arena),
     ) else {
-        return fallback(arena);
+        return apart_symbolic(arena, expr, var, region).unwrap_or_else(|| fallback(arena));
     };
     if d.len() <= 1 {
         return fallback(arena);

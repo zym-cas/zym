@@ -96,6 +96,10 @@ fn simplifiers_and_calculus() {
         infix(&ok(parse("log(x*y)").expand_log(Some(true)))),
         "log(x) + log(y)"
     );
+    assert_eq!(
+        infix(&ok(parse("sin(x + y)").expand_trig())),
+        "cos(x)*sin(y) + sin(x)*cos(y)"
+    );
     assert_eq!(infix(&ok(parse("x**a*x**b").powsimp(None))), "x^(a + b)");
     assert_eq!(infix(&ok(parse("1/sqrt(2)").radsimp())), "sqrt(2)/2");
     assert_eq!(

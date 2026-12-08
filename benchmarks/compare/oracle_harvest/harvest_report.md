@@ -10,6 +10,16 @@ curated cases, validated by SymPy alone, and the frozen corpus contains 1,357
 records. All counts, source-tag totals and per-domain tables below describe the
 2026-12-05 harvest unless explicitly marked otherwise.
 
+> **Batch O5 update (2026-12-07).** The frozen corpus now passes **1,357 /
+> 1,357** with **0 xfail, 0 xpass, 0 fail, 0 disputed** in **1.18 s** (release
+> `corpus_runner`, test-reported time, `~0.87 ms` per case). The last entry in
+> `crates/zym/tests/corpus_data/xfail.toml` — `ask(-x^2, positive)` under
+> `real(x)` — was fixed by the assumptions engine and the file is now empty.
+> The median `n_ops` ratio is **1.00×** in every ratio-bearing domain,
+> including `simplify` (was 2.33×) and `trig` (was 1.25×). Section §5 and §6
+> below are the historical 1,302-case harvest unless marked as the Batch O5
+> result.
+
 Number provenance:
 
 * corpus composition, consensus, probe counts, oracle statuses in the frozen
@@ -397,52 +407,57 @@ domain.
 
 ## 5. Zym standalone results
 
-Command: `cargo test --release -p zym --test corpus_runner -- --nocapture`
-(exit 0, 25 tests passed, 22.83 s first run; a repeat measured 22.40 s).
+**Batch O5 result (2026-12-07).** Command: `cargo test --release -p zym
+--test corpus_runner -- --nocapture` (exit 0, 1 passed, 0 failed; the
+`corpus_roundtrip` test reported **1.18 s** for all 1,357 cases). `xfail.toml`
+contains no entries.
 
 | Domain | Frozen | Pass | xfail | xpass | fail | disputed | Pass % | Median n_ops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| assumptions | 88 | 88 | 0 | 0 | 0 | 0 | 100.00% | — |
-| diff | 72 | 72 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
-| factor | 60 | 60 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
-| gcd | 45 | 45 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
-| groebner | 73 | 73 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
-| integrate | 75 | 66 | 9 | 0 | 0 | 0 | 88.00% | 1.00x |
-| limit | 60 | 50 | 10 | 0 | 0 | 0 | 83.33% | 1.00x |
-| linalg | 115 | 115 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
-| nroots | 57 | 57 | 0 | 0 | 0 | 0 | 100.00% | — |
-| poly | 129 | 128 | 1 | 0 | 0 | 0 | 99.22% | 1.00x |
-| resultant | 45 | 45 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
-| series | 67 | 65 | 2 | 0 | 0 | 0 | 97.01% | 1.00x |
-| simplify | 146 | 144 | 2 | 0 | 0 | 0 | 98.63% | **2.33x** |
-| solve | 109 | 73 | 36 | 0 | 0 | 0 | 66.97% | 1.00x |
-| sum | 41 | 25 | 16 | 0 | 0 | 0 | 60.98% | 1.00x |
-| trig | 120 | 114 | 6 | 0 | 0 | 0 | 95.00% | **1.25x** |
-| **Total** | **1,302** | **1,220** | **82** | **0** | **0** | **0** | **93.70%** | **1.00x** |
+| assumptions | 91 | 91 | 0 | 0 | 0 | 0 | 100.00% | — |
+| diff | 74 | 74 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| factor | 66 | 66 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| gcd | 48 | 48 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| groebner | 77 | 77 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| integrate | 75 | 75 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| limit | 60 | 60 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| linalg | 116 | 116 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| nroots | 60 | 60 | 0 | 0 | 0 | 0 | 100.00% | — |
+| poly | 141 | 141 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| resultant | 48 | 48 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| series | 71 | 71 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| simplify | 149 | 149 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| solve | 118 | 118 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| sum | 41 | 41 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| trig | 122 | 122 | 0 | 0 | 0 | 0 | 100.00% | 1.00x |
+| **Total** | **1,357** | **1,357** | **0** | **0** | **0** | **0** | **100.00%** | **1.00x** |
 
 The `n_ops` column is the median of `Zym n_ops / oracle n_ops` over passing
 answers only, with the oracle chosen SymPy first and GiAC second
 (`corpus_runner.rs:3197-3213`, `:3433-3445`). `—` means no passing case in
 that domain exposes an oracle `n_ops` (all `ask` and `nroots` records omit
-it). Simplification costs 2.33× SymPy's node count and trigonometric
-simplification 1.25×; every other ratio-bearing domain is at parity in the
-median. The total median is 1.00×. This is a node-count ratio, not a
-wall-clock cost benchmark, and excludes xfail/wrong answers by construction.
+it). Every ratio-bearing domain is at parity in the median, including
+`simplify` (2.33× -> 1.00×) and `trig` (1.25× -> 1.00×). This is a node-count
+ratio, not a wall-clock cost benchmark.
 
-Because `xpass=0`, every one of the 82 declared xfails still fails; because
-`fail=0`, every non-xfail case passes. The former RootOf false xfail
-`solve_roots_181643e8c067` now passes.
-
-Debug profile: `cargo test -p zym --test corpus_runner -- --nocapture` exits
-0 with the same totals in 48.55 s; inside `cargo test --workspace` the debug
-runner took 50.30 s.
+Historical 1,302-case harvest (2026-12-05): 1,220 pass / 82 xfail / 0 xpass /
+0 fail / 0 disputed, 22.83 s release. The 82 xfails have since been closed;
+the last one was the `ask(-x^2, positive)` assumptions case. Debug profile:
+`cargo test -p zym --test corpus_runner -- --nocapture` exits 0 with the same
+1,357 totals.
 
 ---
 
 ## 6. xfail frontier
 
-`xfail.toml` contains exactly **82 entries**, all with input, expected,
-observed, source and tier evidence. The reason totals are **22 `bug`, 59
+**Batch O5 (2026-12-07): `crates/zym/tests/corpus_data/xfail.toml` is empty.**
+The final entry (`assumptions_ask_0f9cf839f951`, `-x^2` positive under
+`real(x)`) was fixed in the assumptions engine, so the frontier is zero
+entries and the runner reports 1,357/1,357 pass.
+
+The rest of this section is the historical 1,302-case harvest: `xfail.toml`
+contained **82 entries** at that point, all with input, expected, observed,
+source and tier evidence. The reason totals were **22 `bug`, 59
 `unsupported_op`, 1 `timeout`, 0 `branch_cut`**.
 
 Engine API context (`ZYM_API_MAP.md`): `integrate`/`integrate_definite`

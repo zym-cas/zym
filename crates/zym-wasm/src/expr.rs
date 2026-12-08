@@ -899,6 +899,12 @@ impl ZymExpr {
         self.rewrite(move |a, id| zym_rules::expand_log(a, id, assumptions, force))
     }
 
+    /// Expand trigonometric angle sums and small integer multiples.
+    #[wasm_bindgen(js_name = expandTrig)]
+    pub fn expand_trig(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::expand_trig)
+    }
+
     /// Snap floating-point leaves to nearby exact values.
     pub fn nsimplify(&self, tol: Option<f64>) -> Result<ZymExpr> {
         let tol = tol.unwrap_or(1e-10);

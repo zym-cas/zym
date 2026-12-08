@@ -4,7 +4,3 @@
 # timeout | branch_cut.  Disputed cases are never listed: the runner logs
 # and skips them by definition.
 
-[[case]]
-id = "assumptions_ask_0f9cf839f951"
-reason = "bug"
-evidence = 'input {"expr":"-x^2","predicate":"positive","assumptions":["real"]}; expected {"value":"False"}; observed: ask(positive) is Unknown under assumptions real, although -x^2 <= 0 for every real x [source=curated:cases/extra_cases.py#negative_square_is_not_positive; tier=core]'

@@ -657,6 +657,222 @@ fn expand_log_node(
 }
 
 // ======================================================================
+// expand_trig
+// ======================================================================
+
+/// Expands trigonometric angle sums and small integer multiples:
+///
+/// * `sin(a ± b)`, `cos(a ± b)`, `tan(a ± b)` via the addition formulas;
+/// * `sin(2x)`, `cos(2x)`, `tan(2x)`, `sin(3x)`, `cos(3x)`, `tan(3x)`.
+///
+/// One bounded bottom-up pass; the result is promoted to the base region.
+/// This is an explicit user-facing transform (SymPy `expand_trig`), not part
+/// of the zero-bloat `simplify` pipeline.
+pub fn expand_trig(arena: &Arena, expr: ExprId) -> ExprId {
+    bottom_up_rewrite(arena, expr, |arena, region, id| {
+        expand_trig_node(arena, region, id)
+    })
+}
+
+/// Canonical negation of a trig argument: sums are negated term by term so
+/// `y - x` becomes `x - y` instead of `-1*(y - x)`.
+fn negate_trig_arg(arena: &Arena, region: RegionKind, arg: ExprId) -> ExprId {
+    if arena.op(arg) == Op::Add {
+        let terms: Vec<ExprId> = arena
+            .children_of(arg)
+            .iter()
+            .map(|&t| arena.neg(region, t))
+            .collect();
+        arena.add(region, &terms)
+    } else {
+        arena.neg(region, arg)
+    }
+}
+
+fn expand_trig_node(arena: &Arena, region: RegionKind, id: ExprId) -> Option<ExprId> {
+    if arena.op(id) != Op::Fun {
+        return None;
+    }
+    let kind = arena.fun_kind(id)?;
+    if !matches!(kind, FunKind::Sin | FunKind::Cos | FunKind::Tan) {
+        return None;
+    }
+    let arg = arena.children_of(id).first().copied()?;
+
+    // Angle sum/difference: `arg = a + rest`.
+    if arena.op(arg) == Op::Add {
+        let ch = arena.children_of(arg);
+        if ch.len() < 2 {
+            return None;
+        }
+        let a = ch[0];
+        let rest = if ch.len() == 2 {
+            ch[1]
+        } else {
+            arena.add(region, &ch[1..])
+        };
+        if rest == ExprId::ZERO {
+            return None;
+        }
+        // Pull the sign of the trailing part out before splitting it into
+        // sin/cos, so `cos(x - y)` expands to `cos(x)cos(y) + sin(x)sin(y)`
+        // rather than keeping `cos(-y)`/`sin(-y)`.
+        let rest_neg = crate::trig::fu::is_negative_expr(arena, rest)
+            || crate::trig::fu::negative_leading_add(arena, rest);
+        let rest = if rest_neg {
+            negate_trig_arg(arena, region, rest)
+        } else {
+            rest
+        };
+        let sa = arena.intern_fun(region, FunKind::Sin, &[a]);
+        let ca = arena.intern_fun(region, FunKind::Cos, &[a]);
+        let sr = arena.intern_fun(region, FunKind::Sin, &[rest]);
+        let cr = arena.intern_fun(region, FunKind::Cos, &[rest]);
+        return Some(match kind {
+            FunKind::Sin => {
+                let t1 = arena.mul(region, &[sa, cr]);
+                let t2 = arena.mul(region, &[ca, sr]);
+                arena.add(
+                    region,
+                    &[t1, if rest_neg { arena.neg(region, t2) } else { t2 }],
+                )
+            }
+            FunKind::Cos => {
+                let t1 = arena.mul(region, &[ca, cr]);
+                let t2 = arena.mul(region, &[sa, sr]);
+                arena.add(
+                    region,
+                    &[t1, if rest_neg { t2 } else { arena.neg(region, t2) }],
+                )
+            }
+            FunKind::Tan => {
+                let ta = arena.intern_fun(region, FunKind::Tan, &[a]);
+                let tr = arena.intern_fun(region, FunKind::Tan, &[rest]);
+                let t2 = if rest_neg { arena.neg(region, tr) } else { tr };
+                let num = arena.add(region, &[ta, t2]);
+                let prod = arena.mul(region, &[ta, tr]);
+                let den = arena.add(
+                    region,
+                    &[
+                        ExprId::ONE,
+                        if rest_neg {
+                            prod
+                        } else {
+                            arena.neg(region, prod)
+                        },
+                    ],
+                );
+                arena.mul(
+                    region,
+                    &[num, arena.pow(region, den, arena.int(region, -1))],
+                )
+            }
+            _ => return None,
+        });
+    }
+
+    // Small integer multiple: `arg = k*u` with `k = ±2, ±3`.
+    let (k, u) = if arena.op(arg) == Op::Mul {
+        let ch = arena.children_of(arg);
+        if arena.node(arg).flags & zym_core::NodeFlags::HAS_COEFF == 0 || ch.len() < 2 {
+            return None;
+        }
+        let k = int_value(arena, ch[0])?;
+        let unit = if ch.len() == 2 {
+            ch[1]
+        } else {
+            arena.mul(region, &ch[1..])
+        };
+        (k, unit)
+    } else {
+        return None;
+    };
+    if !(2..=3).contains(&k.abs()) {
+        return None;
+    }
+    let sign = if k < 0 { -1 } else { 1 };
+    let two = arena.int(region, 2);
+    let out = match (kind, k.abs()) {
+        (FunKind::Sin, 2) => {
+            let s = arena.intern_fun(region, FunKind::Sin, &[u]);
+            let c = arena.intern_fun(region, FunKind::Cos, &[u]);
+            arena.mul(region, &[two, s, c])
+        }
+        (FunKind::Cos, 2) => {
+            let s = arena.intern_fun(region, FunKind::Sin, &[u]);
+            let c = arena.intern_fun(region, FunKind::Cos, &[u]);
+            let c2 = arena.pow(region, c, two);
+            let s2 = arena.pow(region, s, two);
+            arena.add(region, &[c2, arena.neg(region, s2)])
+        }
+        (FunKind::Tan, 2) => {
+            let t = arena.intern_fun(region, FunKind::Tan, &[u]);
+            let num = arena.mul(region, &[two, t]);
+            let t2 = arena.pow(region, t, two);
+            let den = arena.add(region, &[ExprId::ONE, arena.neg(region, t2)]);
+            arena.mul(
+                region,
+                &[num, arena.pow(region, den, arena.int(region, -1))],
+            )
+        }
+        (FunKind::Sin, 3) => {
+            let s = arena.intern_fun(region, FunKind::Sin, &[u]);
+            let s3 = arena.pow(region, s, arena.int(region, 3));
+            let four = arena.int(region, 4);
+            arena.add(
+                region,
+                &[
+                    arena.mul(region, &[arena.int(region, 3), s]),
+                    arena.neg(region, arena.mul(region, &[four, s3])),
+                ],
+            )
+        }
+        (FunKind::Cos, 3) => {
+            let c = arena.intern_fun(region, FunKind::Cos, &[u]);
+            let c3 = arena.pow(region, c, arena.int(region, 3));
+            let four = arena.int(region, 4);
+            arena.add(
+                region,
+                &[
+                    arena.mul(region, &[four, c3]),
+                    arena.neg(region, arena.mul(region, &[arena.int(region, 3), c])),
+                ],
+            )
+        }
+        (FunKind::Tan, 3) => {
+            let t = arena.intern_fun(region, FunKind::Tan, &[u]);
+            let t3 = arena.pow(region, t, arena.int(region, 3));
+            let num = arena.add(
+                region,
+                &[
+                    arena.mul(region, &[arena.int(region, 3), t]),
+                    arena.neg(region, t3),
+                ],
+            );
+            let t2 = arena.pow(region, t, two);
+            let den = arena.add(
+                region,
+                &[
+                    ExprId::ONE,
+                    arena.neg(region, arena.mul(region, &[arena.int(region, 3), t2])),
+                ],
+            );
+            arena.mul(
+                region,
+                &[num, arena.pow(region, den, arena.int(region, -1))],
+            )
+        }
+        _ => return None,
+    };
+    // sin/tan are odd, cos is even.
+    Some(if sign < 0 && kind != FunKind::Cos {
+        arena.neg(region, out)
+    } else {
+        out
+    })
+}
+
+// ======================================================================
 // radsimp / sqrtdenest
 // ======================================================================
 

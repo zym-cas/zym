@@ -211,6 +211,7 @@ check(parse("sqrt(3 + 2*sqrt(2))").sqrtdenest().toString() === "sqrt(2) + 1", "s
 check(parse("x*y + x*z").collect(x).toString() === "x*(y + z)", "collect");
 check(parse("1/(x*(x+1))").apart(x).toString() === "1/x - 1/(x + 1)", "apart");
 check(parse("log(x*y)").expandLog(true).toString() === "log(x) + log(y)", "expandLog");
+check(parse("sin(x + y)").expandTrig().toString() === "sin(x)*cos(y) + cos(x)*sin(y)", "expandTrig");
 check(parse("log(x) + log(y)").logcombine(true).toString() === "log(x*y)", "logcombine");
 check(parse("x^2").powdenest(true).toString() === "x^2", "powdenest");
 check(parse("sin(x)*cos(x)").fu().toString().length > 0, "fu");

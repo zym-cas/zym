@@ -233,3 +233,8 @@ harness = false
 name = "harmonic_balance"
 path = "benches/harmonic_balance.rs"
 harness = false
+
+[[bench]]
+name = "simplify_corpus"
+path = "benches/simplify_corpus.rs"
+harness = false
