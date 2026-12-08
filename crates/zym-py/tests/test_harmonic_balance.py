@@ -431,7 +431,7 @@ def test_spice_hb_deck_uses_the_directive():
     net.add_vsrc_sine_expr(vin, 0, "voff", "amp", F0)
     net.add_resistor(vin, out, 100.0)
     net.add_diode_with_cap(
-        out, 0, 2.52e-9, 1.752 * 0.025_864_925_786_328_753, 4.0e-12, 0.7, 0.333, 0.5, 5.0e-9
+        out, 0, 2.52e-9, 1.752 * 0.025_864_917_007_157_463, 4.0e-12, 0.7, 0.333, 0.5, 5.0e-9
     )
     twin = net.compile_hb_plan(F0, 7)
     assert np.allclose(plan.solve_single([2.0, 0.05]), twin.solve_single([2.0, 0.05]), atol=1e-11)

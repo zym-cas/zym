@@ -232,7 +232,10 @@ section("linear RC low-pass: analytic phasor, metrics, zero-copy buffers");
   const status = plan.solveSingleInto(Float64Array.from([amp, r, c]), buf);
   check(maxAbs(buf, x) === 0, "solveSingleInto writes the same spectrum");
   check(status[0] === 1 && status[1] === 0, `solveSingleInto status ${status[0]}/${status[1]}`);
-  check(status[4].length === 1 && status[4][0] >= 2, `iterations ${status[4]}`);
+  // A purely linear circuit is solved by the first Newton step (the
+  // damped step is zero because there is no nonlinear node to limit), so the
+  // count dropped from C9's two iterations to one.
+  check(status[4].length === 1 && status[4][0] >= 1, `iterations ${status[4]}`);
   check(status[6].length === 1 && status[6][0] === 1, "convergedMask");
   // An empty parameter list needs no buffer at all.
   const bare = new zym.ZymNonlinearNetlist(ctx);
@@ -541,7 +544,7 @@ D1 out 0 D1N4148
   net.addParam("voff");
   net.addVsrcSineExpr(vin, 0, "voff", "amp", F0);
   net.addResistor(vin, out, 100.0);
-  net.addDiodeWithCap(out, 0, 2.52e-9, 1.752 * 0.025_864_925_786_328_753, 4.0e-12, 0.7, 0.333, 0.5, 5.0e-9);
+  net.addDiodeWithCap(out, 0, 2.52e-9, 1.752 * 0.025_864_917_007_157_463, 4.0e-12, 0.7, 0.333, 0.5, 5.0e-9);
   const twin = net.compileHbPlan(F0, 7);
   check(maxAbs(plan.solveSingle(Float64Array.from([2.0, 0.05])), twin.solveSingle(Float64Array.from([2.0, 0.05]))) < 1e-11, "deck == hand-built");
   // `ZymExpr` and numbers are accepted where a parameter name is.

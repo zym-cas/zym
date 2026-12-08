@@ -137,11 +137,13 @@ impl Waveform {
                 damping,
                 phase_deg,
             } => {
+                let phase = phase_deg * std::f64::consts::PI / 180.0;
+                // SPICE holds `VO + VA sin(PHASE)` before the delay (not just
+                // `VO`); ngspice's SINE branch uses the same `t <= TD` clamp.
                 if t < *t_delay {
-                    return *v_offset;
+                    return *v_offset + *v_amp * phase.sin();
                 }
                 let tau = t - t_delay;
-                let phase = phase_deg * std::f64::consts::PI / 180.0;
                 let env = (-damping * tau).exp();
                 *v_offset
                     + *v_amp * env * (2.0 * std::f64::consts::PI * freq_hz * tau + phase).sin()
@@ -1270,11 +1272,11 @@ impl NonlinearTransientPlan {
                 }
                 Element::Isrc { p, n: q, .. } => {
                     if let Some(i) = netlist.net().node_unknown(*p) {
-                        rows[n_rows as usize] = (i as u32, 1.0);
+                        rows[n_rows as usize] = (i as u32, -1.0);
                         n_rows += 1;
                     }
                     if let Some(i) = netlist.net().node_unknown(*q) {
-                        rows[n_rows as usize] = (i as u32, -1.0);
+                        rows[n_rows as usize] = (i as u32, 1.0);
                         n_rows += 1;
                     }
                 }

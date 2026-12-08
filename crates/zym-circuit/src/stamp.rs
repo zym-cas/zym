@@ -344,14 +344,15 @@ pub fn stamp_symbolic(
             }
             Element::Isrc { p, n, val } => {
                 let i = value_expr(arena, *val)?;
+                // SPICE: positive current flows N+ -> N- inside the source.
                 if node_known(*p) {
+                    let neg = arena.neg(RegionKind::Base, i);
                     rhs[p.0 as usize - 1] =
-                        arena.add(RegionKind::Base, &[rhs[p.0 as usize - 1], i]);
+                        arena.add(RegionKind::Base, &[rhs[p.0 as usize - 1], neg]);
                 }
                 if node_known(*n) {
-                    let neg = arena.neg(RegionKind::Base, i);
                     rhs[n.0 as usize - 1] =
-                        arena.add(RegionKind::Base, &[rhs[n.0 as usize - 1], neg]);
+                        arena.add(RegionKind::Base, &[rhs[n.0 as usize - 1], i]);
                 }
             }
         }
@@ -607,12 +608,12 @@ pub fn stamp_spoly(netlist: &Netlist, big: &BigArena) -> Result<MnaSystem, Circu
                 let i = exact_coeff(*val, big)?;
                 if !i.is_zero(big) {
                     if node_known(*p) {
-                        rhs[p.0 as usize - 1] =
-                            rhs[p.0 as usize - 1].add(&SPoly::from_terms(vec![(0, i)], big), big);
+                        rhs[p.0 as usize - 1] = rhs[p.0 as usize - 1]
+                            .add(&SPoly::from_terms(vec![(0, i.neg(big))], big), big);
                     }
                     if node_known(*q) {
-                        rhs[q.0 as usize - 1] = rhs[q.0 as usize - 1]
-                            .add(&SPoly::from_terms(vec![(0, i.neg(big))], big), big);
+                        rhs[q.0 as usize - 1] =
+                            rhs[q.0 as usize - 1].add(&SPoly::from_terms(vec![(0, i)], big), big);
                     }
                 }
             }

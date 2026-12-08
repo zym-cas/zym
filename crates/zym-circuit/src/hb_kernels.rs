@@ -186,6 +186,10 @@ fn stamp_conv_scalar(
     reactive: bool,
     vals: &mut [f64],
 ) {
+    if w == 1 {
+        stamp_conv_one(h, g0, gc, gs, omega, blocks, targets, reactive, vals);
+        return;
+    }
     let k = 2 * h + 1;
     for &(block_index, sign) in targets {
         let slots = &blocks[block_index as usize].slots;
@@ -198,6 +202,86 @@ fn stamp_conv_scalar(
                 for lane in 0..w {
                     vals[slot + lane] += sign * coeff[lane];
                 }
+            }
+        }
+    }
+}
+
+/// Single-lane Toeplitz + Hankel stamp (`W = 1`).
+///
+/// The `W`-lane path materialises a full `[f64; 8]` coefficient per `(i, j)`
+/// even when only one lane is live, which costs `8 K^2` needless stores per
+/// derivative. The compact path folds the coefficient straight into `vals`.
+#[allow(clippy::too_many_arguments)]
+fn stamp_conv_one(
+    h: usize,
+    g0: &[f64],
+    gc: &[f64],
+    gs: &[f64],
+    omega: &[f64],
+    blocks: &[HbNlBlock],
+    targets: &[(u32, f64)],
+    reactive: bool,
+    vals: &mut [f64],
+) {
+    let k = 2 * h + 1;
+    for &(block_index, sign) in targets {
+        let slots = &blocks[block_index as usize].slots;
+        for i in 0..k {
+            // `Omega` rotation: row `c_k` reads the plain `s_k` row with
+            // `+omega_k`, row `s_k` reads the plain `c_k` row with `-omega_k`,
+            // and the DC row vanishes because `omega_0 = 0`.
+            let (row, scale) = if reactive {
+                if i == 0 {
+                    continue;
+                }
+                let kk = (i + 1) / 2;
+                let swapped = if i % 2 == 1 { i + 1 } else { i - 1 };
+                let sgn = if i % 2 == 1 { 1.0 } else { -1.0 };
+                (swapped, sgn * omega[kk])
+            } else {
+                (i, 1.0)
+            };
+            let row_slots = &slots[i * k..i * k + k];
+            let k1 = (row + 1) / 2;
+            let row_cos = row % 2 == 1;
+            for j in 0..k {
+                let coeff = if row == 0 {
+                    if j == 0 {
+                        scale * g0[0]
+                    } else {
+                        let kk = (j + 1) / 2;
+                        let src = if j % 2 == 1 { gc } else { gs };
+                        scale * 0.5 * src[kk]
+                    }
+                } else if j == 0 {
+                    let kk = (row + 1) / 2;
+                    let src = if row_cos { gc } else { gs };
+                    scale * src[kk]
+                } else {
+                    let k2 = (j + 1) / 2;
+                    let col_cos = j % 2 == 1;
+                    let adiff = k1.abs_diff(k2);
+                    let sum = k1 + k2;
+                    let a = if adiff == 0 { g0[0] } else { 0.5 * gc[adiff] };
+                    if row_cos && col_cos {
+                        scale * (a + 0.5 * gc[sum])
+                    } else if !row_cos && !col_cos {
+                        scale * (a - 0.5 * gc[sum])
+                    } else {
+                        let s_index = (k1 as isize - k2 as isize).unsigned_abs();
+                        let s_sign = if k1 >= k2 { 1.0 } else { -1.0 };
+                        let s_weight = if row_cos { -1.0 } else { 1.0 };
+                        let hs = 0.5 * gs[sum];
+                        let s = if s_index == 0 {
+                            0.0
+                        } else {
+                            s_sign * 0.5 * gs[s_index]
+                        };
+                        scale * (hs + s_weight * s)
+                    }
+                };
+                vals[row_slots[j] as usize] += sign * coeff;
             }
         }
     }

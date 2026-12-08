@@ -418,6 +418,12 @@ impl Expr {
         self.rewrite(move |a, id| zym_rules::expand_log(a, id, bits, force))
     }
 
+    /// Expand trigonometric angle sums and small integer multiples
+    /// (SymPy `expand_trig`).
+    pub fn expand_trig(&self) -> Expr {
+        self.rewrite(zym_rules::expand_trig)
+    }
+
     /// Numerically guess exact constants with tolerance `tol`.
     pub fn nsimplify(&self, tol: f64) -> Expr {
         self.rewrite(move |a, id| zym_rules::nsimplify(a, id, tol))

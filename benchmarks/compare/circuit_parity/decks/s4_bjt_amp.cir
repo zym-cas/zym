@@ -1,0 +1,11 @@
+* Suite 4.3: BJT common-emitter large-signal sine amplifier
+VCC vcc 0 5
+Vin in 0 SIN(0 0.01 1meg)
+Cin in b 1u
+Rb1 vcc b 100k
+Rb2 b 0 15k
+Q1 c b 0 QN
+Rc vcc c 2k
+.model QN NPN(IS=1e-14 BF=100 BR=2 NF=1.0 CJE=2p VJE=0.75 MJE=0.33 CJC=1p VJC=0.75 MJC=0.33 TF=0.5n)
+.tran 0.5n 10u
+.end

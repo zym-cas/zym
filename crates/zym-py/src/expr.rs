@@ -2101,6 +2101,11 @@ impl PyExpr {
         })
     }
 
+    /// Expand trigonometric angle sums and small integer multiples.
+    fn expand_trig(&self, py: Python<'_>) -> PyResult<PyExpr> {
+        self.rewrite(py, zym_rules::expand_trig)
+    }
+
     #[pyo3(signature = (tol=1e-10))]
     fn nsimplify(&self, py: Python<'_>, tol: f64) -> PyResult<PyExpr> {
         self.rewrite(py, move |a, id| zym_rules::nsimplify(a, id, tol))

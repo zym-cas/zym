@@ -6,9 +6,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
-    AcPlanConfig, DcSolveConfig, HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver,
-    Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan,
-    SymbolicSolveConfig,
+    AcPlanConfig, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan,
+    HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
+    SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1338,6 +1338,17 @@ impl PyNonlinearNetlist {
         let plan = NonlinearDcPlan::compile(&self.net).map_err(map_error)?;
         Ok(PyNonlinearDcPlan { plan })
     }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan.
+    #[pyo3(signature = (probes))]
+    fn compile_dc_ac_adjoint_plan(&self, probes: Vec<u32>) -> PyResult<PyCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.into_iter().map(NodeId).collect();
+        let plan = self
+            .net
+            .compile_dc_ac_adjoint_plan(&probes)
+            .map_err(map_error)?;
+        Ok(PyCoupledDcAcAdjointPlan { plan })
+    }
     /// Adds an independent voltage source driven by a waveform dict (or a
     /// `zym.Expr` of the time symbol).
     fn add_vsrc_waveform(
@@ -1617,19 +1628,21 @@ impl PyNonlinearDcPlan {
         self.plan.device_count()
     }
 
-    #[pyo3(signature = (params=None, mode="auto"))]
+    #[pyo3(signature = (params=None, mode="auto", gmin=1e-12))]
     fn solve_single(
         &self,
         py: Python<'_>,
         params: Option<&Bound<'_, PyAny>>,
         mode: &str,
+        gmin: f64,
     ) -> PyResult<Py<PyAny>> {
         let params = match params {
             Some(obj) => read_f64s(obj)?,
             None => Vec::new(),
         };
         let mode = dc_mode(mode)?;
-        let cfg = DcSolveConfig::default();
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
         let solution = py
             .detach(|| self.plan.solve_single(&params, &cfg, mode))
             .map_err(map_error)?;
@@ -1685,7 +1698,7 @@ impl PyNonlinearDcPlan {
 
     /// Warm-started 1-D sweep; returns the fallback count like
     /// `solve_batch_into`.
-    #[pyo3(signature = (param_index, sweep_values, base_params, out, mode="auto"))]
+    #[pyo3(signature = (param_index, sweep_values, base_params, out, mode="auto", gmin=1e-12))]
     fn solve_dc_sweep_into(
         &self,
         py: Python<'_>,
@@ -1694,12 +1707,14 @@ impl PyNonlinearDcPlan {
         base_params: &Bound<'_, PyAny>,
         out: &Bound<'_, PyAny>,
         mode: &str,
+        gmin: f64,
     ) -> PyResult<usize> {
         let sweep = input_f64_slice(sweep_values)?;
         let base = input_f64_slice(base_params)?;
         let mode = dc_mode(mode)?;
         let values = output_f64_mut_slice(out, sweep.len() * self.plan.unknowns())?;
-        let cfg = DcSolveConfig::default();
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
         let result = py
             .detach(|| {
                 self.plan
@@ -2802,8 +2817,25 @@ impl PyHarmonicBalancePlan {
         let base = input_f64s(base_params)?;
         let out = output_f64_flat_mut(out, sweep.len() * self.plan.solution_len())?;
         check_adjoint_aliasing(&[out], &[sweep.as_ref(), base.as_ref()])?;
+        // The zero-copy Rust entry point drops the per-corner status arrays;
+        // the Python floor keeps them, so go through the `_with_status` variant
+        // (same solve, same order of writes into `out`).
+        let n_cases = sweep.len();
+        let mut iterations = vec![0usize; n_cases];
+        let mut residuals = vec![f64::INFINITY; n_cases];
+        let mut converged = vec![false; n_cases];
         let result = py
-            .detach(|| self.plan.solve_sweep_into(param_index, &sweep, &base, out))
+            .detach(|| {
+                self.plan.solve_sweep_into_with_status(
+                    param_index,
+                    &sweep,
+                    &base,
+                    out,
+                    &mut iterations,
+                    &mut residuals,
+                    &mut converged,
+                )
+            })
             .map_err(map_error)?;
         hb_stats(py, &result)
     }
@@ -3051,7 +3083,417 @@ impl PyHarmonicBalancePlan {
 // ----------------------------------------------------------------------
 
 /// A parsed SPICE `.cir` deck: a ready-to-compile netlist plus analyses.
-#[pyclass(module = "zym", name = "SpiceCircuit")]
+/// Compiles the coupled DC→AC total-derivative adjoint plan.
+#[pyclass(name = "CoupledDcAcAdjointPlan", module = "zym")]
+pub struct PyCoupledDcAcAdjointPlan {
+    plan: CoupledDcAcAdjointPlan,
+}
+
+fn bode_loss_kind(name: &str) -> PyResult<BodeLossKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "complex_mse" | "complexmse" => Ok(BodeLossKind::ComplexMse),
+        "mag_db_mse" | "magdbmse" => Ok(BodeLossKind::MagDbMse),
+        "mag_linear_mse" | "maglinearmse" => Ok(BodeLossKind::MagLinearMse),
+        other => Err(value(format!(
+            "Bode loss must be 'complex_mse', 'mag_db_mse' or 'mag_linear_mse', got {other}"
+        ))),
+    }
+}
+
+#[pymethods]
+impl PyCoupledDcAcAdjointPlan {
+    #[getter]
+    fn num_nodes(&self) -> usize {
+        self.plan.unknowns()
+    }
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.num_params()
+    }
+    #[getter]
+    fn num_probes(&self) -> usize {
+        self.plan.num_probes()
+    }
+    #[getter]
+    fn num_stamps(&self) -> usize {
+        self.plan.num_stamps()
+    }
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+    fn probe_nodes(&self) -> Vec<u32> {
+        self.plan.probes().iter().map(|n| n.0).collect()
+    }
+
+    /// Exact coupled DC→AC VJP into caller-owned NumPy buffers.
+    #[pyo3(signature = (
+        corners, n_corners, omegas, ac_cotangents_re, ac_cotangents_im,
+        dc_cotangents, out_dc, out_ac_re, out_ac_im, out_param_grads, gmin=1e-12
+    ))]
+    fn solve_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        omegas: &Bound<'_, PyAny>,
+        ac_cotangents_re: &Bound<'_, PyAny>,
+        ac_cotangents_im: &Bound<'_, PyAny>,
+        dc_cotangents: Option<&Bound<'_, PyAny>>,
+        out_dc: &Bound<'_, PyAny>,
+        out_ac_re: &Bound<'_, PyAny>,
+        out_ac_im: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+        gmin: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let omegas = input_f64_flat(omegas)?;
+        let cot_re = input_f64_flat(ac_cotangents_re)?;
+        let cot_im = input_f64_flat(ac_cotangents_im)?;
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        if cot_re.len() < ac_len || cot_im.len() < ac_len {
+            return Err(value("AC cotangent buffers are too short"));
+        }
+        let dc_cot: Option<&[f64]> = match dc_cotangents {
+            Some(obj) => Some(input_f64_flat(obj)?),
+            None => None,
+        };
+        let out_dc = output_f64_flat_mut(out_dc, n_corners * n_probes)?;
+        let out_ac_re = output_f64_flat_mut(out_ac_re, ac_len)?;
+        let out_ac_im = output_f64_flat_mut(out_ac_im, ac_len)?;
+        let out_param_grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        {
+            let outs: Vec<&[f64]> = vec![out_dc, out_ac_re, out_ac_im, out_param_grads];
+            let mut ins: Vec<&[f64]> = vec![corners, omegas, cot_re, cot_im];
+            if let Some(dc) = dc_cot {
+                ins.push(dc);
+            }
+            check_adjoint_aliasing(&outs, &ins)?;
+        }
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        let result = py
+            .detach(|| {
+                self.plan.solve_dc_ac_vjp_into(
+                    corners,
+                    n_corners,
+                    omegas,
+                    cot_re,
+                    cot_im,
+                    dc_cot,
+                    out_dc,
+                    out_ac_re,
+                    out_ac_im,
+                    out_param_grads,
+                    &cfg,
+                    SimdMode::Auto,
+                )
+            })
+            .map_err(map_error)?;
+        dc_stats(py, &result)
+    }
+
+    /// Fused differentiable Bode loss + coupled VJP into caller buffers.
+    #[pyo3(signature = (
+        corners, n_corners, omegas, kind, targets_re, targets_im, weights,
+        out_losses, out_dc, out_ac_re, out_ac_im, out_param_grads, gmin=1e-12
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_bode_mse_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        omegas: &Bound<'_, PyAny>,
+        kind: &str,
+        targets_re: &Bound<'_, PyAny>,
+        targets_im: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        out_losses: &Bound<'_, PyAny>,
+        out_dc: &Bound<'_, PyAny>,
+        out_ac_re: &Bound<'_, PyAny>,
+        out_ac_im: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+        gmin: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let kind = bode_loss_kind(kind)?;
+        let corners = input_f64_flat(corners)?;
+        let omegas = input_f64_flat(omegas)?;
+        let targets_re = input_f64_flat(targets_re)?;
+        let targets_im: Option<&[f64]> = match targets_im {
+            Some(obj) => Some(input_f64_flat(obj)?),
+            None => None,
+        };
+        let weights: Option<&[f64]> = match weights {
+            Some(obj) => Some(input_f64_flat(obj)?),
+            None => None,
+        };
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        if targets_re.len() < ac_len {
+            return Err(value("Bode target buffer is too short"));
+        }
+        let out_losses = output_f64_flat_mut(out_losses, n_corners)?;
+        let out_dc = output_f64_flat_mut(out_dc, n_corners * n_probes)?;
+        let out_ac_re = output_f64_flat_mut(out_ac_re, ac_len)?;
+        let out_ac_im = output_f64_flat_mut(out_ac_im, ac_len)?;
+        let out_param_grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        let result = py
+            .detach(|| {
+                self.plan.solve_dc_ac_bode_mse_vjp_into(
+                    corners,
+                    n_corners,
+                    omegas,
+                    kind,
+                    targets_re,
+                    targets_im,
+                    weights,
+                    out_losses,
+                    out_dc,
+                    out_ac_re,
+                    out_ac_im,
+                    out_param_grads,
+                    &cfg,
+                    SimdMode::Auto,
+                )
+            })
+            .map_err(map_error)?;
+        dc_stats(py, &result)
+    }
+
+    /// Full exact total Jacobian (and optional magnitude sensitivity).
+    #[pyo3(signature = (
+        corners, n_corners, omegas, out_dc, out_ac_re, out_ac_im,
+        out_sens_re, out_sens_im, out_mag_sens, gmin=1e-12
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_sensitivities_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        omegas: &Bound<'_, PyAny>,
+        out_dc: &Bound<'_, PyAny>,
+        out_ac_re: &Bound<'_, PyAny>,
+        out_ac_im: &Bound<'_, PyAny>,
+        out_sens_re: &Bound<'_, PyAny>,
+        out_sens_im: &Bound<'_, PyAny>,
+        out_mag_sens: Option<&Bound<'_, PyAny>>,
+        gmin: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64_flat(corners)?;
+        let omegas = input_f64_flat(omegas)?;
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let sens_len = ac_len * n_params;
+        let out_dc = output_f64_flat_mut(out_dc, n_corners * n_probes)?;
+        let out_ac_re = output_f64_flat_mut(out_ac_re, ac_len)?;
+        let out_ac_im = output_f64_flat_mut(out_ac_im, ac_len)?;
+        let out_sens_re = output_f64_flat_mut(out_sens_re, sens_len)?;
+        let out_sens_im = output_f64_flat_mut(out_sens_im, sens_len)?;
+        let mut mag_buf = match out_mag_sens {
+            Some(obj) => Some(output_f64_flat_mut(obj, sens_len)?),
+            None => None,
+        };
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        let result = py
+            .detach(|| {
+                self.plan.solve_dc_ac_sensitivities_into(
+                    corners,
+                    n_corners,
+                    omegas,
+                    out_dc,
+                    out_ac_re,
+                    out_ac_im,
+                    out_sens_re,
+                    out_sens_im,
+                    mag_buf.as_deref_mut(),
+                    &cfg,
+                    SimdMode::Auto,
+                )
+            })
+            .map_err(map_error)?;
+        dc_stats(py, &result)
+    }
+
+    /// Allocating `solve_vjp_into` wrapper.
+    #[pyo3(signature = (
+        corners, n_corners, omegas, ac_cotangents_re, ac_cotangents_im,
+        dc_cotangents=None, gmin=1e-12
+    ))]
+    fn solve_vjp(
+        &self,
+        py: Python<'_>,
+        corners: Vec<f64>,
+        n_corners: usize,
+        omegas: Vec<f64>,
+        ac_cotangents_re: Vec<f64>,
+        ac_cotangents_im: Vec<f64>,
+        dc_cotangents: Option<Vec<f64>>,
+        gmin: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let mut dc = vec![0.0; n_corners * n_probes];
+        let mut ar = vec![0.0; ac_len];
+        let mut ai = vec![0.0; ac_len];
+        let mut grads = vec![0.0; n_corners * n_params];
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        let result = py
+            .detach(|| {
+                self.plan.solve_dc_ac_vjp_into(
+                    &corners,
+                    n_corners,
+                    &omegas,
+                    &ac_cotangents_re,
+                    &ac_cotangents_im,
+                    dc_cotangents.as_deref(),
+                    &mut dc,
+                    &mut ar,
+                    &mut ai,
+                    &mut grads,
+                    &cfg,
+                    SimdMode::Auto,
+                )
+            })
+            .map_err(map_error)?;
+        let out = PyDict::new(py);
+        out.set_item("dc", f64_array(py, &dc)?)?;
+        out.set_item("ac_re", f64_array(py, &ar)?)?;
+        out.set_item("ac_im", f64_array(py, &ai)?)?;
+        out.set_item("param_grads", f64_array(py, &grads)?)?;
+        for (k, v) in dc_stats(py, &result)?.bind(py).cast::<PyDict>()? {
+            out.set_item(k, v)?;
+        }
+        Ok(out.into_any().unbind())
+    }
+
+    /// Allocating `solve_bode_mse_vjp_into` wrapper.
+    #[pyo3(signature = (
+        corners, n_corners, omegas, kind, targets_re, targets_im=None, weights=None, gmin=1e-12
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_bode_mse_vjp(
+        &self,
+        py: Python<'_>,
+        corners: Vec<f64>,
+        n_corners: usize,
+        omegas: Vec<f64>,
+        kind: &str,
+        targets_re: Vec<f64>,
+        targets_im: Option<Vec<f64>>,
+        weights: Option<Vec<f64>>,
+        gmin: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let kind = bode_loss_kind(kind)?;
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let mut losses = vec![0.0; n_corners];
+        let mut dc = vec![0.0; n_corners * n_probes];
+        let mut ar = vec![0.0; ac_len];
+        let mut ai = vec![0.0; ac_len];
+        let mut grads = vec![0.0; n_corners * n_params];
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        let result = py
+            .detach(|| {
+                self.plan.solve_dc_ac_bode_mse_vjp_into(
+                    &corners,
+                    n_corners,
+                    &omegas,
+                    kind,
+                    &targets_re,
+                    targets_im.as_deref(),
+                    weights.as_deref(),
+                    &mut losses,
+                    &mut dc,
+                    &mut ar,
+                    &mut ai,
+                    &mut grads,
+                    &cfg,
+                    SimdMode::Auto,
+                )
+            })
+            .map_err(map_error)?;
+        let out = PyDict::new(py);
+        out.set_item("losses", f64_array(py, &losses)?)?;
+        out.set_item("dc", f64_array(py, &dc)?)?;
+        out.set_item("ac_re", f64_array(py, &ar)?)?;
+        out.set_item("ac_im", f64_array(py, &ai)?)?;
+        out.set_item("param_grads", f64_array(py, &grads)?)?;
+        for (k, v) in dc_stats(py, &result)?.bind(py).cast::<PyDict>()? {
+            out.set_item(k, v)?;
+        }
+        Ok(out.into_any().unbind())
+    }
+
+    /// Allocating `solve_sensitivities_into` wrapper.
+    #[pyo3(signature = (corners, n_corners, omegas, magnitude=true, gmin=1e-12))]
+    fn solve_sensitivities(
+        &self,
+        py: Python<'_>,
+        corners: Vec<f64>,
+        n_corners: usize,
+        omegas: Vec<f64>,
+        magnitude: bool,
+        gmin: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let n_probes = self.plan.num_probes();
+        let n_params = self.plan.num_params();
+        let ac_len = n_corners * omegas.len() * n_probes;
+        let sens_len = ac_len * n_params;
+        let mut dc = vec![0.0; n_corners * n_probes];
+        let mut ar = vec![0.0; ac_len];
+        let mut ai = vec![0.0; ac_len];
+        let mut sre = vec![0.0; sens_len];
+        let mut sim = vec![0.0; sens_len];
+        let mut mag = vec![0.0; sens_len];
+        let mut cfg = DcSolveConfig::default();
+        cfg.gmin = gmin;
+        let result = py
+            .detach(|| {
+                self.plan.solve_dc_ac_sensitivities_into(
+                    &corners,
+                    n_corners,
+                    &omegas,
+                    &mut dc,
+                    &mut ar,
+                    &mut ai,
+                    &mut sre,
+                    &mut sim,
+                    if magnitude { Some(&mut mag) } else { None },
+                    &cfg,
+                    SimdMode::Auto,
+                )
+            })
+            .map_err(map_error)?;
+        let out = PyDict::new(py);
+        out.set_item("dc", f64_array(py, &dc)?)?;
+        out.set_item("ac_re", f64_array(py, &ar)?)?;
+        out.set_item("ac_im", f64_array(py, &ai)?)?;
+        out.set_item("sens_re", f64_array(py, &sre)?)?;
+        out.set_item("sens_im", f64_array(py, &sim)?)?;
+        if magnitude {
+            out.set_item("mag_sens", f64_array(py, &mag)?)?;
+        }
+        for (k, v) in dc_stats(py, &result)?.bind(py).cast::<PyDict>()? {
+            out.set_item(k, v)?;
+        }
+        Ok(out.into_any().unbind())
+    }
+}
+
+/// A parsed SPICE `.cir` deck: a ready-to-compile netlist plus analyses.
+#[pyclass(name = "SpiceCircuit", module = "zym")]
 pub struct PySpiceCircuit {
     title: String,
     net: Option<NonlinearNetlist>,
@@ -3205,6 +3647,20 @@ impl PySpiceCircuit {
     fn compile_dc_plan(&mut self) -> PyResult<PyNonlinearDcPlan> {
         let plan = NonlinearDcPlan::compile(self.net()?).map_err(map_error)?;
         Ok(PyNonlinearDcPlan { plan })
+    }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan.
+    #[pyo3(signature = (probes))]
+    fn compile_dc_ac_adjoint_plan(
+        &mut self,
+        probes: Vec<u32>,
+    ) -> PyResult<PyCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.into_iter().map(NodeId).collect();
+        let plan = self
+            .net()?
+            .compile_dc_ac_adjoint_plan(&probes)
+            .map_err(map_error)?;
+        Ok(PyCoupledDcAcAdjointPlan { plan })
     }
 
     /// Compiles the Harmonic Balance plan without moving the netlist out.

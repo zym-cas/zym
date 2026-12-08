@@ -75,6 +75,7 @@ def test_simplifiers():
     assert zym.parse("sin(x)^2 + cos(x)^2").trigsimp() == 1
     assert zym.parse("log(x) + log(y)").logcombine(force=True) == zym.parse("log(x*y)")
     assert zym.parse("log(x*y)").expand_log(force=True) == zym.parse("log(x) + log(y)")
+    assert zym.parse("sin(2*x)").expand_trig() == zym.parse("2*sin(x)*cos(x)")
     assert zym.parse("x^a*x^b").powsimp() == zym.parse("x^(a + b)")
     assert zym.parse("(x^2)^(1/2)").powdenest(force=True) == x
     assert zym.parse("sqrt(3 + 2*sqrt(2))").sqrtdenest() == 1 + zym.parse("sqrt(2)")
@@ -247,6 +248,7 @@ def test_public_api_surface():
         "powdenest",
         "logcombine",
         "expand_log",
+        "expand_trig",
         "radsimp",
         "sqrtdenest",
         "nsimplify",

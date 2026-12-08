@@ -32,9 +32,10 @@ pub use ac_matcher::{
     MAX_WILD_SLOTS,
 };
 pub use algebra::{
-    apart, as_numer_denom_flat, cancel, cancel_exact, cancel_with_status, collect, collect_symbols,
-    expand, factor_expr, factor_squarefree_expr, is_zero_algebraic_probe, is_zero_symbolic,
-    rat_normal, together, CancelStatus, CANCEL_MAX_OPS, CANCEL_MAX_TERMS, MAX_EXPAND_EXPONENT,
+    apart, as_numer_denom_flat, cancel, cancel_exact, cancel_numeric_content, cancel_with_status,
+    collect, collect_symbols, expand, factor_expr, factor_squarefree_expr, is_zero_algebraic_probe,
+    is_zero_symbolic, rat_normal, together, CancelStatus, CANCEL_MAX_OPS, CANCEL_MAX_TERMS,
+    MAX_EXPAND_EXPONENT,
 };
 pub use api::{factor_list, poly_coeffs, roots_with_multiplicity, try_factor_list, xreplace};
 pub use circuit::{
@@ -62,7 +63,9 @@ pub use rules_table::{
     apply_table_rule, provably_nonneg_expr, provably_unit_expr, validate_all, validate_rule, Guard,
     Pat, RuleViolation, TableRule, MAX_RULE_WILDS, MAX_TABLE_ARITY, RULES,
 };
-pub use simp_extra::{expand_log, logcombine, nsimplify, powdenest, powsimp, radsimp, sqrtdenest};
+pub use simp_extra::{
+    expand_log, expand_trig, logcombine, nsimplify, powdenest, powsimp, radsimp, sqrtdenest,
+};
 pub use skeleton::{
     alpha_canonicalize, extract_skeleton, ExpressionSkeleton, SKELETON_CONST_SYMBOL,
     SKELETON_VAR_SYMBOL,

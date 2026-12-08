@@ -1,0 +1,8 @@
+* Suite 3.2: BJT common-emitter AC with CJE/CJC/TF
+Vb b 0 DC 0.65 AC 1
+VCC vcc 0 5
+Q1 c b 0 QN
+Rc vcc c 2k
+.model QN NPN(IS=1e-14 BF=100 BR=2 NF=1.0 CJE=2p VJE=0.75 MJE=0.33 CJC=1p VJC=0.75 MJC=0.33 TF=0.5n)
+.ac dec 10 1k 1g
+.end

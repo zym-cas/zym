@@ -1,0 +1,8 @@
+* Suite 6.5: MOS common-source coupled DC→AC adjoint reference
+.param rd=1.5k vgg=0.9 vdd=1.8 cgso=1u cgdo=1u cbd=0.5p cbs=0.25p
+Vg g 0 DC {vgg} AC 1
+VDD vdd 0 {vdd}
+Rd vdd d {rd}
+M1 d g 0 0 NM W=2u L=180n
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05 CGSO={cgso} CGDO={cgdo} CGBO=0 CBD={cbd} CBS={cbs})
+.end

@@ -679,11 +679,118 @@ fn bench_lockstep() {
     }
 }
 
+// ----------------------------------------------------------------------
+// 6. Ordered RF power sweep: warm-started `solve_sweep_into`
+// ----------------------------------------------------------------------
+
+fn bench_sweep(n_corners: usize) {
+    println!("\n=== 6. Ordered Pin sweep vs unordered batch (H = 15, M = 64) x {n_corners} ===");
+    let (net, _probe) = clipper();
+    let base = {
+        let p = plan(&net, F0_RF, 15, HbLinearSolver::Auto, SimdMode::Auto);
+        let names = p.param_names().to_vec();
+        names
+            .iter()
+            .map(|name| {
+                CLIPPER_BASE
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| *v)
+                    .expect("clipper parameter")
+            })
+            .collect::<Vec<f64>>()
+    };
+    let sweep_index = {
+        let p = plan(&net, F0_RF, 15, HbLinearSolver::Auto, SimdMode::Auto);
+        p.param_names()
+            .iter()
+            .position(|n| n == "amp")
+            .expect("amp parameter")
+    };
+    // One ordered `Pin` ramp, so the batch and the sweep solve the same rows.
+    let sweep: Vec<f64> = (0..n_corners)
+        .map(|case| 0.5 + 7.5 * case as f64 / (n_corners - 1) as f64)
+        .collect();
+    let corners: Vec<f64> = sweep
+        .iter()
+        .flat_map(|&amp| {
+            let mut row = base.clone();
+            row[sweep_index] = amp;
+            row
+        })
+        .collect();
+    for solver in [HbLinearSolver::DirectSparse] {
+        for &mode in &modes() {
+            let p = plan(&net, F0_RF, 15, solver, mode);
+            let index = p
+                .param_names()
+                .iter()
+                .position(|n| n == "amp")
+                .expect("amp parameter");
+            assert_eq!(index, sweep_index);
+            let mut batch_out = vec![0.0f64; n_corners * p.solution_len()];
+            let mut sweep_out = vec![0.0f64; n_corners * p.solution_len()];
+            let batch = best(reps(), || {
+                let result = p
+                    .solve_batch_into(&corners, n_corners, &mut batch_out)
+                    .expect("forward");
+                assert_eq!(result.failed, 0, "{result:?}");
+            });
+            let ordered = best(reps(), || {
+                let result = p
+                    .solve_sweep_into(index, &sweep, &base, &mut sweep_out)
+                    .expect("sweep");
+                assert_eq!(result.failed, 0, "{result:?}");
+            });
+            let mut gap = 0.0f64;
+            for (a, b) in batch_out.iter().zip(sweep_out.iter()) {
+                gap = gap.max((a - b).abs());
+            }
+            assert!(gap < 1e-10, "sweep differs from the batch by {gap:e}");
+            println!(
+                "  {:7} {:6} batch {:8.3} ms | sweep {:8.3} ms | {:6.2} us/point | \
+                 speedup {:5.2}x | sweep-vs-batch {gap:.1e}",
+                mode_name(mode),
+                if solver == HbLinearSolver::DirectSparse {
+                    "direct"
+                } else {
+                    "gmres"
+                },
+                ms(batch),
+                ms(ordered),
+                ms(ordered) * 1e3 / n_corners as f64,
+                batch / ordered,
+            );
+        }
+    }
+}
+
 fn main() {
     println!("Harmonic Balance A/B (release, {} thread(s))", threads());
-    bench_tank();
-    bench_clipper(1000);
-    bench_amplifier(256);
-    bench_filter(50, 64);
-    bench_lockstep();
+    // `ZYM_HB_SECTIONS=2,4,5` runs a subset while iterating on one stage.
+    let wanted: Option<Vec<u32>> = std::env::var("ZYM_HB_SECTIONS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect());
+    let run = |section: u32| match &wanted {
+        Some(list) => list.contains(&section),
+        None => true,
+    };
+    if run(1) {
+        bench_tank();
+    }
+    if run(2) {
+        bench_clipper(1000);
+    }
+    if run(3) {
+        bench_amplifier(256);
+    }
+    if run(4) {
+        bench_filter(50, 64);
+    }
+    if run(5) {
+        bench_lockstep();
+    }
+    if run(6) {
+        bench_sweep(1000);
+    }
 }

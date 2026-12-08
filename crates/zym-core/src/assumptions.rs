@@ -736,6 +736,7 @@ fn facts_add(children: &[Facts]) -> Facts {
     }
     if all(Predicate::NonNegative) {
         f.set_true(Predicate::NonNegative);
+        f.set_false(Predicate::Negative);
         if any(Predicate::Positive) {
             f.set_true(Predicate::Positive);
             f.set_true(Predicate::NonZero);
@@ -743,6 +744,7 @@ fn facts_add(children: &[Facts]) -> Facts {
     }
     if all(Predicate::NonPositive) {
         f.set_true(Predicate::NonPositive);
+        f.set_false(Predicate::Positive);
         if any(Predicate::Negative) {
             f.set_true(Predicate::Negative);
             f.set_true(Predicate::NonZero);
@@ -876,6 +878,47 @@ fn facts_mul(children: &[Facts]) -> Facts {
             if pos + neg == n {
                 f.set_true(Predicate::Negative);
             }
+        }
+    } else {
+        // Mixed definite signs with a nonnegative/nonpositive rest. The
+        // canonical case is `-x^2` with real `x`: one negative factor times a
+        // nonnegative one is nonpositive (never positive), even though it is
+        // not provably negative because `x^2` may be zero.
+        let known_nonneg =
+            |c: &Facts| c.is_true(Predicate::NonNegative) || c.is_true(Predicate::Negative);
+        let known_nonpos =
+            |c: &Facts| c.is_true(Predicate::NonPositive) || c.is_true(Predicate::Positive);
+        let sign = if neg > 0 && children.iter().all(known_nonneg) {
+            Some(neg % 2 == 0)
+        } else if pos > 0 && children.iter().all(known_nonpos) {
+            Some(pos % 2 == 0)
+        } else {
+            None
+        };
+        match sign {
+            // Even number of definite negatives (or positives) over a
+            // nonnegative (nonpositive) rest: the product is nonnegative.
+            Some(true) => {
+                f.set_true(Predicate::NonNegative);
+                f.set_false(Predicate::Negative);
+                if all(Predicate::NonZero) {
+                    f.set_true(Predicate::Positive);
+                    f.set_true(Predicate::NonZero);
+                    f.set_false(Predicate::NonPositive);
+                }
+            }
+            // Odd count: the product is nonpositive, and `Positive` is
+            // definitely false (it may still be zero).
+            Some(false) => {
+                f.set_true(Predicate::NonPositive);
+                f.set_false(Predicate::Positive);
+                if all(Predicate::NonZero) {
+                    f.set_true(Predicate::Negative);
+                    f.set_true(Predicate::NonZero);
+                    f.set_false(Predicate::NonNegative);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1099,8 +1142,12 @@ fn facts_pow(arena: &Arena, exp: ExprId, bf: Facts, ef: Facts) -> Facts {
                 if bf.is_true(Predicate::Real) {
                     f.set_true(Predicate::NonNegative);
                     f.set_true(Predicate::Real);
+                    // An even power of a real value can never be negative,
+                    // even when the base may be complex-adjacent (`-x^2`).
+                    f.set_false(Predicate::Negative);
                     if bf.is_true(Predicate::NonZero) {
                         f.set_true(Predicate::Positive);
+                        f.set_false(Predicate::NonPositive);
                     }
                 }
             } else if bf.is_true(Predicate::Negative) {

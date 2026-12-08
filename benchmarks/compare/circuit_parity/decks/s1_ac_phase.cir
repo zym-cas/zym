@@ -1,0 +1,6 @@
+* Suite 1.1b: non-zero AC magnitude and phase in degrees
+V1 in 0 DC 0 AC 2.0 35
+R1 in out 1k
+C1 out 0 100n
+.ac dec 10 100 10meg
+.end

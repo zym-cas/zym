@@ -1,0 +1,9 @@
+* Suite 2.3: NMOS level-1 Vds sweep through a 1 ohm sense resistor
+.param vd=0
+Vd d 0 DC {vd}
+Rs d di 1
+Vg g 0 0.9
+M1 di g 0 0 NM W=2u L=180n
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05)
+.dc Vd 0 1.8 0.002
+.end

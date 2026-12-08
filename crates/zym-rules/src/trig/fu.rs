@@ -107,7 +107,7 @@ pub(crate) fn call(ctx: &RuleCtx<'_>, kind: FunKind, arg: ExprId) -> ExprId {
     ctx.arena.intern_fun(ctx.region, kind, &[arg])
 }
 
-fn is_negative_expr(arena: &Arena, id: ExprId) -> bool {
+pub(crate) fn is_negative_expr(arena: &Arena, id: ExprId) -> bool {
     match arena.op(id) {
         Op::Int | Op::Rat => arena
             .coeff_of(id)
@@ -122,6 +122,114 @@ fn is_negative_expr(arena: &Arena, id: ExprId) -> bool {
             .unwrap_or(false),
         _ => false,
     }
+}
+
+/// True when `arg` is a sum whose leading simple term has a negative numeric
+/// coefficient.
+///
+/// The "leading" term is the one whose single-symbol body has the
+/// alphabetically smallest name, a deterministic rule independent of the
+/// hash/insertion order of the arena. That makes `sin(y - x)` and
+/// `sin(x - y)` land on the same canonical orientation (`x` is the leading
+/// symbol, so `y - x` flips). Terms whose coefficient is symbolic (`a*x`) have
+/// no provable sign and are ignored.
+pub(crate) fn negative_leading_add(arena: &Arena, arg: ExprId) -> bool {
+    if arena.op(arg) != Op::Add {
+        return false;
+    }
+    let mut best: Option<(&str, bool)> = None;
+    for &term in arena.children_of(arg) {
+        let (negative, body) = match arena.op(term) {
+            Op::Mul => {
+                let ch = arena.children_of(term);
+                if arena.node(term).flags & NodeFlags::HAS_COEFF != 0 && ch.len() >= 2 {
+                    let neg = arena
+                        .coeff_of(ch[0])
+                        .map(|c| arena.coeff_is_negative(region_of(ch[0]), c))
+                        .unwrap_or(false);
+                    let body = if ch.len() == 2 { ch[1] } else { term };
+                    (neg, body)
+                } else {
+                    (false, term)
+                }
+            }
+            _ => (false, term),
+        };
+        if arena.op(body) != Op::Sym {
+            continue;
+        }
+        let name = arena
+            .symbols
+            .name(zym_core::SymbolId(arena.node(body).payload));
+        if best.map(|(current, _)| name < current).unwrap_or(true) {
+            best = Some((name, negative));
+        }
+    }
+    best.map(|(_, negative)| negative).unwrap_or(false)
+}
+
+/// Canonical negation of a trig/hyperbolic argument. A sum is negated
+/// term-by-term so `y - x` becomes the canonical `x - y` instead of the
+/// unexpanded `-1*(y - x)`.
+fn negate_arg(ctx: &RuleCtx<'_>, arg: ExprId) -> ExprId {
+    let arena = ctx.arena;
+    if arena.op(arg) == Op::Add {
+        let terms: Vec<ExprId> = arena
+            .children_of(arg)
+            .iter()
+            .map(|&t| arena.neg(ctx.region, t))
+            .collect();
+        arena.add(ctx.region, &terms)
+    } else {
+        arena.neg(ctx.region, arg)
+    }
+}
+
+/// Odd/even parity of a trig or hyperbolic atom.
+fn parity_of(kind: FunKind) -> Option<bool> {
+    // `Some(true)` = odd (flips sign), `Some(false)` = even (no sign change).
+    match kind {
+        FunKind::Sin
+        | FunKind::Tan
+        | FunKind::Cot
+        | FunKind::Csc
+        | FunKind::Sinh
+        | FunKind::Tanh => Some(true),
+        FunKind::Cos | FunKind::Sec | FunKind::Cosh => Some(false),
+        _ => None,
+    }
+}
+
+/// Sign-canonicalization rule: `f(-u) -> -f(u)` for odd `f` and `f(-u) -> f(u)`
+/// for even `f`, including sum arguments with a negative leading term.
+fn parity_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    let arena = ctx.arena;
+    let kind = arena.fun_kind(id)?;
+    let odd = parity_of(kind)?;
+    let arg = arena.children_of(id).first().copied()?;
+    if !(is_negative_expr(arena, arg) || negative_leading_add(arena, arg)) {
+        return None;
+    }
+    let pos = negate_arg(ctx, arg);
+    let f = call(ctx, kind, pos);
+    Some(if odd { neg(ctx, f) } else { f })
+}
+
+/// Applies [`parity_rule`] bottom-up once. The rewrite is exact, so the result
+/// is accepted unconditionally; it is what lets `sin(x-y) + sin(y-x)` collapse
+/// to zero inside the surrounding canonical `Add`.
+pub(crate) fn parity_canonicalize(arena: &Arena, expr: ExprId) -> ExprId {
+    let feat = arena.meta(expr).feat_mask;
+    // A negative argument is always a `Mul` (`-x`) or an `Add` with a
+    // negative leading term, so a tree with neither cannot change.
+    if feat & (FeatFlags::HAS_ANY_TRIG | FeatFlags::HAS_HYPER) == 0
+        || feat & (FeatFlags::HAS_ADD | FeatFlags::HAS_MUL) == 0
+    {
+        return expr;
+    }
+    let db = RuleDb::new();
+    let mut rw = Rewriter::new(arena, &db);
+    rw.bottom_up(expr, |ctx, id| parity_rule(ctx, id))
 }
 
 /// `pi/2 - x` detector used by the complementary half of `TR3`.
@@ -216,19 +324,16 @@ pub(crate) fn tr2_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
 pub(crate) fn tr3_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
     let arena = ctx.arena;
     let kind = arena.fun_kind(id)?;
+    let odd = parity_of(kind)?;
+    let arg = arena.children_of(id).first().copied()?;
+    if is_negative_expr(arena, arg) || negative_leading_add(arena, arg) {
+        // sin/tan/cot/csc/sinh/tanh are odd; cos/sec/cosh are even.
+        let pos = negate_arg(ctx, arg);
+        let f = call(ctx, kind, pos);
+        return Some(if odd { neg(ctx, f) } else { f });
+    }
     if !kind.is_trig() {
         return None;
-    }
-    let arg = arena.children_of(id).first().copied()?;
-    if is_negative_expr(arena, arg) {
-        // sin/tan/cot/csc are odd, cos/sec are even.
-        let pos = arena.neg(ctx.region, arg);
-        let f = call(ctx, kind, pos);
-        return Some(if matches!(kind, FunKind::Cos | FunKind::Sec) {
-            f
-        } else {
-            neg(ctx, f)
-        });
     }
     if let Some(x) = pi_over_two_minus(arena, arg) {
         let mapped = match kind {
@@ -684,7 +789,13 @@ pub(crate) fn tr10i_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
         } else {
             arena.add(ctx.region, &[a, neg(ctx, b)])
         };
-        let out = call(ctx, FunKind::Cos, arg);
+        let mut out = call(ctx, FunKind::Cos, arg);
+        // `sin a sin b - cos a cos b = -cos(a+b)`: when the `sin*sin` term is
+        // the first (`ss_cc`) and the relative sign is negative, the cosine of
+        // the sum carries an extra minus that the `cc_ss` ordering does not.
+        if ss_cc && rel < 0 {
+            out = neg(ctx, out);
+        }
         return Some(if sign_out < 0 { neg(ctx, out) } else { out });
     }
 
@@ -1397,7 +1508,11 @@ pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
     let ids = &fudb.ids;
     let mut rw = Rewriter::new(arena, &fudb.db);
 
-    let mut rv = rw.run(&leaf(ids.tr1), expr);
+    // Canonicalize odd/even arguments first. `sin(y - x)` becomes
+    // `-sin(x - y)` and the surrounding canonical `Add` then cancels
+    // `sin(x-y) + sin(y-x)` in O(1), before the strategy DAG can expand it.
+    let canonical = parity_canonicalize(arena, expr);
+    let mut rv = rw.run(&leaf(ids.tr1), canonical);
     // One-pass additive trig merge before the strategy DAG: the corpus
     // identities are exact and cheaper than the AC backtracking in RL1/RL2.
 
@@ -1411,6 +1526,17 @@ pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
     // before the strategy tree; run it early so RL2 never expands it first.
     let early14 = rw.run(&leaf(ids.tr14), rv);
     rv = best_first(arena, &[rv, early14]);
+
+    // Angle-addition/product-to-sum (TR10i/TR17-TR21 shapes) before the DAG:
+    // `sin x cos y ± cos x sin y -> sin(x ± y)` and the cosine forms. The
+    // strategy tree used to expand each product first, after which the
+    // two-term matcher could no longer fire reliably.
+    if has(arena, rv, FeatFlags::HAS_ADD) {
+        let combined = rw.run(&leaf(ids.tr10i), rv);
+        if Measure::of(arena, combined) < Measure::of(arena, rv) {
+            rv = parity_canonicalize(arena, combined);
+        }
+    }
 
     if has(arena, rv, TAN_GATE) {
         let rv1 = rw.run(&Strategy::greedy(rl1(ids)), rv);
@@ -1460,9 +1586,11 @@ pub fn fu_with(fudb: &FuDb, arena: &Arena, expr: ExprId) -> ExprId {
 /// Full Fu pipeline on `expr`; the result is promoted to the base region.
 pub fn fu(arena: &Arena, expr: ExprId) -> ExprId {
     // Cheap structural tangent-addition identity first: the generic pipeline
-    // would expand tan into sin/cos and search the RL1/RL2 DAG instead.
+    // would expand tan into sin/cos and search the RL1/RL2 DAG instead. The
+    // parity pass inside `fu_with` canonicalizes ordinary calls once.
     if let Some(value) = tan_addition_fast(arena, expr) {
-        let best = best_first(arena, &[expr, value]);
+        let canonical = parity_canonicalize(arena, value);
+        let best = best_first(arena, &[expr, canonical]);
         return arena.promote_to_base(best);
     }
     let fudb = build_db();

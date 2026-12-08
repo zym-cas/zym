@@ -39,8 +39,11 @@ use crate::dc_nonlinear::NonlinearNetlist;
 use crate::netlist::{NodeId, GND};
 use crate::transient::Waveform;
 
-const BOLTZMANN: f64 = 1.380_649e-23;
-const ELEMENTARY_CHARGE: f64 = 1.602_176_634e-19;
+// SPICE-standard constants.  ngspice (src/include/ngspice/const.h) uses the
+// 2014 CODATA values; matching them exactly keeps `Vt = kT/q` bit-compatible
+// with the reference engine instead of differing by ~3.4e-7 relative.
+const BOLTZMANN: f64 = 1.380_648_52e-23;
+const ELEMENTARY_CHARGE: f64 = 1.602_176_620_8e-19;
 
 /// Parser configuration.
 #[derive(Clone, Debug)]
@@ -817,6 +820,24 @@ impl<'a> Parser<'a> {
         ExprVal::constant(self.net.arena(), value)
     }
 
+    fn ast_abs(&self, a: ExprVal) -> ExprVal {
+        if let Some(v) = a.numeric {
+            if !a.live {
+                return ExprVal::constant(self.net.arena(), v.abs());
+            }
+        }
+        let expr = self
+            .net
+            .arena()
+            .intern_fun(RegionKind::Base, FunKind::Abs, &[a.expr]);
+        ExprVal {
+            expr,
+            numeric: a.numeric.map(f64::abs),
+            live: a.live,
+            sym: None,
+        }
+    }
+
     fn ast_mul(&self, a: ExprVal, b: ExprVal) -> ExprVal {
         a.combine(self.net.arena(), b, b'*')
     }
@@ -1273,7 +1294,9 @@ impl<'a> Parser<'a> {
     ) -> Result<(), SpiceError> {
         let nodes = self.require_nodes(scope, line, tokens, 2)?;
         let is_voltage = name.starts_with('v');
-        let mut dc: Option<f64> = None;
+        // A source's DC value stays symbolic when it names a live `.param`, so
+        // `.dc`/adjoint sweeps can drive it like ngspice's source sweep.
+        let mut dc: Option<ExprVal> = None;
         let mut waveform: Option<(Waveform, Option<crate::netlist::ElemValue>)> = None;
         let mut i = 3usize;
         while i < tokens.len() {
@@ -1281,7 +1304,7 @@ impl<'a> Parser<'a> {
             if lower == "dc" {
                 i += 1;
                 if i < tokens.len() {
-                    dc = Some(self.eval_value(scope, &tokens[i], line)?);
+                    dc = Some(self.build_expr(scope, &tokens[i], line, None)?);
                     i += 1;
                 }
                 continue;
@@ -1314,35 +1337,39 @@ impl<'a> Parser<'a> {
                 // Attribute-style values (`value=...`) set the DC level.
                 if !value.is_empty() {
                     let raw = value.to_string();
-                    dc = Some(self.eval_value(scope, &raw, line)?);
+                    dc = Some(self.build_expr(scope, &raw, line, None)?);
                 }
                 i += 1;
                 continue;
             }
-            dc = Some(self.eval_value(scope, &tokens[i], line)?);
+            dc = Some(self.build_expr(scope, &tokens[i], line, None)?);
             i += 1;
         }
+        // With a transient function present ngspice uses the function's
+        // `t = 0` sample for the operating point and ignores a separate `DC`
+        // keyword; mirror that exactly (an `EXP` lowers to an opaque `Expr`
+        // and supplies its own `V1` sample).
+        let dc_elem = dc.map(|v| v.into_elem());
+        let zero = crate::netlist::ElemValue::Numeric(0.0);
         let index = match (waveform, is_voltage) {
-            (Some((waveform, None)), true) => {
-                self.net.add_vsrc_waveform(nodes[0], nodes[1], waveform)
-            }
-            (Some((waveform, None)), false) => {
-                self.net.add_isrc_waveform(nodes[0], nodes[1], waveform)
-            }
-            (Some((waveform, Some(v0))), true) => self
+            (Some((waveform, wf_zero)), true) => match wf_zero {
+                Some(v0) => self
+                    .net
+                    .add_vsrc_waveform_with_dc(nodes[0], nodes[1], waveform, v0),
+                None => self.net.add_vsrc_waveform(nodes[0], nodes[1], waveform),
+            },
+            (Some((waveform, wf_zero)), false) => match wf_zero {
+                Some(i0) => self
+                    .net
+                    .add_isrc_waveform_with_dc(nodes[0], nodes[1], waveform, i0),
+                None => self.net.add_isrc_waveform(nodes[0], nodes[1], waveform),
+            },
+            (None, true) => self
                 .net
-                .add_vsrc_waveform_with_dc(nodes[0], nodes[1], waveform, v0),
-            (Some((waveform, Some(i0))), false) => self
+                .add_vsrc(nodes[0], nodes[1], dc_elem.unwrap_or(zero)),
+            (None, false) => self
                 .net
-                .add_isrc_waveform_with_dc(nodes[0], nodes[1], waveform, i0),
-            (None, true) => {
-                let value = dc.unwrap_or(0.0);
-                self.net.add_vsrc(nodes[0], nodes[1], value)
-            }
-            (None, false) => {
-                let value = dc.unwrap_or(0.0);
-                self.net.add_isrc(nodes[0], nodes[1], value)
-            }
+                .add_isrc(nodes[0], nodes[1], dc_elem.unwrap_or(zero)),
         };
         self.register_element(scope, name, index);
         Ok(())
@@ -1452,25 +1479,45 @@ impl<'a> Parser<'a> {
                 let tau1 = numeric(self, 3, 1e-9)?.max(1e-30);
                 let td2 = numeric(self, 4, f64::INFINITY)?;
                 let tau2 = numeric(self, 5, 1e-9)?.max(1e-30);
-                // Smooth, overflow-safe lowering:
-                //   w(t; td, tau) = 1 - exp(-softplus((t - td)/tau))
-                // with softplus(x) = ln(1 + capped_exp(x)) >= 0, so `w` is
-                // exactly 0 below the delay, rises as 1 - exp(...) after it,
-                // and stays C-infinity.
+                // Smooth lowering of SPICE's piecewise EXP:
+                //   w(t; td, tau) = 1 - exp(-softplus((t - td)/eps) * eps/tau)
+                // with eps << tau, so `w` matches `1 - exp(-(t-td)/tau)` after
+                // the delay and 0 before it while staying C-infinity.
                 let time = self.net.time_symbol();
                 let time_expr = self.net.arena().intern_sym(RegionKind::Base, time);
                 let arena = self.net.arena();
                 let rk = RegionKind::Base;
                 let real = |v: f64| number_expr(arena, v);
+                // `eps = tau * 1e-9` makes the C-infinity corner width ~1e-9
+                // of the physical time constant, so the sampled waveform
+                // matches SPICE's hard `t <= TD` clamp to far below any
+                // integrator error while the expression stays smooth.
+                //
+                // The softplus below is the overflow-safe, unbounded form
+                //   sp(x) = max(x,0) + ln(1 + exp(min(x,0)))
+                // (the capped `ln(1+exp(x))` would flatten large positive `x`
+                // and freeze the exponential tail).
                 let build_weight = |td: f64, tau: f64| -> ExprId {
-                    let arg = arena.mul(
+                    let eps = (tau * 1e-9).max(1e-30);
+                    let x = arena.mul(
                         rk,
-                        &[arena.add(rk, &[time_expr, real(-td)]), real(1.0 / tau)],
+                        &[arena.add(rk, &[time_expr, real(-td)]), real(1.0 / eps)],
                     );
-                    let cap = capped_exp(arena, arg);
-                    let sp =
-                        arena.intern_fun(rk, FunKind::Log, &[arena.add(rk, &[ExprId::ONE, cap])]);
-                    let e = arena.intern_fun(rk, FunKind::Exp, &[arena.mul(rk, &[real(-1.0), sp])]);
+                    let ax = arena.intern_fun(rk, FunKind::Abs, &[x]);
+                    let half = arena.mul(rk, &[real(0.5), arena.add(rk, &[x, ax])]);
+                    let neg = arena.mul(rk, &[real(0.5), arena.sub(rk, x, ax)]);
+                    let tail = arena.intern_fun(
+                        rk,
+                        FunKind::Log,
+                        &[arena.add(
+                            rk,
+                            &[ExprId::ONE, arena.intern_fun(rk, FunKind::Exp, &[neg])],
+                        )],
+                    );
+                    let sp = arena.add(rk, &[half, tail]);
+                    let scaled = arena.mul(rk, &[real(eps / tau), sp]);
+                    let e =
+                        arena.intern_fun(rk, FunKind::Exp, &[arena.mul(rk, &[real(-1.0), scaled])]);
                     arena.sub(rk, ExprId::ONE, e)
                 };
                 let w1 = build_weight(td1, tau1);
@@ -1490,7 +1537,7 @@ impl<'a> Parser<'a> {
                         expr: value,
                         time_sym: time,
                     },
-                    None,
+                    Some(crate::netlist::ElemValue::Numeric(v1)),
                 ))
             }
             other => Err(SpiceError::UnsupportedElement {
@@ -1943,13 +1990,17 @@ impl<'a> Parser<'a> {
         let vto = self.model_val_alias(&model, &["vto", "vth"], 0.0);
         let lambda = self.model_val(&model, "lambda", 0.0);
         if pmos {
+            // SPICE writes a negative VTO for PMOS while Zym's low-level
+            // builder takes the threshold magnitude in V_sg/V_sd.  `|VTO|`
+            // also keeps the historical positive-VTO Zym decks working.
+            let vth_mag = self.ast_abs(vto);
             self.net
                 .add_pmos_smooth(
                     d,
                     g,
                     s,
                     beta.into_elem(),
-                    vto.into_elem(),
+                    vth_mag.into_elem(),
                     lambda.into_elem(),
                     1e-3,
                 )
@@ -1993,13 +2044,53 @@ impl<'a> Parser<'a> {
             let c = self.ast_mul(cgbo, l_expr);
             self.net.add_capacitor(g, b, c.into_elem());
         }
+        // SPICE's `CBD`/`CBS` are zero-bias bulk-junction capacitances: the
+        // small-signal value follows `C(V) = Cj0 (1 - V/PB)^-MJ`, not a fixed
+        // constant. Model them as charge-conserving junction capacitors so the
+        // DC/AC/transient/adjoint paths all see the same SPICE law.
         let cbd = self.model_val(&model, "cbd", 0.0);
         let cbs = self.model_val(&model, "cbs", 0.0);
+        let pb = self.model_val(&model, "pb", 0.8);
+        let mj = self.model_val(&model, "mj", 0.5);
+        let fc_j = self.model_val(&model, "fc", 0.5);
+        // The bulk junction diode is oriented bulk -> drain/source for an NMOS
+        // (P-body anode) and drain/source -> bulk for a PMOS (P+ anode).  The
+        // orientation matters: reverse bias must *reduce* C(V), and connecting
+        // it the other way makes the varactor law run forward.
+        let ((cbd_p, cbd_n), (cbs_p, cbs_n)) = if pmos {
+            ((d, b), (s, b))
+        } else {
+            ((b, d), (b, s))
+        };
         if self.model_num_or(&model, "cbd", 0.0) > 0.0 {
-            self.net.add_capacitor(d, b, cbd.into_elem());
+            self.net
+                .add_junction_cap(
+                    cbd_p,
+                    cbd_n,
+                    cbd.into_elem(),
+                    pb.into_elem(),
+                    mj.into_elem(),
+                    fc_j.into_elem(),
+                )
+                .map_err(|e| SpiceError::Syntax {
+                    line,
+                    message: e.to_string(),
+                })?;
         }
         if self.model_num_or(&model, "cbs", 0.0) > 0.0 {
-            self.net.add_capacitor(s, b, cbs.into_elem());
+            self.net
+                .add_junction_cap(
+                    cbs_p,
+                    cbs_n,
+                    cbs.into_elem(),
+                    pb.into_elem(),
+                    mj.into_elem(),
+                    fc_j.into_elem(),
+                )
+                .map_err(|e| SpiceError::Syntax {
+                    line,
+                    message: e.to_string(),
+                })?;
         }
         let _ = m_num;
         Ok(())
@@ -2042,10 +2133,7 @@ impl<'a> Parser<'a> {
                 })
             }
         };
-        let (mut c, b, mut e) = (nodes[0], nodes[1], nodes[2]);
-        if pnp {
-            std::mem::swap(&mut c, &mut e);
-        }
+        let (c, b, e) = (nodes[0], nodes[1], nodes[2]);
         let is = self.model_val(&model, "is", 1e-16);
         let bf = self.model_val(&model, "bf", 100.0);
         let br = self.model_val(&model, "br", 1.0);
@@ -2066,7 +2154,7 @@ impl<'a> Parser<'a> {
             .any(|(_, v)| v.numeric.map(|n| n != 0.0).unwrap_or(true));
         if has_charge {
             self.net
-                .add_bjt_with_cap(
+                .add_bjt_with_cap_polarity(
                     c,
                     b,
                     e,
@@ -2083,6 +2171,7 @@ impl<'a> Parser<'a> {
                     tf.into_elem(),
                     tr.into_elem(),
                     crate::netlist::ElemValue::Numeric(0.5),
+                    pnp,
                 )
                 .map_err(|err| SpiceError::Syntax {
                     line,
@@ -2090,7 +2179,7 @@ impl<'a> Parser<'a> {
                 })?;
         } else {
             self.net
-                .add_bjt_ebers_moll(
+                .add_bjt_ebers_moll_polarity(
                     c,
                     b,
                     e,
@@ -2098,6 +2187,7 @@ impl<'a> Parser<'a> {
                     bf.into_elem(),
                     br.into_elem(),
                     vt.into_elem(),
+                    pnp,
                 )
                 .map_err(|err| SpiceError::Syntax {
                     line,
@@ -2721,28 +2811,6 @@ fn scan_voltage_probes(text: &str) -> Vec<(String, String)> {
         i += 1;
     }
     out
-}
-
-/// Overflow-safe `exp` (linear continuation above `x = 40`), matching the
-/// device builder so charge and current share one CSE node.
-fn capped_exp(arena: &Arena, x: ExprId) -> ExprId {
-    let rk = RegionKind::Base;
-    let forty = number_expr(arena, 40.0);
-    let delta = 1e-4;
-    let z = arena.sub(rk, x, forty);
-    let root = arena.intern_fun(
-        rk,
-        FunKind::Sqrt,
-        &[arena.add(
-            rk,
-            &[arena.mul(rk, &[z, z]), number_expr(arena, delta * delta)],
-        )],
-    );
-    let half = number_expr(arena, 0.5);
-    let xc = arena.mul(rk, &[half, arena.sub(rk, arena.add(rk, &[x, forty]), root)]);
-    let pos = arena.sub(rk, x, xc);
-    let e = arena.intern_fun(rk, FunKind::Exp, &[xc]);
-    arena.mul(rk, &[e, arena.add(rk, &[ExprId::ONE, pos])])
 }
 
 /// Constant expression with an exact rational fast path.

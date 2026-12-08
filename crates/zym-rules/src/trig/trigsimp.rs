@@ -976,23 +976,43 @@ fn best_first(arena: &Arena, candidates: &[ExprId]) -> ExprId {
     best
 }
 
-/// Minimum `count_ops`, with the trig-atom count as a tie-break. `simplify`
-/// follows SymPy's `count_ops` objective, so it must not prefer a trig-primary
-/// measure (that would keep `2*exp(x)/(exp(x)+...)` over `2*tanh(x)`).
-fn best_by_ops(arena: &Arena, candidates: &[ExprId]) -> ExprId {
-    let mut best = candidates[0];
-    let mut bm = Measure::of(arena, best);
-    let mut bkey = (bm.ops, bm.trig);
-    for &id in &candidates[1..] {
-        let m = Measure::of(arena, id);
-        let key = (m.ops, m.trig);
-        if key < bkey {
-            best = id;
-            bm = m;
-            bkey = key;
+/// The one canonical simplicity key used by every `simplify` decision.
+///
+/// `count_ops` is primary (SymPy's `simplify` objective), and the trig-atom
+/// count is the tie-break, so `2*exp(x)/(exp(x)+exp(-x)) -> 2*tanh(x)` wins on
+/// ops while a pure trig collapse still wins when the op count is unchanged.
+/// The intermediate candidate picker and the final never-bloat guard share
+/// this comparator, so they cannot disagree about what "simpler" means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SimplifyKey {
+    ops: u16,
+    trig: u16,
+}
+
+impl SimplifyKey {
+    /// Reads the key in `O(1)` from the aggregated node metadata.
+    #[inline(always)]
+    fn of(arena: &Arena, id: ExprId) -> Self {
+        let m = arena.meta(id);
+        Self {
+            ops: m.n_ops,
+            trig: m.n_trig,
         }
     }
-    let _ = bm;
+}
+
+/// Minimum [`SimplifyKey`]; ties keep the earlier candidate (the original
+/// expression is always first, which makes the pipeline deterministic).
+fn best_by_ops(arena: &Arena, candidates: &[ExprId]) -> ExprId {
+    let mut best = candidates[0];
+    let mut best_key = SimplifyKey::of(arena, best);
+    for &id in &candidates[1..] {
+        let key = SimplifyKey::of(arena, id);
+        if key < best_key {
+            best = id;
+            best_key = key;
+        }
+    }
     best
 }
 
@@ -1031,28 +1051,50 @@ pub fn trigsimp(arena: &Arena, expr: ExprId) -> ExprId {
 /// `simplify`: gated multi-pass minimum selection.
 ///
 /// Candidates are computed in one outer [`zym_core::ScratchScope`], compared
-/// with the O(1) [`Measure`] (trig atoms, then `count_ops`), and only the
-/// winner is promoted to the base region at the end. If no candidate is
-/// strictly smaller than the input, the original `ExprId` is returned, so
+/// with the one canonical [`SimplifyKey`] (`count_ops`, then trig atoms), and
+/// only the winner is promoted to the base region at the end. If no candidate
+/// is strictly smaller than the input, the original `ExprId` is returned, so
 /// `simplify` can never inflate an expression.
 ///
 /// Every expensive pass is gated by [`FeatFlags`]: no trig/hyperbolic bit
 /// means no `trigsimp`/`fu`, no log bit means no `logcombine`, no power bit
 /// means no `powsimp`/`powdenest`, and no radical bit means no
 /// `radsimp`/`sqrtdenest`.
+///
+/// Branch cuts are respected: `logcombine` and `powsimp` run with
+/// `force = false`, so `log(x) + log(y)` stays separate (and
+/// `sqrt(x)*sqrt(y)` never merges) unless the positivity is provable.
 pub fn simplify(arena: &Arena, expr: ExprId) -> ExprId {
+    // A leaf is already its own normal form. Returning before entering the
+    // scratch scope keeps the hottest trivial call at O(1).
+    if matches!(arena.op(expr), Op::Zero | Op::Int | Op::Rat | Op::Sym) {
+        return expr;
+    }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let feat = arena.meta(expr).feat_mask;
-    let before = Measure::of(arena, expr);
-    // Cheap Stage-1 cleanup and the monotonic table.
+    let before = SimplifyKey::of(arena, expr);
+    // Cheap Stage-1 cleanup and the monotonic table. The ground pass only has
+    // `Fun`-headed rules and the local pass only handles exp/log/sqrt shapes,
+    // so the O(1) feature mask can skip them outright.
     let pre = crate::engine::simplify_fast(arena, expr);
-    let ground = simplify_ground(arena, pre);
-    let local = simplify_local(arena, ground);
+    let ground = if feat & FeatFlags::HAS_FUN != 0 {
+        simplify_ground(arena, pre)
+    } else {
+        pre
+    };
+    let local = if feat & (FeatFlags::HAS_EXP | FeatFlags::HAS_SQRT | FeatFlags::HAS_LOG) != 0 {
+        simplify_local(arena, ground)
+    } else {
+        ground
+    };
     let mut best = best_by_ops(arena, &[expr, pre, ground, local]);
 
-    // Rational normal form: `cancel`/`rat_normal` remove a common polynomial
-    // factor. Gate them to algebraic expressions; transcendental inputs would
-    // pay for GCD work that cannot fire.
+    // `cancel`/`rat_normal` only change an expression with a denominator, and
+    // every such shape sets `HAS_NON_POS_INT_POW` (negative, fractional, or
+    // symbolic exponent). A rational coefficient without any power
+    // (`(12x + 18)/6` is `1/6 * (12x + 18)`) needs the same normalisation, which
+    // is what `HAS_RAT` marks. Pure polynomials like `(a+b)^12` or
+    // `x^5 + 3*x^2 + 1` skip the GCD work in one cycle.
     let transcendental = FeatFlags::HAS_ANY_TRIG
         | FeatFlags::HAS_HYPER
         | FeatFlags::HAS_EXP
@@ -1060,23 +1102,49 @@ pub fn simplify(arena: &Arena, expr: ExprId) -> ExprId {
         | FeatFlags::HAS_SPECIAL
         | FeatFlags::HAS_EXT
         | FeatFlags::HAS_CUSTOM_FUN;
-    if feat & transcendental == 0 && feat & FeatFlags::HAS_POW != 0 {
+    let algebraic = feat & transcendental == 0;
+    let rational_shape = feat & (FeatFlags::HAS_NON_POS_INT_POW | FeatFlags::HAS_RAT) != 0;
+    if algebraic && rational_shape {
         let normalized = crate::algebra::rat_normal(arena, expr);
         let canceled = crate::algebra::cancel(arena, expr);
         best = best_by_ops(arena, &[best, normalized, canceled]);
+    } else if feat & FeatFlags::HAS_NON_POS_INT_POW != 0 {
+        // A transcendental quotient never becomes a polynomial, so the exact
+        // `cancel`/`rat_normal` stages cannot run. Its numeric content can
+        // still cancel term-wise, which is a single structural scan:
+        // `(2*sin(x) + 4*cos(x))/(6*sin(x) + 2)` -> `(sin(x) + 2*cos(x))/(3*sin(x) + 1)`.
+        let reduced = crate::algebra::cancel_numeric_content(arena, expr);
+        best = best_by_ops(arena, &[best, reduced]);
+    }
+
+    // A sum of fractions with a shared algebraic denominator: collect it and
+    // cancel the common factor. The unified key accepts it only when it is
+    // strictly smaller, so `1/x + 1/y` keeps its flat form.
+    if arena.op(expr) == Op::Add
+        && feat & FeatFlags::HAS_NON_POS_INT_POW != 0
+        && algebraic
+        && arena.meta(expr).n_ops <= 256
+    {
+        let collected = crate::algebra::together(arena, expr);
+        let canceled = crate::algebra::cancel(arena, collected);
+        best = best_by_ops(arena, &[best, collected, canceled]);
     }
 
     // Same-base power folding: `2^x/2^(x+1) -> 1/2` needs `powdenest` before
     // `powsimp` so the reciprocal power is exposed as a single exponent.
+    // `force = false` keeps the exponent-matching merge (for example
+    // `sqrt(x)*sqrt(y)`) behind a positivity/integer guard.
     if feat & FeatFlags::HAS_POW != 0 {
         let denested = crate::simp_extra::powdenest(arena, expr, Assumptions::NONE, false);
-        let combined = crate::simp_extra::powsimp(arena, denested, Assumptions::NONE, true);
+        let combined = crate::simp_extra::powsimp(arena, denested, Assumptions::NONE, false);
         best = best_by_ops(arena, &[best, combined]);
     }
 
-    // Logarithm combination only when a log atom is present.
+    // Logarithm combination only when a log atom is present. `force = false`
+    // keeps `log(x) + log(y)` separate unless both arguments are provably
+    // positive; numeric constants and assumed-positive symbols still combine.
     if feat & FeatFlags::HAS_LOG != 0 {
-        let combined = crate::simp_extra::logcombine(arena, expr, Assumptions::NONE, true);
+        let combined = crate::simp_extra::logcombine(arena, expr, Assumptions::NONE, false);
         best = best_by_ops(arena, &[best, combined]);
     }
 
@@ -1095,18 +1163,32 @@ pub fn simplify(arena: &Arena, expr: ExprId) -> ExprId {
     }
 
     // Trig/hyperbolic passes only when the corresponding bits are present.
+    // When `trigsimp` has already removed every trig/hyperbolic atom, Fu has
+    // nothing left to match and is skipped in one cycle.
     if feat & (FeatFlags::HAS_ANY_TRIG | FeatFlags::HAS_HYPER) != 0 {
         let trig = trigsimp(arena, best);
-        let fu_out = super::fu::fu(arena, best);
-        best = best_by_ops(arena, &[best, trig, fu_out]);
+        best = best_by_ops(arena, &[best, trig]);
+        let cur_feat = arena.meta(best).feat_mask;
+        if cur_feat & (FeatFlags::HAS_ANY_TRIG | FeatFlags::HAS_HYPER) != 0 {
+            let fu_out = super::fu::fu(arena, best);
+            best = best_by_ops(arena, &[best, fu_out]);
+        }
     }
 
-    // Cheap zero-inflation post-pass over the current winner.
-    let post = crate::engine::simplify_fast(arena, best);
-    best = best_by_ops(arena, &[best, post]);
+    // Cheap zero-inflation post-pass over the current winner. When no gated
+    // pass changed anything there is nothing for it to settle, so skip it.
+    if best != expr {
+        let post = crate::engine::simplify_fast(arena, best);
+        best = best_by_ops(arena, &[best, post]);
+    }
 
-    let after = Measure::of(arena, best);
-    let out = if after < before { best } else { expr };
+    // Same comparator as every intermediate decision: the original wins
+    // unless the candidate is strictly simpler.
+    let out = if SimplifyKey::of(arena, best) < before {
+        best
+    } else {
+        expr
+    };
     arena.promote_to_base(out)
 }
 

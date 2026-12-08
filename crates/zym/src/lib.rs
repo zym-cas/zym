@@ -119,6 +119,8 @@ pub use zym_circuit::{
     AdaptiveBatchResult, AdaptiveTransientResult, CornerScale, InitialCondition,
     NonlinearTransientPlan, TransientBatchResult, TransientConfig, TransientMethod, Waveform,
 };
+/// Compiled O(1) coupled DC→AC total-derivative adjoint (bias + bandwidth).
+pub use zym_circuit::{BodeLossKind, CoupledDcAcAdjointPlan};
 /// Compiled nonlinear DC / PVT Newton engine and DC -> AC linearization.
 pub use zym_circuit::{
     DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,

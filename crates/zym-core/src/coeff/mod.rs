@@ -498,6 +498,47 @@ impl Coeff8 {
         Some(Self::demote(BigVal::from_integer(gi), big))
     }
 
+    /// Greatest common divisor of two *rational* values,
+    /// `gcd(n1, n2) / lcm(d1, d2)`.
+    ///
+    /// This is the divisor a rational coeffient vector's content is built
+    /// from: `gcd(1, 1/2) == 1/2`, so `x + y/2` has content `1/2` and scales
+    /// by `2` to clear its denominators while keeping the integer content.
+    /// Always defined (both operands are finite), never divides by zero.
+    #[inline]
+    pub fn content_gcd(self, rhs: Self, big: &BigArena) -> Self {
+        if let (Some(a), Some(b)) = (self.as_small_int(), rhs.as_small_int()) {
+            // 62-bit operands: |a| and |b| are exact in u64.
+            let g = gcd_u64(a.unsigned_abs(), b.unsigned_abs());
+            return Self::from_i128(g as i128, big);
+        }
+        if !self.is_big() && !rhs.is_big() {
+            let (n1, d1) = self.rational_parts();
+            let (n2, d2) = rhs.rational_parts();
+            // Small rationals: `d1 * d2` fits i128, so the lcm never overflows
+            // before `from_rat_i128` reduces it.
+            let gn = gcd_u128(n1.unsigned_abs(), n2.unsigned_abs());
+            let gd = gcd_u128(d1 as u128, d2 as u128);
+            let lcm = (d1 / gd as i128) * d2;
+            return Self::from_rat_i128(gn as i128, lcm, big).unwrap_or(Self::ONE);
+        }
+        let BigVal { num: an, den: ad } = self.to_bigval(big);
+        let BigVal { num: bn, den: bd } = rhs.to_bigval(big);
+        let gn: Integer = Integer::from(an.unsigned_abs_ref().gcd(bn.unsigned_abs_ref()));
+        let gd: Integer = Integer::from(ad.unsigned_abs_ref().gcd(bd.unsigned_abs_ref()));
+        let lcm = (ad / gd) * bd;
+        match BigVal::from_parts(gn, lcm) {
+            Some(v) => Self::demote(v, big),
+            None => Self::ONE,
+        }
+    }
+
+    /// Exact reciprocal `1 / self`; `None` only for zero.
+    #[inline]
+    pub fn recip(self, big: &BigArena) -> Option<Self> {
+        Self::ONE.div(self, big)
+    }
+
     pub fn to_integer(self, big: &BigArena) -> Option<Integer> {
         match self.as_small_int() {
             Some(v) => Some(Integer::from(v)),
@@ -650,6 +691,32 @@ pub fn reduce_i64_mod(v: i64, m: u64) -> u64 {
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
+}
+
+/// Stein binary GCD of two `u64` magnitudes (`gcd(0, b) == b`).
+///
+/// This is the tightest form of the content scan: no division, no allocation.
+/// Callers fold it over a coefficient vector and abort as soon as it reaches
+/// one, which is the coprime case.
+pub fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     if a == 0 {
         return b;
     }

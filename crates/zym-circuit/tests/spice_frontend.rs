@@ -627,7 +627,7 @@ D1 out 0 D1N4148
 ";
 
 /// `k*T/q` at the parser default temperature (300.15 K).
-const CLIPPER_VT: f64 = 0.025_864_925_786_328_753;
+const CLIPPER_VT: f64 = 0.025_864_917_007_157_463;
 
 fn clipper_manual() -> NonlinearNetlist {
     let mut net = NonlinearNetlist::new();
@@ -955,4 +955,322 @@ Q1 c b 0 qnpn
     for (k, (a, b)) in pvals.iter().zip(mvals.iter()).enumerate() {
         assert!((a - b).abs() < 1e-12, "step {k}: {a} vs {b}");
     }
+}
+
+// ----------------------------------------------------------------------
+// Batch C10: SPICE convention regressions verified against ngspice-47
+// ----------------------------------------------------------------------
+
+/// `k*T/q` at 300.15 K using ngspice's `const.h` CODATA values.
+const SPICE_VT_300_15: f64 = 0.025_864_917_007_157_463;
+
+fn solve_op(circuit: &zym_circuit::spice::SpiceCircuit, params: &[f64]) -> Vec<f64> {
+    let plan = NonlinearDcPlan::compile(&circuit.netlist).expect("dc plan");
+    let cfg = DcSolveConfig {
+        gmin: 0.0,
+        ..Default::default()
+    };
+    plan.solve_single(params, &cfg, SimdMode::Off)
+        .expect("dc solve")
+}
+
+fn node_voltage(circuit: &zym_circuit::spice::SpiceCircuit, sol: &[f64], name: &str) -> f64 {
+    let node = circuit.node_id(name).expect("node");
+    sol[node.0 as usize - 1]
+}
+
+#[test]
+fn current_source_polarity_matches_spice() {
+    // SPICE drives positive current from N+ to N- through the source, so
+    // `I1 0 n 1m` injects 1 mA into n and gives +1 V across 1 kOhm.
+    let deck = "\
+* isrc polarity
+I1 0 n DC 1m
+R1 n 0 1k
+.op
+.end
+";
+    let circuit = parse(deck);
+    let sol = solve_op(&circuit, &[]);
+    let vn = node_voltage(&circuit, &sol, "n");
+    assert!((vn - 1.0).abs() < 1e-9, "v(n) = {vn}");
+}
+
+#[test]
+fn thermal_voltage_uses_ngspice_constants() {
+    // Diode + resistor: V_out obeys Id = (1 - V_out)/R and
+    // V_out = N*Vt*ln(Id/IS + 1) with the exact SPICE Vt.
+    let deck = "\
+* vt
+V1 in 0 1
+R1 in out 1k
+D1 out 0 DM
+.model DM D(IS=1e-14 N=1.752)
+.op
+.end
+";
+    let circuit = parse(deck);
+    let plan = NonlinearDcPlan::compile(&circuit.netlist).expect("dc plan");
+    let cfg = DcSolveConfig {
+        abs_tol_v: 1e-15,
+        rel_tol_v: 1e-14,
+        abs_tol_i: 1e-18,
+        gmin: 0.0,
+        ..Default::default()
+    };
+    let sol = plan
+        .solve_single(&[], &cfg, SimdMode::Off)
+        .expect("dc solve");
+    let vout = node_voltage(&circuit, &sol, "out");
+    let current = (1.0 - vout) / 1000.0;
+    let expected = 1.752 * SPICE_VT_300_15 * (current / 1e-14 + 1.0).ln();
+    assert!(
+        (vout - expected).abs() < 1e-12,
+        "v(out) = {vout:.17e}, expected {expected:.17e}"
+    );
+}
+
+#[test]
+fn pmos_vto_negative_is_threshold_magnitude() {
+    // SPICE writes VTO = -0.45 for a PMOS; the smooth model must use |VTO|.
+    let deck = "\
+* pmos vto sign
+VDD s 0 1.8
+Vg g 0 0.9
+Vd d 0 0
+Rs d di 1
+M1 di g s s PM W=4u L=180n
+.model PM PMOS(VTO=-0.45 KP=100u LAMBDA=0.05)
+.op
+.end
+";
+    let circuit = parse(deck);
+    let sol = solve_op(&circuit, &[]);
+    let vdi = node_voltage(&circuit, &sol, "di");
+    let beta = 100e-6 * 4e-6 / 180e-9;
+    let vov = 0.9 - 0.45;
+    let expected = 0.5 * beta * vov * vov * (1.0 + 0.05 * 1.8);
+    assert!(
+        (vdi - expected).abs() < 1e-5 * expected,
+        "Id = {vdi:e} A, expected {expected:e} A"
+    );
+}
+
+#[test]
+fn pnp_polarity_uses_veb_and_emitter_to_collector_current() {
+    let deck = "\
+* pnp polarity
+VEE e 0 5
+Vb b 0 4.35
+Q1 c b e QP
+Rc c 0 2k
+.model QP PNP(IS=1e-14 BF=100 BR=2 NF=1.0)
+.op
+.end
+";
+    let circuit = parse(deck);
+    let sol = solve_op(&circuit, &[]);
+    let vc = node_voltage(&circuit, &sol, "c");
+    // Veb = 0.65 V, Vcb ~ -2.7 V: forward Ebers-Moll with a cold reverse diode.
+    let ifwd = 1e-14 * (0.65 / SPICE_VT_300_15).exp_m1();
+    let irev = 1e-14 * ((-2.7 / SPICE_VT_300_15).exp() - 1.0);
+    let ic = ifwd - irev * 1.5; // 1 + 1/BR with BR = 2
+    let expected = ic * 2000.0;
+    assert!(
+        (vc - expected).abs() < 1e-6 * expected.abs(),
+        "v(c) = {vc:.12e}, expected {expected:.12e}"
+    );
+}
+
+#[test]
+fn sin_holds_vo_plus_va_sin_phase_before_the_delay() {
+    let deck = "\
+* sine delay convention
+V1 n 0 SIN(0.1 0.8 5meg 20n 2e6 30)
+R1 n 0 1k
+.tran 1n 25n
+.end
+";
+    let circuit = parse(deck);
+    let plan = NonlinearTransientPlan::compile(&circuit.netlist, TransientConfig::default())
+        .expect("tran plan");
+    let probe = circuit.node_id("n").expect("n").0 as usize - 1;
+    let (values, stats) = plan
+        .solve_fixed_step(&[], 1, None, 25e-9, 25, &[probe], SimdMode::Off)
+        .expect("tran");
+    assert_eq!(stats.failed, 0, "{stats:?}");
+    for step in 0..=19 {
+        assert!(
+            (values[step] - 0.5).abs() < 1e-12,
+            "t < TD step {step}: {}",
+            values[step]
+        );
+    }
+    let expected = 0.1
+        + 0.8
+            * (-(2e6 * 5e-9_f64)).exp()
+            * (std::f64::consts::TAU * 5e6 * 5e-9 + 30f64.to_radians()).sin();
+    assert!(
+        (values[25] - expected).abs() < 1e-9,
+        "t = 25ns: {} vs {expected}",
+        values[25]
+    );
+}
+
+#[test]
+fn exp_piecewise_matches_spice_and_dc_is_v1() {
+    let deck = "\
+* exp convention
+V1 n 0 EXP(0.2 1.2 15n 4n 50n 9n)
+R1 n 0 1k
+.op
+.tran 1n 100n
+.end
+";
+    let circuit = parse(deck);
+    // The operating point uses the waveform's t=0 sample V1.
+    let dc = solve_op(&circuit, &[]);
+    let v0 = node_voltage(&circuit, &dc, "n");
+    assert!((v0 - 0.2).abs() < 1e-12, "op v(n) = {v0}");
+    let plan = NonlinearTransientPlan::compile(&circuit.netlist, TransientConfig::default())
+        .expect("tran plan");
+    let probe = circuit.node_id("n").expect("n").0 as usize - 1;
+    let (values, stats) = plan
+        .solve_fixed_step(&[], 1, None, 100e-9, 100, &[probe], SimdMode::Off)
+        .expect("tran");
+    assert_eq!(stats.failed, 0, "{stats:?}");
+    for step in 0..=14 {
+        assert!(
+            (values[step] - 0.2).abs() < 1e-12,
+            "pre-delay {step}: {}",
+            values[step]
+        );
+    }
+    let at20 = 0.2 + (1.0 - (-5e-9_f64 / 4e-9).exp());
+    assert!(
+        (values[20] - at20).abs() < 1e-9,
+        "20ns: {} vs {at20}",
+        values[20]
+    );
+    let at60 =
+        0.2 + (1.0 - (-45e-9_f64 / 4e-9).exp()) + (0.2 - 1.2) * (1.0 - (-10e-9_f64 / 9e-9).exp());
+    assert!(
+        (values[60] - at60).abs() < 1e-9,
+        "60ns: {} vs {at60}",
+        values[60]
+    );
+}
+
+#[test]
+fn mos_bulk_junction_cap_uses_reverse_bias_orientation() {
+    // NMOS drain at +1.8 V, bulk at 0: the bulk-drain junction is reverse
+    // biased, so Cbd = CBD (1 + 1.8/PB)^-MJ, smaller than CBD (an inverted
+    // stamp would run the varactor law forward and give a much larger C).
+    let deck = "\
+* mos cbd orientation
+Vd d 0 DC 1.8 AC 1
+Vg g 0 0
+Rs d di 1
+M1 di g 0 0 NM W=2u L=180n
+.model NM NMOS(VTO=0.45 KP=200u CBD=0.5p CBS=0.25p PB=0.8 MJ=0.5 FC=0.5)
+.ac lin 1 1meg 1meg
+.end
+";
+    let circuit = parse(deck);
+    let plan = NonlinearDcPlan::compile(&circuit.netlist).expect("dc plan");
+    let sol = plan
+        .solve_single(&[], &DcSolveConfig::default(), SimdMode::Off)
+        .expect("dc");
+    let di = circuit.node_id("di").expect("di");
+    let ac = plan
+        .linearize_ac_plan(&sol, &[], AcPlanConfig::new(di, GND))
+        .expect("ac plan");
+    let omega = std::f64::consts::TAU * 1e6;
+    let h = ac.solve_omega(omega).expect("solve");
+    // Y = (1 - H)/H = 1/H - 1; Im(1/H) = -H_im/|H|^2.
+    let den = h[0] * h[0] + h[1] * h[1];
+    let y_im = -h[1] / den;
+    let c = y_im / omega;
+    let expected = 0.5e-12 * (1.0 + 1.8 / 0.8f64).powf(-0.5);
+    assert!(
+        (c - expected).abs() < 1e-6 * expected,
+        "Cbd = {c:e} F, expected {expected:e} F"
+    );
+}
+
+#[test]
+fn mos_overlap_caps_scale_with_w_and_l() {
+    let deck = "\
+* mos overlap scaling
+Vd d 0 0
+Vg g 0 0
+M1 d g 0 0 NM W=2u L=180n
+.model NM NMOS(VTO=0.45 KP=200u CGSO=1u CGDO=2u CGBO=0.5u)
+.end
+";
+    let circuit = parse(deck);
+    let values = element_values(&circuit);
+    let expected = [2e-12, 4e-12, 0.5e-6 * 180e-9];
+    for want in expected {
+        assert!(
+            values
+                .iter()
+                .any(|v| (v - want).abs() <= 1e-18 + 1e-12 * want),
+            "missing capacitor {want:e} in {values:?}"
+        );
+    }
+}
+
+#[test]
+fn source_dc_value_can_be_a_symbolic_parameter() {
+    let deck = "\
+* symbolic source dc
+.param vb=1
+V1 in 0 DC {vb}
+R1 in out 1k
+D1 out 0 DM
+.model DM D(IS=1e-14 N=1.752)
+.op
+.end
+";
+    let config = SpiceParseConfig {
+        symbolic_params: vec!["vb".into()],
+        ..Default::default()
+    };
+    let circuit = parse_spice(deck, &config).expect("parse");
+    let plan = NonlinearDcPlan::compile(&circuit.netlist).expect("plan");
+    let index = plan
+        .param_names()
+        .iter()
+        .position(|n| n == "vb")
+        .expect("vb");
+    let mut p = vec![0.0; plan.param_count()];
+    p[index] = 1.0;
+    let sol1 = plan
+        .solve_single(&p, &DcSolveConfig::default(), SimdMode::Off)
+        .expect("solve 1");
+    p[index] = 2.0;
+    let sol2 = plan
+        .solve_single(&p, &DcSolveConfig::default(), SimdMode::Off)
+        .expect("solve 2");
+    let vin = circuit.node_id("in").expect("in").0 as usize - 1;
+    assert!((sol1[vin] - 1.0).abs() < 1e-12);
+    assert!((sol2[vin] - 2.0).abs() < 1e-12);
+}
+
+#[test]
+fn explicit_dc_is_ignored_when_a_transient_function_is_present() {
+    // ngspice-47 uses the function's t=0 sample for the operating point and
+    // ignores the separate `DC` keyword.
+    let deck = "\
+* dc plus function
+V1 n 0 DC 0.9 SIN(0 0.1 1meg)
+R1 n 0 1k
+.op
+.end
+";
+    let circuit = parse(deck);
+    let sol = solve_op(&circuit, &[]);
+    let vn = node_voltage(&circuit, &sol, "n");
+    assert!(vn.abs() < 1e-12, "op v(n) = {vn}");
 }

@@ -1,0 +1,12 @@
+* Suite 1.2: F (CCCS) + H (CCVS) current-controlled network
+V1 in 0 DC 1 AC 1
+Vsense in s 0
+R1 s out 2k
+R2 out 0 1k
+F1 f 0 Vsense 5
+Rf f 0 1k
+H1 h 0 Vsense 2k
+Rh h 0 2k
+.op
+.ac dec 10 10 10meg
+.end

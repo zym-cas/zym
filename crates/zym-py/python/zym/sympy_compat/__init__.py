@@ -505,6 +505,10 @@ def expand_log(expr: _Any, force: bool = False) -> _Any:
     return _apply(expr, "expand_log", force)
 
 
+def expand_trig(expr: _Any) -> _Any:
+    return _apply(expr, "expand_trig")
+
+
 def nsimplify(expr: _Any, tol: float = 1e-10) -> _Any:
     return _apply(expr, "nsimplify", tol)
 
@@ -1532,6 +1536,7 @@ __all__ = [
     "expand",
     "expand_log",
     "expand_parallel",
+    "expand_trig",
     "eye",
     "factor",
     "factor_list",

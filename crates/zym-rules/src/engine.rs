@@ -737,6 +737,22 @@ pub fn fold_ground_exact(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
                         return complex_expr(ctx, root);
                     }
                 }
+                // sqrt(-k^2) = k*I for a positive exact square: align the
+                // `Fun(Sqrt, ...)` leaf with `Pow(-1, 1/2) -> I`, so
+                // sqrt(-1) -> I, sqrt(-4) -> 2*I and sqrt(-9/4) -> (3/2)*I.
+                // Non-square negative radicands stay in the real-domain path.
+                if let Some((n, d)) = expr_rational(arena, args[0]) {
+                    if n < 0 {
+                        if let Some((root_n, root_d)) = exact_sqrt_rational(-n, d) {
+                            let i = arena.const_in_region(ctx.region, ConstId::I);
+                            if (root_n, root_d) == (1, 1) {
+                                return Some(i);
+                            }
+                            let coeff = exact_rat(ctx, root_n, root_d)?;
+                            return Some(arena.mul(ctx.region, &[coeff, i]));
+                        }
+                    }
+                }
             }
             ground_table(ctx, id)
         }

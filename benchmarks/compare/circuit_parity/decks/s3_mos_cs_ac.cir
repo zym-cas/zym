@@ -1,0 +1,8 @@
+* Suite 3.3: MOSFET common-source AC with CGSO/CGDO/CBD/CBS
+Vg g 0 DC 0.9 AC 1
+VDD vdd 0 1.8
+Rd vdd d 2k
+M1 d g 0 0 NM W=2u L=180n
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05 CGSO=1u CGDO=1u CGBO=0 CBD=0.5p CBS=0.5p)
+.ac dec 10 1k 1g
+.end

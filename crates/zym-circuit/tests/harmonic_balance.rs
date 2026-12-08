@@ -619,10 +619,11 @@ fn solvers_and_simd_backends_agree_over_lockstep_corner_counts() {
 }
 
 #[test]
-fn cold_rescue_recovers_hard_corners_on_every_backend() {
-    // `n Vt` at the thermal voltage: plain Newton walks the junction overdrive
-    // down by `n Vt` per iteration, so every drive above ~1.5 V exhausts the
-    // lockstep budget and is recovered by the cold RF-drive stepping.
+fn damped_newton_converges_hard_drives() {
+    // The direction-preserving damping walks the junction overdrive down along
+    // the exact Newton direction, so every drive `0.5 .. 20 V` converges inside
+    // the lockstep budget. C9 needed the cold scalar rescue for 2 V, 3 V and
+    // 12 V; the damped lockstep now solves them directly, with no cold restart.
     let (net, probe) = clipper(VT, 0.5e-9);
     let h = 7;
     let amps = &CLIPPER_AMPS[..8];
@@ -632,13 +633,6 @@ fn cold_rescue_recovers_hard_corners_on_every_backend() {
             let plan = plan(&net, F0, h, HbLinearSolver::DirectSparse, SimdMode::Off);
             let (x, r) = plan.solve_batch(&[amp], 1).expect("reference solve");
             assert_eq!(r.converged, 1, "{r:?}");
-            // Which drives exhaust the lockstep budget is a property of the
-            // junction walk, not of the drive itself.
-            assert_eq!(
-                r.fallback_cases,
-                usize::from(matches!(amp, 2.0 | 3.0 | 12.0)),
-                "drive {amp} V: {r:?}"
-            );
             x
         })
         .collect();
@@ -650,29 +644,330 @@ fn cold_rescue_recovers_hard_corners_on_every_backend() {
             let plan = plan(&net, F0, h, solver, mode);
             let (x, r) = plan.solve_batch(amps, amps.len()).expect("batch solve");
             assert_eq!(r.converged, amps.len(), "{solver:?} {mode:?}: {r:?}");
-            assert!(r.fallback_cases >= 3, "{solver:?} {mode:?}: {r:?}");
+            assert!(
+                r.fallback_cases <= 3,
+                "{solver:?} {mode:?}: the damped Newton handed too many corners over: {r:?}"
+            );
             let row = plan.solution_len();
             for lane in 0..amps.len() {
                 let gap = spectrum_gap(&x[lane * row..(lane + 1) * row], &reference[lane]);
                 assert!(
                     gap < 1e-10,
-                    "{solver:?} {mode:?}: rescued corner {lane} differs by {gap:e}"
+                    "{solver:?} {mode:?}: corner {lane} differs by {gap:e}"
                 );
             }
-            // A disabled rescue reports the hard corners as failures instead.
+            let _ = probe;
+        }
+    }
+}
+
+#[test]
+fn batched_continuation_rescues_a_starved_lockstep() {
+    // Starving the lockstep budget (`max_iters` below what the drive needs)
+    // forces every hard corner into the rescue, which is exactly the path the
+    // 1,000-corner clipper used to take for 535 of its corners. On the vector
+    // backends that is the batched `W`-wide RF source-stepping walk; on the
+    // scalar backend it is the original scalar ladder. Both must land on the
+    // same spectrum as the cold reference solve.
+    let (net, _probe) = clipper(VT, 0.5e-9);
+    let h = 7;
+    let amps = &CLIPPER_AMPS[..8];
+    let reference: Vec<Vec<f64>> = amps
+        .iter()
+        .map(|&amp| {
+            let plan = plan(&net, F0, h, HbLinearSolver::DirectSparse, SimdMode::Off);
+            let (x, _) = plan.solve_batch(&[amp], 1).expect("reference solve");
+            x
+        })
+        .collect();
+    for solver in SOLVERS {
+        for mode in MODES {
+            if !available(mode) {
+                continue;
+            }
+            let lanes = plan(&net, F0, h, solver, mode).lanes();
             let mut config = HbConfig::new(F0, h)
                 .with_linear_solver(solver)
                 .with_simd(mode);
-            config.enable_continuation = false;
-            let bare = HarmonicBalancePlan::compile(&net, &config).expect("plan");
-            let (_, bare) = bare.solve_batch(amps, amps.len()).expect("batch solve");
+            // The batched continuation runs its own stage budget
+            // (`STAGE_ITERS`), so three fast-path iterations are enough to
+            // starve it; the scalar ladder shares `max_iters`, so it gets a
+            // little more room per stage.
+            config.max_iters = if lanes > 1 { 3 } else { 8 };
+            let plan = HarmonicBalancePlan::compile(&net, &config).expect("plan");
+            let cases = amps.len();
+            let (x, r) = plan.solve_batch(amps, cases).expect("batch solve");
+            assert_eq!(r.converged, cases, "{solver:?} {mode:?}: {r:?}");
+            let row = plan.solution_len();
+            for lane in 0..cases {
+                let gap = spectrum_gap(&x[lane * row..(lane + 1) * row], &reference[lane]);
+                assert!(
+                    gap < 1e-10,
+                    "{solver:?} {mode:?}: rescued corner {lane} differs by {gap:e}"
+                );
+                if amps[lane] >= 2.0 {
+                    assert!(
+                        r.iterations[lane] > config.max_iters,
+                        "{solver:?} {mode:?}: corner {lane} converged without the rescue: {r:?}"
+                    );
+                }
+            }
+            // A disabled rescue reports the starved corners as failures.
+            let mut bare_config = config.clone();
+            bare_config.enable_continuation = false;
+            let bare = HarmonicBalancePlan::compile(&net, &bare_config).expect("plan");
+            let (_, bare) = bare.solve_batch(amps, cases).expect("batch solve");
             assert!(
                 bare.failed >= 1 && bare.fallback_cases == 0,
                 "{solver:?} {mode:?}: {bare:?}"
             );
-            let _ = probe;
         }
     }
+}
+
+// ----------------------------------------------------------------------
+// 1,000-corner RF clipper: convergence and adjoint parity
+// ----------------------------------------------------------------------
+
+/// The bench clipper: series `R`, a diode with the full depletion + diffusion
+/// charge, a shunt `C` and a symbolic-amplitude sine with a symbolic offset.
+/// All ten device parameters are corner parameters.
+fn parametric_clipper() -> (NonlinearNetlist, usize, Vec<String>) {
+    use zym_core::{ExprId, RegionKind};
+    let mut net = NonlinearNetlist::new();
+    let vin = net.node("vin");
+    let out = net.node("out");
+    let sym = |net: &mut NonlinearNetlist, name: &str| -> ExprId {
+        let sym = net.param(name);
+        net.arena().intern_sym(RegionKind::Base, sym)
+    };
+    let voff = sym(&mut net, "voff");
+    let amp = sym(&mut net, "amp");
+    net.add_vsrc_sine_expr(vin, GND, voff, amp, F0);
+    let r = net.param("r");
+    net.add_resistor(vin, out, r);
+    let is = net.param("is");
+    let nvt = net.param("nvt");
+    let cjo = net.param("cjo");
+    let vj = net.param("vj");
+    let m = net.param("m");
+    let tt = net.param("tt");
+    net.add_diode_with_cap(out, GND, is, nvt, cjo, vj, m, 0.5, tt)
+        .expect("diode");
+    let c = net.param("c");
+    net.add_capacitor(out, GND, c);
+    let names = net.param_names().to_vec();
+    (net, out.0 as usize - 1, names)
+}
+
+/// `cases` corner rows ramping `Pin = amp = 0.5 .. 8 V` with the bench's
+/// saturation-current / transit-time / junction-capacitance wobble.
+fn pin_corners(plan: &HarmonicBalancePlan, cases: usize) -> Vec<f64> {
+    let names = plan.param_names().to_vec();
+    let mut out = Vec::with_capacity(cases * names.len());
+    for case in 0..cases {
+        let t = case as f64 / cases as f64;
+        let wobble = 1.0 + 0.2 * ((case * 37) % 17) as f64 / 17.0 - 0.1;
+        for name in &names {
+            out.push(match name.as_str() {
+                "amp" => 0.5 + 7.5 * t,
+                "voff" => -0.1 + 0.2 * t,
+                "r" => 50.0,
+                "is" => 1.0e-12 * wobble,
+                "nvt" => 2.0 * VT,
+                "cjo" => 1.0e-12 * wobble,
+                "vj" => 0.7,
+                "m" => 0.35,
+                "tt" => 0.5e-9 * wobble,
+                "c" => 1.0e-9,
+                other => panic!("unexpected clipper parameter '{other}'"),
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn thousand_corner_clipper_converges_on_every_backend() {
+    let (net, probe, names) = parametric_clipper();
+    let h = 15;
+    let cases = 1000usize;
+    let reference = plan(&net, F0, h, HbLinearSolver::DirectSparse, SimdMode::Off);
+    assert_eq!(reference.param_count(), names.len());
+    let corners = pin_corners(&reference, cases);
+    let pin = names.iter().position(|n| n == "amp").expect("amp");
+    let n_params = names.len();
+    let row = reference.solution_len();
+    // The hardest corner is the top of the `Pin` ramp (0.5 .. 8 V), and an
+    // explicit 8 V row is solved on every backend below.
+    let hardest = cases - 1;
+    assert!(
+        (corners[hardest * n_params + pin] - (0.5 + 7.5 * (cases - 1) as f64 / cases as f64)).abs()
+            < 1e-12
+    );
+    let hardest_params = corners[hardest * n_params..(hardest + 1) * n_params].to_vec();
+    let mut worst = 0.0f64;
+    let mut scalar: Vec<f64> = Vec::new();
+    for mode in [
+        SimdMode::Off,
+        SimdMode::Avx2,
+        SimdMode::Avx512,
+        SimdMode::Auto,
+    ] {
+        if !available(mode) {
+            continue;
+        }
+        let plan = plan(&net, F0, h, HbLinearSolver::DirectSparse, mode);
+        let (x, r) = plan.solve_batch(&corners, cases).expect("batch solve");
+        assert_eq!(r.converged, cases, "{mode:?}: {r:?}");
+        assert_eq!(r.failed, 0, "{mode:?}: {r:?}");
+        for corner in 0..cases {
+            let params = &corners[corner * n_params..(corner + 1) * n_params];
+            let residual = plan
+                .residual_inf_norm(&x[corner * row..(corner + 1) * row], params)
+                .expect("residual");
+            assert!(
+                residual < 1e-11,
+                "{mode:?}: corner {corner} (Pin {:.3} V) residual {residual:e}",
+                params[pin]
+            );
+            worst = worst.max(residual);
+        }
+        let residual = plan
+            .residual_inf_norm(&x[hardest * row..(hardest + 1) * row], &hardest_params)
+            .expect("residual");
+        assert!(
+            residual < 1e-11,
+            "{mode:?}: Pin = 8 V residual {residual:e}"
+        );
+        if scalar.is_empty() {
+            scalar = x;
+        } else {
+            let gap = spectrum_gap(&scalar, &x);
+            assert!(gap < 1e-10, "{mode:?}: spectra differ by {gap:e}");
+        }
+        let _ = probe;
+    }
+    // The hardest drive on its own, on every backend: `Pin = 8 V` exactly.
+    let mut hardest_row = pin_corners(&reference, 1);
+    hardest_row[pin] = 8.0;
+    let mut reference_spectrum: Vec<f64> = Vec::new();
+    for mode in [
+        SimdMode::Off,
+        SimdMode::Avx2,
+        SimdMode::Avx512,
+        SimdMode::Auto,
+    ] {
+        if !available(mode) {
+            continue;
+        }
+        let plan = plan(&net, F0, h, HbLinearSolver::DirectSparse, mode);
+        let (x, r) = plan.solve_batch(&hardest_row, 1).expect("Pin = 8 V solve");
+        assert_eq!(r.converged, 1, "{mode:?}: {r:?}");
+        let residual = plan.residual_inf_norm(&x, &hardest_row).expect("residual");
+        assert!(
+            residual < 1e-11,
+            "{mode:?}: Pin = 8 V residual {residual:e}"
+        );
+        if reference_spectrum.is_empty() {
+            reference_spectrum = x;
+        } else {
+            let gap = spectrum_gap(&reference_spectrum, &x);
+            assert!(gap < 1e-10, "{mode:?}: Pin = 8 V spectra differ by {gap:e}");
+        }
+    }
+    println!("1,000-corner clipper: worst ||R||_inf {worst:e}");
+}
+
+/// `dL/dp` of a cotangent on the output fundamental, per corner, against a
+/// five-point finite difference of the same functional over the whole batch.
+#[test]
+fn thousand_corner_clipper_adjoint_matches_finite_differences() {
+    let (net, probe, names) = parametric_clipper();
+    let h = 15;
+    let cases = 1000usize;
+    let mut config = HbConfig::new(F0, h)
+        .with_linear_solver(HbLinearSolver::DirectSparse)
+        .with_simd(SimdMode::Auto);
+    // The finite difference needs spectra accurate to well below the stencil's
+    // truncation error.
+    config.abs_tol_i = 1e-14;
+    config.abs_tol_v = 1e-13;
+    config.rel_tol_v = 1e-12;
+    let plan = HarmonicBalancePlan::compile(&net, &config).expect("plan");
+    let (n_params, k, row) = (plan.param_count(), plan.spectrum_len(), plan.solution_len());
+    let corners = pin_corners(&plan, cases);
+    let probe_k = probe * k;
+    // A smooth functional of the output fundamental: a per-corner cotangent on
+    // `(c_1, s_1)`.
+    let mut d_loss = vec![0.0f64; cases * k];
+    for case in 0..cases {
+        d_loss[case * k + 1] = ((case * 7 + 1) % 5) as f64 / 2.0 - 1.0;
+        d_loss[case * k + 2] = ((case * 3 + 2) % 7) as f64 / 3.0 - 1.0;
+    }
+    let mut probes = vec![0.0f64; cases * k];
+    let mut grads = vec![0.0f64; cases * n_params];
+    let r = plan
+        .solve_batch_vjp_into(&corners, &[probe], &d_loss, &mut probes, &mut grads)
+        .expect("vjp");
+    assert_eq!(r.converged, cases, "{r:?}");
+
+    // A 0.3 % relative step keeps the five-point stencil's truncation well
+    // below the adjoint's own noise floor for every parameter, including the
+    // tiny `is` / `cjo` factors that enter the exponential.
+    let relative = 3.0e-3;
+    let mut worst = 0.0f64;
+    for q in 0..n_params {
+        let delta = |case: usize| -> f64 {
+            let value = corners[case * n_params + q];
+            if value == 0.0 {
+                relative
+            } else {
+                value.abs() * relative
+            }
+        };
+        // Functional of the four stencil points, per corner.
+        let mut points = vec![vec![0.0f64; cases]; 4];
+        for (index, scale) in [(-2.0f64, 0usize), (-1.0, 1), (1.0, 2), (2.0, 3)] {
+            let _ = scale;
+            let mut perturbed = corners.clone();
+            for case in 0..cases {
+                perturbed[case * n_params + q] += index * delta(case);
+            }
+            let (x, result) = plan.solve_batch(&perturbed, cases).expect("fd solve");
+            assert_eq!(result.converged, cases, "{} {q}: {result:?}", names[q]);
+            for case in 0..cases {
+                let spectrum = &x[case * row + probe_k..case * row + probe_k + k];
+                points[scale][case] = (0..k).map(|j| d_loss[case * k + j] * spectrum[j]).sum();
+            }
+        }
+        for case in 0..cases {
+            let (f_m2, f_m1, f_p1, f_p2) = (
+                points[0][case],
+                points[1][case],
+                points[2][case],
+                points[3][case],
+            );
+            // Five-point stencil (`O(h^4)`).
+            let fd = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * delta(case));
+            let adj = grads[case * n_params + q];
+            // Relative to the corner's own gradient scale: the parameters whose
+            // sensitivity is a millionth of the largest one are limited by the
+            // stencil's noise, not by the adjoint.
+            let scale = (0..n_params)
+                .map(|p| grads[case * n_params + p].abs())
+                .fold(0.0f64, f64::max);
+            let error = (adj - fd).abs() / scale.max(1e-300);
+            worst = worst.max(error);
+            assert!(
+                error < 1e-8,
+                "corner {case} parameter {}: adjoint {adj:e} vs fd {fd:e} \
+                 (relative to the corner gradient scale {scale:e}: {error:e})",
+                names[q]
+            );
+        }
+    }
+    println!("1,000-corner clipper: worst adjoint vs 5-point FD relative error {worst:e}");
 }
 
 // ----------------------------------------------------------------------
@@ -1095,9 +1390,8 @@ fn sweep_matches_the_batch_solve_and_saves_newton_iterations() {
             config.linear_solver = solver;
             config.simd = mode;
             let plan = HarmonicBalancePlan::compile(&net, &config).expect("plan");
-            let mut swept = vec![0.0; batch.len()];
-            let result = plan
-                .solve_sweep_into(index, &sweep_values, &BASE, &mut swept)
+            let (swept, result) = plan
+                .solve_sweep(index, &sweep_values, &BASE)
                 .expect("sweep");
             assert_eq!(
                 result.converged,
@@ -1108,6 +1402,13 @@ fn sweep_matches_the_batch_solve_and_saves_newton_iterations() {
             assert_eq!(result.converged_mask.len(), sweep_values.len());
             let gap = spectrum_gap(&batch, &swept);
             assert!(gap < 1e-10, "{solver:?} {mode:?}: sweep differs by {gap:e}");
+            // The zero-allocation entry point is bit-identical.
+            let mut inplace = vec![0.0; swept.len()];
+            let reused = plan
+                .solve_sweep_into(index, &sweep_values, &BASE, &mut inplace)
+                .expect("sweep");
+            assert_eq!(reused.converged, sweep_values.len());
+            assert_eq!(spectrum_gap(&swept, &inplace), 0.0);
             let _ = probe;
         }
     }
@@ -1442,7 +1743,7 @@ fn a_failed_corner_is_reported_not_hidden() {
 // ----------------------------------------------------------------------
 
 /// `k*T/q` at the SPICE parser default temperature (300.15 K).
-const SPICE_VT: f64 = 0.025_864_925_786_328_753;
+const SPICE_VT: f64 = 0.025_864_917_007_157_463;
 
 /// Expected `nharm` of the suffix cases in `spice_hb_directive_errors_carry_their_line`.
 fn parsed_final_harmonics(text: &str) -> usize {

@@ -1,0 +1,9 @@
+* Suite 5.2: RF diode clipper with CJO + TT
+.param pin=1.5
+Vin in 0 SIN(0 {pin} 10meg)
+R1 in out 100
+D1 out 0 DM
+RL out 0 1k
+.model DM D(IS=2.52n N=1.752 CJO=4p VJ=0.7 M=0.333 TT=5n)
+.hb 10meg 41
+.end

@@ -84,6 +84,26 @@ pub(crate) fn dc_kernel(mode: SimdMode) -> RealKernel {
     dc_kernel_for(dc_requested_mode(mode))
 }
 
+/// Resolves the kernel for a caller-selected block width `W`.
+pub(crate) fn block_kernel(w: usize) -> Result<RealKernel, CircuitError> {
+    let kernel = match w {
+        1 => RealKernel::Scalar,
+        4 => RealKernel::Avx2,
+        8 => RealKernel::Avx512,
+        _ => {
+            return Err(CircuitError::Shape(format!(
+                "unsupported DC block width {w}"
+            )))
+        }
+    };
+    if kernel != RealKernel::Scalar && !dc_simd::available(kernel) {
+        return Err(CircuitError::Shape(format!(
+            "DC block width {w} is not available on this CPU"
+        )));
+    }
+    Ok(kernel)
+}
+
 /// Resolves the kernel for one batch dispatch, narrowing `Auto` on AVX-512
 /// when 8-lane blocks cannot fill the configured pool.
 ///
@@ -244,6 +264,15 @@ impl Default for NonlinearNetlist {
 }
 
 impl NonlinearNetlist {
+    /// Compiles a coupled DC→AC total-derivative adjoint plan for `probes`.
+    pub fn compile_dc_ac_adjoint_plan(
+        &self,
+        probes: &[NodeId],
+    ) -> Result<crate::dc_ac_adjoint::CoupledDcAcAdjointPlan, CircuitError> {
+        let dc = NonlinearDcPlan::compile(self)?;
+        dc.compile_dc_ac_adjoint_plan(self, probes)
+    }
+
     pub fn new() -> Self {
         Self {
             net: Netlist::new(),
@@ -800,6 +829,34 @@ impl NonlinearNetlist {
         tr_expr: impl Into<ElemValue>,
         fc_expr: impl Into<ElemValue>,
     ) -> Result<usize, CircuitError> {
+        self.add_bjt_with_cap_polarity(
+            c, b, e, is_expr, bf_expr, br_expr, vt_expr, cje_expr, vje_expr, mje_expr, cjc_expr,
+            vjc_expr, mjc_expr, tf_expr, tr_expr, fc_expr, false,
+        )
+    }
+
+    /// Polarity-aware [`Self::add_bjt_with_cap`] (`pnp` uses `V_eb`, `V_cb`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bjt_with_cap_polarity(
+        &mut self,
+        c: NodeId,
+        b: NodeId,
+        e: NodeId,
+        is_expr: impl Into<ElemValue>,
+        bf_expr: impl Into<ElemValue>,
+        br_expr: impl Into<ElemValue>,
+        vt_expr: impl Into<ElemValue>,
+        cje_expr: impl Into<ElemValue>,
+        vje_expr: impl Into<ElemValue>,
+        mje_expr: impl Into<ElemValue>,
+        cjc_expr: impl Into<ElemValue>,
+        vjc_expr: impl Into<ElemValue>,
+        mjc_expr: impl Into<ElemValue>,
+        tf_expr: impl Into<ElemValue>,
+        tr_expr: impl Into<ElemValue>,
+        fc_expr: impl Into<ElemValue>,
+        pnp: bool,
+    ) -> Result<usize, CircuitError> {
         let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
             self.note_value(value);
             self.value_expr(value)
@@ -826,19 +883,27 @@ impl NonlinearNetlist {
         let inv_alpha_r = self.div(self.add(br, ExprId::ONE), br);
         let ic = self.sub(ifwd, self.mul(irev, inv_alpha_r));
         let ib = self.add(self.div(ifwd, bf), self.div(irev, br));
-        let ports = [(b, e), (b, c)];
-        let first = self.add_nonlinear_current(c, e, &ports, self.simplified(ic));
-        self.add_nonlinear_current(b, e, &ports, self.simplified(ib));
+        let ports = if pnp {
+            [(e, b), (c, b)]
+        } else {
+            [(b, e), (b, c)]
+        };
+        let (ic_p, ic_n) = if pnp { (e, c) } else { (c, e) };
+        let (ib_p, ib_n) = if pnp { (e, b) } else { (b, e) };
+        let first = self.add_nonlinear_current(ic_p, ic_n, &ports, self.simplified(ic));
+        self.add_nonlinear_current(ib_p, ib_n, &ports, self.simplified(ib));
         let zero = |expr: ExprId| self.const_expr(expr).map(|v| v == 0.0).unwrap_or(false);
         let has_be_charge = !(zero(cje) && zero(tf));
         let has_bc_charge = !(zero(cjc) && zero(tr));
+        let (qbe_p, qbe_n) = if pnp { (e, b) } else { (b, e) };
+        let (qbc_p, qbc_n) = if pnp { (c, b) } else { (b, c) };
         if has_be_charge {
             let be_charge = self.add(
                 self.junction_depletion_charge(cje, vje, mje, fc, vbe),
                 self.mul(tf, ifwd),
             );
             let be_charge = self.simplified(be_charge);
-            self.add_nonlinear_charge(b, e, &ports, be_charge);
+            self.add_nonlinear_charge(qbe_p, qbe_n, &ports, be_charge);
         }
         if has_bc_charge {
             let bc_charge = self.add(
@@ -846,7 +911,7 @@ impl NonlinearNetlist {
                 self.mul(tr, irev),
             );
             let bc_charge = self.simplified(bc_charge);
-            self.add_nonlinear_charge(b, c, &ports, bc_charge);
+            self.add_nonlinear_charge(qbc_p, qbc_n, &ports, bc_charge);
         }
         Ok(first)
     }
@@ -862,6 +927,22 @@ impl NonlinearNetlist {
         bf_expr: impl Into<ElemValue>,
         br_expr: impl Into<ElemValue>,
         vt_expr: impl Into<ElemValue>,
+    ) -> Result<usize, CircuitError> {
+        self.add_bjt_ebers_moll_polarity(c, b, e, is_expr, bf_expr, br_expr, vt_expr, false)
+    }
+
+    /// Polarity-aware [`Self::add_bjt_ebers_moll`] (`pnp` uses `V_eb`, `V_cb`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bjt_ebers_moll_polarity(
+        &mut self,
+        c: NodeId,
+        b: NodeId,
+        e: NodeId,
+        is_expr: impl Into<ElemValue>,
+        bf_expr: impl Into<ElemValue>,
+        br_expr: impl Into<ElemValue>,
+        vt_expr: impl Into<ElemValue>,
+        pnp: bool,
     ) -> Result<usize, CircuitError> {
         let is_value = is_expr.into();
         let bf_value = bf_expr.into();
@@ -887,9 +968,15 @@ impl NonlinearNetlist {
         let ib = self.add(self.div(ifwd, bf), self.div(irev, br));
         let ic = self.simplified(ic);
         let ib = self.simplified(ib);
-        let ports = [(b, e), (b, c)];
-        let first = self.add_nonlinear_current(c, e, &ports, ic);
-        self.add_nonlinear_current(b, e, &ports, ib);
+        let ports = if pnp {
+            [(e, b), (c, b)]
+        } else {
+            [(b, e), (b, c)]
+        };
+        let (ic_p, ic_n) = if pnp { (e, c) } else { (c, e) };
+        let (ib_p, ib_n) = if pnp { (e, b) } else { (b, e) };
+        let first = self.add_nonlinear_current(ic_p, ic_n, &ports, ic);
+        self.add_nonlinear_current(ib_p, ib_n, &ports, ib);
         Ok(first)
     }
 
@@ -1254,7 +1341,7 @@ enum InputRef {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum AcBaseValue {
+pub(crate) enum AcBaseValue {
     Static(f64),
     Param(u32),
     Pair {
@@ -1356,6 +1443,9 @@ impl DcWorker {
 thread_local! {
     static DC_WORKER: RefCell<DcWorker> = RefCell::new(DcWorker::default());
     static DC_ADJ_STATE: RefCell<AlignedBuf> = RefCell::new(AlignedBuf::default());
+    /// Reusable charge scratch for the allocation-free AC value fill.
+    static AC_TEMPLATE_SCRATCH: RefCell<(Vec<f64>, Vec<f64>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 fn with_worker<R>(f: impl FnOnce(&mut DcWorker) -> R) -> R {
@@ -1411,6 +1501,8 @@ pub struct NonlinearDcPlan {
     /// General symbolic element values (evaluated per corner).
     ac_expr_program: Option<FlatProgram>,
     ac_expr_count: usize,
+    /// The expressions behind `ac_expr_program`'s outputs.
+    ac_expr_exprs: Vec<ExprId>,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1892,6 +1984,7 @@ impl NonlinearDcPlan {
             charge_n_outs: charge_outputs.len(),
             ac_expr_program,
             ac_expr_count: ac_expr_outputs.len(),
+            ac_expr_exprs: ac_expr_outputs,
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -1903,6 +1996,19 @@ impl NonlinearDcPlan {
             ))]
             native_avx512,
         })
+    }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan.
+    pub fn compile_dc_ac_adjoint_plan(
+        &self,
+        netlist: &NonlinearNetlist,
+        probes: &[NodeId],
+    ) -> Result<crate::dc_ac_adjoint::CoupledDcAcAdjointPlan, CircuitError> {
+        crate::dc_ac_adjoint::CoupledDcAcAdjointPlan::compile(self, netlist, probes)
+    }
+
+    pub(crate) fn net(&self) -> &Netlist {
+        &self.net
     }
 
     pub fn unknowns(&self) -> usize {
@@ -2693,6 +2799,260 @@ impl NonlinearDcPlan {
         Ok(fallbacks)
     }
 
+    /// Stable sizes of the captured block factorization and adjoint state.
+    ///
+    /// `(lu, inv, x, adj_outs)`, all `W`-stride except that the caller only
+    /// sees contiguous buffers.
+    pub(crate) fn captured_block_lens(&self, w: usize) -> (usize, usize, usize, usize) {
+        (
+            self.slots * w,
+            self.n * w,
+            self.n * w,
+            self.adjoint_program.output_count().max(1) * w,
+        )
+    }
+
+    /// Solves one `W`-wide block and copies the converged Jacobian
+    /// factorization into caller-owned buffers.
+    ///
+    /// The copy makes the factorization independent of the thread-local
+    /// worker layout: the AC linearisation between the DC solve and the bias
+    /// shift re-enters the same worker at a different SIMD width, which may
+    /// realign its scratch buffers.
+    ///
+    /// When a lane needs the cold scalar continuation the block factorization
+    /// is rebuilt at the published operating point (one extra factorization on
+    /// that rare path) so the captured factor is always consistent with `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_block_capture_factor(
+        &self,
+        params: &[f64],
+        real: usize,
+        w: usize,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        lu_out: &mut [f64],
+        inv_out: &mut [f64],
+        config: &DcSolveConfig,
+    ) -> Result<usize, CircuitError> {
+        if real == 0 || real > w || w > 8 {
+            return Err(CircuitError::Shape(
+                "invalid block width for a captured-factor DC solve".into(),
+            ));
+        }
+        if lu_out.len() < self.slots * w || inv_out.len() < self.n * w {
+            return Err(CircuitError::Shape(
+                "captured DC factorization buffer is too short".into(),
+            ));
+        }
+        let kernel = block_kernel(w)?;
+        let fallbacks = self.run_block(
+            kernel, w, params, real, None, config, out, iterations, residuals, converged,
+        )?;
+        if fallbacks > 0 {
+            self.refactor_block_at(kernel, params, real, w, out, config)?;
+        }
+        with_worker(|wk| {
+            lu_out[..self.slots * w].copy_from_slice(&wk.vals.as_slice()[..self.slots * w]);
+            inv_out[..self.n * w].copy_from_slice(&wk.inv.as_slice()[..self.n * w]);
+        });
+        Ok(fallbacks)
+    }
+
+    /// Re-stamps and factorises `J_dc` at a caller-published operating point.
+    fn refactor_block_at(
+        &self,
+        kernel: RealKernel,
+        params: &[f64],
+        real: usize,
+        w: usize,
+        x_block: &[f64],
+        config: &DcSolveConfig,
+    ) -> Result<(), CircuitError> {
+        with_worker(|wk| -> Result<(), CircuitError> {
+            self.prepare_block(params, real, w, config.gmin, 1.0, None, wk);
+            {
+                let x = wk.x.as_mut_slice();
+                for lane in 0..real {
+                    for i in 0..self.n {
+                        x[i * w + lane] = x_block[lane * self.n + i];
+                    }
+                }
+                for lane in real..w {
+                    let source = lane.min(real - 1);
+                    for i in 0..self.n {
+                        x[i * w + lane] = x_block[source * self.n + i];
+                    }
+                }
+            }
+            self.eval_program_x(kernel, w, wk)?;
+            {
+                let vals = wk.vals.as_mut_slice();
+                let lin_base = wk.lin_base.as_mut_slice();
+                vals[..self.slots * w].copy_from_slice(&lin_base[..self.slots * w]);
+            }
+            {
+                let outs = wk.outs.as_mut_slice();
+                let vals = wk.vals.as_mut_slice();
+                dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
+            }
+            let _ = dc_simd::factor_block(
+                kernel,
+                &self.sched(),
+                wk.vals.as_mut_slice(),
+                wk.inv.as_mut_slice(),
+            );
+            Ok(())
+        })
+    }
+
+    /// Evaluates the reverse (`dF/dp`) programme at the block operating point
+    /// and copies it, together with the `W`-stride state, into caller buffers.
+    ///
+    /// This is the only step that must run on the thread that solved the block
+    /// (the worker's input layout is per thread); the returned buffers are
+    /// self-contained for the subsequent transpose solves.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_bias_shift_into(
+        &self,
+        params: &[f64],
+        real: usize,
+        w: usize,
+        x_block: &[f64],
+        x_out: &mut [f64],
+        adj_out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if real == 0 || real > w || w > 8 {
+            return Err(CircuitError::Shape(
+                "invalid block width for the DC bias shift".into(),
+            ));
+        }
+        let kernel = block_kernel(w)?;
+        let n_adj = self.adjoint_program.output_count().max(1);
+        if x_out.len() < self.n * w || adj_out.len() < n_adj * w {
+            return Err(CircuitError::Shape(
+                "DC bias-shift state buffer is too short".into(),
+            ));
+        }
+        with_worker(|wk| -> Result<(), CircuitError> {
+            // The AC linearisation between the DC solve and this call runs
+            // `eval_outputs_into` on the same worker, which rebuilds the
+            // pointer tables and may realign the scratch at a different width.
+            wk.ensure(
+                self.slots,
+                self.n,
+                self.linear.len(),
+                self.inputs.len(),
+                self.n_outs,
+                n_adj,
+                self.n_params,
+                w,
+            );
+            {
+                let pad = wk.params_pad.as_mut_slice();
+                for lane in 0..w {
+                    let source = lane.min(real - 1);
+                    pad[lane * self.n_params..(lane + 1) * self.n_params].copy_from_slice(
+                        &params[source * self.n_params..(source + 1) * self.n_params],
+                    );
+                }
+            }
+            let x = wk.x.as_mut_slice();
+            for lane in 0..real {
+                for i in 0..self.n {
+                    x[i * w + lane] = x_block[lane * self.n + i];
+                }
+            }
+            for lane in real..w {
+                let source = lane.min(real - 1);
+                for i in 0..self.n {
+                    x[i * w + lane] = x_block[source * self.n + i];
+                }
+            }
+            self.eval_adjoint_x(kernel, w, wk)?;
+            x_out[..self.n * w].copy_from_slice(&wk.x.as_slice()[..self.n * w]);
+            adj_out[..n_adj * w].copy_from_slice(&wk.adj_outs.as_slice()[..n_adj * w]);
+            Ok(())
+        })
+    }
+
+    /// Solves `J_dc^T lambda = rhs` on a captured factorization and accumulates
+    /// `-lambda^T dF/dp` into `out_grads` (`real * n_params`).
+    ///
+    /// `lu` / `inv` come from [`Self::solve_block_capture_factor`], `x` / `adj`
+    /// from [`Self::begin_bias_shift_into`], both `W`-stride. One call is one
+    /// real DC transpose solve per corner; no factorization is performed and no
+    /// thread-local state is read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_bias_shift_factored(
+        &self,
+        params: &[f64],
+        real: usize,
+        w: usize,
+        lu: &[f64],
+        inv: &[f64],
+        x_stride: &[f64],
+        adj_stride: &[f64],
+        rhs: &[f64],
+        out_grads: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if real == 0 || real > w || w > 8 {
+            return Err(CircuitError::Shape(
+                "invalid block width for the DC bias shift".into(),
+            ));
+        }
+        let n_adj = self.adjoint_program.output_count().max(1);
+        if lu.len() < self.slots * w
+            || inv.len() < self.n * w
+            || x_stride.len() < self.n * w
+            || adj_stride.len() < n_adj * w
+            || rhs.len() < real * self.n
+            || out_grads.len() < real * self.n_params
+        {
+            return Err(CircuitError::Shape(
+                "DC bias-shift buffer is too short".into(),
+            ));
+        }
+        let kernel = block_kernel(w)?;
+        with_worker(|wk| {
+            // Scratch lengths may belong to another plan or width; contents
+            // are overwritten below, but the logical lengths must match.
+            wk.ensure(
+                self.slots,
+                self.n,
+                self.linear.len(),
+                self.inputs.len(),
+                self.n_outs,
+                n_adj,
+                self.n_params,
+                w,
+            );
+            let sched = self.sched();
+            let r = wk.r.as_mut_slice();
+            for lane in 0..real {
+                for i in 0..self.n {
+                    r[i * w + lane] = rhs[lane * self.n + i];
+                }
+            }
+            for lane in real..w {
+                for i in 0..self.n {
+                    r[i * w + lane] = 0.0;
+                }
+            }
+            let lambda = wk.x_perm.as_mut_slice();
+            let tmp = wk.src.as_mut_slice();
+            dc_simd::lu_solve_transpose_block(kernel, &sched, lu, inv, r, lambda, tmp, w);
+            for lane in 0..real {
+                let row = &mut out_grads[lane * self.n_params..(lane + 1) * self.n_params];
+                row.fill(0.0);
+                self.accumulate_lane_grad(w, lane, lambda, x_stride, adj_stride, params, row);
+            }
+        });
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Public solve entry points
     // ------------------------------------------------------------------
@@ -2811,6 +3171,25 @@ impl NonlinearDcPlan {
     ) -> Result<usize, CircuitError> {
         self.solve_batch_into_with_status_impl(
             corners, n_cases, initial, out, iterations, residuals, converged, config, mode, true,
+        )
+    }
+
+    /// [`Self::solve_batch_into_with_status`] restricted to the calling thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_batch_into_with_status_serial(
+        &self,
+        corners: &[f64],
+        n_cases: usize,
+        initial: Option<&[f64]>,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<usize, CircuitError> {
+        self.solve_batch_into_with_status_impl(
+            corners, n_cases, initial, out, iterations, residuals, converged, config, mode, false,
         )
     }
 
@@ -3767,6 +4146,7 @@ impl NonlinearDcPlan {
             ac_net,
             base_values: self.ac_base_values.clone(),
             deriv_elems,
+            ac_expr_exprs: self.ac_expr_exprs.clone(),
             charge_specs,
         })
     }
@@ -3927,6 +4307,7 @@ impl<T> SendPtr<T> {
 
 /// A pre-ordered AC plan plus the mapping from fused Jacobian outputs to the
 /// placeholder small-signal VCCS elements.
+#[derive(Clone)]
 pub struct NonlinearAcTemplate {
     dc: NonlinearDcPlan,
     plan: SparseAcPlan,
@@ -3935,6 +4316,8 @@ pub struct NonlinearAcTemplate {
     deriv_elems: Vec<usize>,
     /// `(charge derivative output, stamp sign)` for each extra reactive slot.
     charge_specs: Vec<(u32, f64)>,
+    /// General symbolic element-value expressions (one per `AcBaseValue::Expr`).
+    ac_expr_exprs: Vec<ExprId>,
 }
 
 impl NonlinearAcTemplate {
@@ -3960,6 +4343,98 @@ impl NonlinearAcTemplate {
 
     pub fn ac_netlist(&self) -> &Netlist {
         &self.ac_net
+    }
+
+    pub(crate) fn base_values(&self) -> &[AcBaseValue] {
+        &self.base_values
+    }
+
+    pub(crate) fn dc_output_count(&self) -> usize {
+        self.dc.n_outs
+    }
+
+    pub(crate) fn deriv_elements(&self) -> &[usize] {
+        &self.deriv_elems
+    }
+
+    pub(crate) fn ac_expr_exprs(&self) -> &[ExprId] {
+        &self.ac_expr_exprs
+    }
+
+    pub(crate) fn ac_expr_count(&self) -> usize {
+        self.dc.ac_expr_count
+    }
+
+    /// Zero-allocation counterpart of [`Self::linearize_values_into`].
+    ///
+    /// `outs` needs `dc.output_count()` entries and `ac_exprs`
+    /// `dc.ac_expr_output_count()` entries; both are caller-owned scratch.
+    pub(crate) fn linearize_values_into_with(
+        &self,
+        dc_solution: &[f64],
+        params: &[f64],
+        mode: SimdMode,
+        out: &mut [f64],
+        outs: &mut [f64],
+        ac_exprs: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if out.len() < self.value_count() {
+            return Err(CircuitError::Shape("AC value buffer too short".into()));
+        }
+        if outs.len() < self.dc.n_outs {
+            return Err(CircuitError::Shape("AC output scratch too short".into()));
+        }
+        if ac_exprs.len() < self.dc.ac_expr_count {
+            return Err(CircuitError::Shape("AC expr scratch too short".into()));
+        }
+        self.dc
+            .eval_outputs_into(dc_solution, params, 1, mode, outs)?;
+        if self.dc.ac_expr_count > 0 {
+            // The general-expression evaluator allocates its own private
+            // buffers; this path is only reachable for `{a*b+c}`-style element
+            // values, never for plain resistors/capacitors.
+            let mut scratch = vec![0.0f64; self.dc.ac_expr_count];
+            self.dc.eval_ac_base_exprs_into(params, 1, &mut scratch)?;
+            ac_exprs[..self.dc.ac_expr_count].copy_from_slice(&scratch);
+        }
+        for (index, value) in self.base_values.iter().enumerate() {
+            out[index] = match *value {
+                AcBaseValue::Static(v) => v,
+                AcBaseValue::Param(p) => params[p as usize],
+                AcBaseValue::Pair { a, b, inverse } => {
+                    let v = params[a as usize] * params[b as usize];
+                    if inverse {
+                        1.0 / v
+                    } else {
+                        v
+                    }
+                }
+                AcBaseValue::Expr(k) => ac_exprs[k as usize],
+            };
+        }
+        let base = self.ac_net.elements().len();
+        for (k, &element) in self.deriv_elems.iter().enumerate() {
+            let value = outs[self.dc.ac_deriv_outs[k] as usize];
+            out[element] = if value.is_finite() { value } else { 0.0 };
+        }
+        if !self.charge_specs.is_empty() {
+            let n = self.dc.charge_n_outs;
+            AC_TEMPLATE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.0.len() < n {
+                    scratch.0.resize(n, 0.0);
+                }
+                let couts = &mut scratch.0[..n];
+                self.dc
+                    .eval_charge_derivs_into(dc_solution, params, 1, mode, couts)?;
+                for (k, &(out_idx, sign)) in self.charge_specs.iter().enumerate() {
+                    let value = couts[out_idx as usize];
+                    out[base + k] = if value.is_finite() { sign * value } else { 0.0 };
+                }
+                Ok::<(), CircuitError>(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Fills one row of AC element values at the given operating point.
@@ -4474,18 +4949,20 @@ pub(crate) fn compile_linear_stamps(
                     continue;
                 }
                 let v = rhs_value(netlist, value)?;
+                // SPICE drives positive current from N+ to N- inside the
+                // source: the injected node current is -I at N+, +I at N-.
                 if let Some(i) = node(*p) {
                     rhs.push(RhsStamp {
                         row: i as u32,
                         value: v,
-                        sign: 1.0,
+                        sign: -1.0,
                     });
                 }
                 if let Some(i) = node(*q) {
                     rhs.push(RhsStamp {
                         row: i as u32,
                         value: v,
-                        sign: -1.0,
+                        sign: 1.0,
                     });
                 }
             }

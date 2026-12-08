@@ -1,0 +1,9 @@
+* Suite 6.4: HB adjoint reference (clipper |V1| and THD wrt R, CJO, TT, Vr)
+.param r=100 cjo=4p tt=5n vr=1.5
+Vin in 0 SIN(0 {vr} 10meg)
+R1 in out {r}
+D1 out 0 DM
+RL out 0 1k
+.model DM D(IS=2.52n N=1.752 CJO={cjo} VJ=0.7 M=0.333 TT={tt})
+.hb 10meg 41
+.end

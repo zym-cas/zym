@@ -31,8 +31,10 @@ mod adjoint_kernels;
 pub mod asymptotic;
 pub mod batch;
 mod charge_kernels;
+pub mod dc_ac_adjoint;
 pub mod dc_nonlinear;
 mod dc_simd;
+mod freq_contract;
 pub mod hb;
 pub mod hb_fft;
 mod hb_kernels;
@@ -131,6 +133,7 @@ pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
 };
+pub use dc_ac_adjoint::{BodeLossKind, CoupledDcAcAdjointPlan};
 pub use dc_nonlinear::{
     DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCharge,
     NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,

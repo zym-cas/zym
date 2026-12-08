@@ -198,6 +198,7 @@ class Expr:
     def powdenest(self, force: bool = ...) -> Expr: ...
     def logcombine(self, force: bool = ...) -> Expr: ...
     def expand_log(self, force: bool = ...) -> Expr: ...
+    def expand_trig(self) -> Expr: ...
     def nsimplify(self, tol: float = ...) -> Expr: ...
     def subs(self, *args: Any, **kwargs: Any) -> Expr: ...
     # --- circuits ------------------------------------------------------
@@ -799,6 +800,9 @@ class NonlinearNetlist:
         self, p: int, n: int, i_offset: Any, i_amp: Any, freq: float
     ) -> int: ...
     def compile_dc_plan(self) -> NonlinearDcPlan: ...
+    def compile_dc_ac_adjoint_plan(
+        self, probes: list[int]
+    ) -> CoupledDcAcAdjointPlan: ...
     def compile_hb_plan(
         self,
         f0: float,
@@ -860,6 +864,9 @@ class SpiceCircuit:
     def node_names(self) -> list[str]: ...
     def analyses(self) -> list[Any]: ...
     def compile_dc_plan(self) -> NonlinearDcPlan: ...
+    def compile_dc_ac_adjoint_plan(
+        self, probes: list[int]
+    ) -> CoupledDcAcAdjointPlan: ...
     def compile_hb_plan(
         self,
         f0: Optional[float] = ...,
@@ -910,7 +917,7 @@ class NonlinearDcPlan:
     @property
     def num_devices(self) -> int: ...
     def solve_single(
-        self, params: Any = ..., mode: str = ...
+        self, params: Any = ..., mode: str = ..., gmin: float = ...
     ) -> Any: ...
     def solve_batch_into(
         self, corners: Any, n_cases: int, out: Any, mode: str = ...
@@ -925,6 +932,7 @@ class NonlinearDcPlan:
         base_params: Any,
         out: Any,
         mode: str = ...,
+        gmin: float = ...,
     ) -> int: ...
     def solve_batch_vjp_into(
         self,
@@ -1055,6 +1063,93 @@ class NonlinearTransientPlan:
         n_corners: Optional[int] = ...,
         scales: Any = ...,
         mode: str = ...,
+    ) -> dict: ...
+
+
+class CoupledDcAcAdjointPlan:
+    """Compiled O(1) coupled DC→AC total-derivative adjoint plan."""
+
+    @property
+    def num_nodes(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def num_probes(self) -> int: ...
+    @property
+    def num_stamps(self) -> int: ...
+    def param_names(self) -> list[str]: ...
+    def probe_nodes(self) -> list[int]: ...
+    def solve_vjp_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        omegas: Any,
+        ac_cotangents_re: Any,
+        ac_cotangents_im: Any,
+        dc_cotangents: Optional[Any],
+        out_dc: Any,
+        out_ac_re: Any,
+        out_ac_im: Any,
+        out_param_grads: Any,
+        gmin: float = ...,
+    ) -> dict: ...
+    def solve_bode_mse_vjp_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        omegas: Any,
+        kind: str,
+        targets_re: Any,
+        targets_im: Optional[Any],
+        weights: Optional[Any],
+        out_losses: Any,
+        out_dc: Any,
+        out_ac_re: Any,
+        out_ac_im: Any,
+        out_param_grads: Any,
+        gmin: float = ...,
+    ) -> dict: ...
+    def solve_sensitivities_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        omegas: Any,
+        out_dc: Any,
+        out_ac_re: Any,
+        out_ac_im: Any,
+        out_sens_re: Any,
+        out_sens_im: Any,
+        out_mag_sens: Optional[Any],
+        gmin: float = ...,
+    ) -> dict: ...
+    def solve_vjp(
+        self,
+        corners: list[float],
+        n_corners: int,
+        omegas: list[float],
+        ac_cotangents_re: list[float],
+        ac_cotangents_im: list[float],
+        dc_cotangents: Optional[list[float]] = ...,
+        gmin: float = ...,
+    ) -> dict: ...
+    def solve_bode_mse_vjp(
+        self,
+        corners: list[float],
+        n_corners: int,
+        omegas: list[float],
+        kind: str,
+        targets_re: list[float],
+        targets_im: Optional[list[float]] = ...,
+        weights: Optional[list[float]] = ...,
+        gmin: float = ...,
+    ) -> dict: ...
+    def solve_sensitivities(
+        self,
+        corners: list[float],
+        n_corners: int,
+        omegas: list[float],
+        magnitude: bool = ...,
+        gmin: float = ...,
     ) -> dict: ...
 
 

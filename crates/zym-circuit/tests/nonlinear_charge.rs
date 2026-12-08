@@ -287,7 +287,8 @@ fn multi_terminal_gate_charge_ac_linearization() {
     };
     net.add_vsrc(s, GND, 0.0);
     net.add_vsrc(d, GND, 0.0);
-    let drive = net.add_isrc(g, GND, v_bias);
+    // SPICE drives current from N+ to N-: N+=GND injects +v_bias/R into g.
+    let drive = net.add_isrc(GND, g, v_bias);
     net.add_resistor(g, GND, 1.0);
     net.add_nonlinear_charge(g, GND, &[(g, s), (g, d)], q);
     let dc = NonlinearDcPlan::compile(&net).expect("dc plan");

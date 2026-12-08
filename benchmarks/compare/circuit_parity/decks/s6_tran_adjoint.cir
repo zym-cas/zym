@@ -1,0 +1,8 @@
+* Suite 6.3: transient adjoint reference (rectifier MSE wrt R, CJO, TT)
+.param r=50 cjo=4p tt=5n
+Vin in 0 SIN(0 5 1meg)
+R1 in out {r}
+D1 out 0 DM
+.model DM D(IS=2.52n N=1.752 CJO={cjo} VJ=0.7 M=0.333 TT={tt})
+.tran 0.5n 2u
+.end
