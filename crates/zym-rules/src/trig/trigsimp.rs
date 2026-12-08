@@ -1060,10 +1060,17 @@ pub fn simplify(arena: &Arena, expr: ExprId) -> ExprId {
         | FeatFlags::HAS_SPECIAL
         | FeatFlags::HAS_EXT
         | FeatFlags::HAS_CUSTOM_FUN;
-    if feat & transcendental == 0 && feat & FeatFlags::HAS_POW != 0 {
+    if feat & transcendental == 0 && feat & (FeatFlags::HAS_POW | FeatFlags::HAS_RAT) != 0 {
         let normalized = crate::algebra::rat_normal(arena, expr);
         let canceled = crate::algebra::cancel(arena, expr);
         best = best_by_ops(arena, &[best, normalized, canceled]);
+    } else if feat & FeatFlags::HAS_NON_POS_INT_POW != 0 {
+        // A transcendental quotient never becomes a polynomial, so the exact
+        // `cancel`/`rat_normal` stages cannot run. Its numeric content can
+        // still cancel term-wise, which is a single structural scan:
+        // `(2*sin(x) + 4*cos(x))/(6*sin(x) + 2)` -> `(sin(x) + 2*cos(x))/(3*sin(x) + 1)`.
+        let reduced = crate::algebra::cancel_numeric_content(arena, expr);
+        best = best_by_ops(arena, &[best, reduced]);
     }
 
     // Same-base power folding: `2^x/2^(x+1) -> 1/2` needs `powdenest` before

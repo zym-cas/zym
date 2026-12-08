@@ -3,7 +3,10 @@
 use foldhash::fast::FixedState;
 use std::collections::HashMap as StdHashMap;
 
-use zym_core::{Arena, BigArena, Coeff8, ExprId, Nmod, NodeFlags, Op, RegionKind};
+use malachite_base::num::arithmetic::traits::Gcd;
+use malachite_nz::integer::Integer;
+use zym_core::coeff::gcd_u64;
+use zym_core::{Arena, BigArena, BigVal, Coeff8, ExprId, Nmod, NodeFlags, Op, RegionKind};
 
 use crate::ctx::{MPolyCtx, Ordering};
 use crate::monomial::monomial_cmp;
@@ -167,6 +170,64 @@ impl MPoly {
         }
         self.exps = new_exps;
         self.coeffs = new_coeffs;
+    }
+
+    /// Rational content of the coefficients together with the integer scale
+    /// that clears every coefficient denominator.
+    ///
+    /// Returns `(content, lcm_den)`: `content` is the largest exact rational
+    /// that divides every coefficient (`gcd` of the numerators over the `lcm`
+    /// of the denominators) and `lcm_den` is the least positive integer that
+    /// makes the whole coefficient vector integral. Both are `ONE` for an
+    /// integer-primitive vector, which — because the scan folds a binary GCD
+    /// and stops at the first unit — is reported after a single coefficient
+    /// in the overwhelmingly common coprime case.
+    ///
+    /// The content is the divisor `cancel` has to remove in addition to the
+    /// symbolic GCD: `gcd(6x + 9, 3y + 6)` is a unit, but both sides are
+    /// divisible by `3`.
+    pub fn int_content_and_clear_denoms(&self, big: &BigArena) -> (Coeff8, Coeff8) {
+        // Fast path: every coefficient is an inline `SmallInt`. The membership
+        // check runs first (it is the only way to know that a unit content is
+        // minimal — `1/2` divides `1`), then the fold exits on the first unit,
+        // so a primitive vector costs one GCD and no allocation.
+        if self.coeffs.iter().all(|c| c.is_small_int()) {
+            let mut g: u64 = 0;
+            for &c in &self.coeffs {
+                let v = match c.as_small_int() {
+                    Some(v) => v.unsigned_abs(),
+                    None => 0,
+                };
+                g = gcd_u64(g, v);
+                if g == 1 {
+                    return (Coeff8::ONE, Coeff8::ONE);
+                }
+            }
+            return if g == 0 {
+                (Coeff8::ONE, Coeff8::ONE)
+            } else {
+                (Coeff8::from_i128(g as i128, big), Coeff8::ONE)
+            };
+        }
+        // General path: `SmallRat` / `BigInt` / `BigRat` coefficients. The
+        // content of a rational vector is still a rational (`gcd` of the
+        // numerators over the `lcm` of the denominators), so the same fold
+        // works once the denominators are carried along. There is no early
+        // exit here: `1/2` divides `1`, so a unit content seen so far says
+        // nothing about the coefficients that follow.
+        let mut content = Coeff8::ZERO;
+        let mut lcm_den: Integer = Integer::from(1u32);
+        for &c in &self.coeffs {
+            content = content.content_gcd(c, big);
+            let den = c.to_bigval(big).den;
+            let g: Integer = Integer::from(lcm_den.unsigned_abs_ref().gcd(den.unsigned_abs_ref()));
+            lcm_den = (lcm_den / g) * den;
+        }
+        if content.is_zero(big) {
+            (Coeff8::ONE, Coeff8::ONE)
+        } else {
+            (content, Coeff8::demote(BigVal::from_integer(lcm_den), big))
+        }
     }
 
     /// Repacks all exponents into a new field width.
@@ -728,7 +789,9 @@ impl MPoly {
                 // Constant term: the coefficient node itself (ONE when the
                 // coefficient is one, which flips `has_coeff` false).
                 arena.intern_int(kind, self.coeffs[ti])
-            } else if children.len() == 1 && !has_coeff {
+            } else if children.len() == 1 {
+                // A constant term with a coefficient other than one is its own
+                // coefficient node; a one-element `Mul` is not canonical.
                 children[0]
             } else {
                 let mut flags = NodeFlags::COMMUTATIVE | NodeFlags::EXACT;

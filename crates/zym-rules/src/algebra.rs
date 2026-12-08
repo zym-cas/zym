@@ -1863,12 +1863,27 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
     // Pre-scratch exact pass in the input's own region: monomial
     // denominators and difference-of-squares ratios need neither a scratch
     // scope nor an `MPoly` conversion.
+    let mut content_reduced: Option<(ExprId, ExprId)> = None;
     {
         let home = region_of(expr);
         if let Some((pnum, pden)) = quotient_parts_structural(arena, home, expr) {
             if pden != ExprId::ONE {
+                // Layer 1: pull the exact numeric content (and a negative
+                // denominator sign) out of the structural pair before the
+                // monomial / difference-of-squares stages, so they see the
+                // reduced pair. A coprime pair is rejected after one term.
+                let (pnum, pden) = match cancel_numeric_content_dag(arena, home, pnum, pden) {
+                    Some((reduced_num, reduced_den)) => {
+                        content_reduced = Some((reduced_num, reduced_den));
+                        (reduced_num, reduced_den)
+                    }
+                    None => (pnum, pden),
+                };
+                if pden == ExprId::ONE {
+                    return (lift_base(arena, pnum), CancelStatus::Exact);
+                }
                 if let Some((rn, rd, changed)) = try_monomial_cancel(arena, home, pnum, pden) {
-                    if !changed {
+                    if !changed && content_reduced.is_none() {
                         return (lift_base(arena, expr), CancelStatus::Exact);
                     }
                     let out = build_fraction(arena, home, rn, rd);
@@ -1882,19 +1897,31 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
     }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let region = RegionKind::Scratch;
-    let reduced = {
-        let _t = zym_core::timer("r1.cancel.common");
-        cancel_common_factors(arena, region, expr)
-    };
-    let (num, den) = match reduced {
+    let (num, den) = match content_reduced {
         Some(parts) => parts,
         None => {
-            let _t = zym_core::timer("r1.cancel.num_den");
-            match flat_quotient_parts(arena, region, expr) {
+            let reduced = {
+                let _t = zym_core::timer("r1.cancel.common");
+                cancel_common_factors(arena, region, expr)
+            };
+            match reduced {
                 Some(parts) => parts,
-                None => num_den(arena, region, expr),
+                None => {
+                    let _t = zym_core::timer("r1.cancel.num_den");
+                    match flat_quotient_parts(arena, region, expr) {
+                        Some(parts) => parts,
+                        None => num_den(arena, region, expr),
+                    }
+                }
             }
         }
+    };
+    // Layer 1 again: the split above can expose a content the structural pair
+    // did not have (`1/(2x) + 1/(4x)` collects into `(3x)/(8x^2)`). A pair
+    // that Layer 1 already reduced passes through here as a no-op.
+    let (num, den) = match cancel_numeric_content_dag(arena, region, num, den) {
+        Some((reduced_num, reduced_den)) => (reduced_num, reduced_den),
+        None => (num, den),
     };
     if den == ExprId::ONE {
         return (arena.promote_to_base(num), CancelStatus::Exact);
@@ -1915,6 +1942,22 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
     // cancels with zero polynomial arithmetic.
     if let Some(out) = cancel_difference_of_squares(arena, num, den) {
         return (arena.promote_to_base(out), CancelStatus::Exact);
+    }
+    // A single-term numerator whose expansion cannot fit the polynomial term
+    // budget cannot reach the polynomial GCD anyway (`size > CANCEL_MAX_TERMS`
+    // skips it), and materialising it first is exactly the blowup the rational
+    // path exists to avoid: `(a+b+c+d+e)^12` is 1 820 terms and turns a 12-op
+    // fraction into a 13 679-op sum. A single term cannot hide a zero, so
+    // nothing is lost; sums keep the expansion, which is what collapses a
+    // hidden cancellation.
+    if term_count(arena, num) == 1
+        && hidden_zero::has_unexpanded_terms(arena, num)
+        && expansion_terms_bounded(arena, num, CANCEL_MAX_TERMS as u64).is_none()
+    {
+        return (
+            lift_base(arena, build_fraction(arena, region, num, den)),
+            CancelStatus::Exact,
+        );
     }
     // A single small sum denominator: exact trial division before the
     // polynomial GCD, so `(x^2-1)/(x-1)` and `(sin(t)^2-1)/(sin(t)-1)`
@@ -2023,13 +2066,27 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
         let _t = zym_core::timer("r1.cancel.gcd");
         zym_factor::gcd(&pnum, &pden, arena)
     };
-    if poly_is_constant(&g) {
+    let big = arena.big_for(region);
+    let (mut qnum, mut qden) = if poly_is_constant(&g) {
+        // No symbolic factor cancels, but the pair can still share an exact
+        // numeric content (`(6x + 9)/(3y + 6)`), which Layer 1 handles without
+        // expanding; reaching this point means the content lives behind an
+        // expansion, and the cofactors `pnum`/`pden` are already the exact
+        // expanded pair.
+        (pnum, pden)
+    } else {
+        let (Some(qn), Some(qd)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
+            return (fallback(arena), CancelStatus::Exact);
+        };
+        (qn, qd)
+    };
+    // Layer 2: numeric content and denominator clearing on the exact
+    // cofactors, in one `O(terms)` pass. A pair that already is content-free
+    // and positively signed keeps the caller's own DAG — zero rebuilds.
+    let scaled = scale_pair_content(&mut qnum, &mut qden, big).is_some();
+    if poly_is_constant(&g) && !scaled {
         return (fallback(arena), CancelStatus::Exact);
     }
-    let big = arena.big_for(region);
-    let (Some(qnum), Some(qden)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
-        return (fallback(arena), CancelStatus::Exact);
-    };
     let n_expr = qnum.to_dag(arena, region, &gens.gens);
     let d_expr = qden.to_dag(arena, region, &gens.gens);
     let out = if d_expr == ExprId::ONE {
@@ -2307,6 +2364,308 @@ fn rat_parts(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId
     memo.get(&root).copied().unwrap_or((root, ExprId::ONE))
 }
 
+/// Numeric coefficient of one top-level term, read in `O(1)`.
+///
+/// Canonical `Mul` keeps a numeric factor strictly at `children[0]` and marks
+/// it with `NodeFlags::HAS_COEFF`, so a term whose head is any other node
+/// (`Sym`, `Fun`, `Pow`, `Ext`, a coefficient-free product) contributes `1`
+/// after a single op check — no descent, no allocation.
+#[inline]
+fn term_numeric_coeff(arena: &Arena, term: ExprId) -> Coeff8 {
+    match arena.op(term) {
+        Op::Int | Op::Rat => arena.coeff_of(term).unwrap_or(Coeff8::ONE),
+        Op::Mul if arena.node(term).flags & zym_core::NodeFlags::HAS_COEFF != 0 => arena
+            .children_of(term)
+            .first()
+            .and_then(|&c| arena.coeff_of(c))
+            .unwrap_or(Coeff8::ONE),
+        _ => Coeff8::ONE,
+    }
+}
+
+/// Re-bases a coefficient into the scratch `BigArena`.
+///
+/// A big coefficient carries an arena tag, and `Coeff8` arithmetic requires
+/// both operands to live in the arena it is given. The content pass therefore
+/// works in the scratch arena, which the enclosing `ScratchScope` reclaims, so
+/// a pass over a *base*-region pair never appends a temporary `BigVal` to
+/// `base_big`. Inline coefficients — every case but a literal beyond 62 bits —
+/// are returned untouched, and `Arena::intern_int` maps the results back with
+/// content deduplication.
+#[inline]
+fn scratch_coeff(arena: &Arena, c: Coeff8) -> Coeff8 {
+    if c.is_big() {
+        arena.coeff_for(RegionKind::Scratch, c)
+    } else {
+        c
+    }
+}
+
+/// Folds the numeric content over the top-level terms of `id`.
+///
+/// Returns `Some(content)` when the content is not a unit (there is something
+/// to cancel) and `None` otherwise. A side without rational coefficients folds
+/// a `u64` binary GCD and aborts the instant it reaches one, so a primitive
+/// integer side — the 95% case — exits after a single term; only a big
+/// coefficient or an actual rational coefficient falls back to the exact
+/// `Coeff8` rational GCD.
+fn dag_numeric_content(arena: &Arena, id: ExprId) -> Option<Coeff8> {
+    let big = arena.big_for(RegionKind::Scratch);
+    if arena.meta(id).feat_mask & FeatFlags::HAS_RAT == 0 {
+        // `HAS_RAT == 0` proves that no coefficient of this subtree has a
+        // denominator, which is what makes `1` the minimum content: no later
+        // term can divide it further.
+        if let Some(g) = int_content_u64(arena, id) {
+            return if g <= 1 {
+                None
+            } else {
+                Some(Coeff8::from_i128(g as i128, big))
+            };
+        }
+        // A big coefficient: the exact rational fold below covers it.
+    }
+    let content = rational_content(arena, id);
+    if content.is_one(big) {
+        None
+    } else {
+        Some(content)
+    }
+}
+
+/// `u64` content of a side whose coefficients all fit inline; `Some(1)` is
+/// returned as soon as the running GCD reaches one, and `None` when a big
+/// coefficient needs the rational path.
+fn int_content_u64(arena: &Arena, id: ExprId) -> Option<u64> {
+    let additive = arena.op(id) == Op::Add;
+    let count = if additive {
+        arena.children_of(id).len()
+    } else {
+        1
+    };
+    let mut g: u64 = 0;
+    for i in 0..count {
+        let term = if additive {
+            arena.children_of(id)[i]
+        } else {
+            id
+        };
+        let v = term_numeric_coeff(arena, term)
+            .as_small_int()?
+            .unsigned_abs();
+        g = zym_core::coeff::gcd_u64(g, v);
+        if g == 1 {
+            return Some(1);
+        }
+    }
+    Some(g)
+}
+
+/// Rational content of a side: the greatest exact divisor of every top-level
+/// coefficient (`gcd` of the numerators over the `lcm` of the denominators).
+fn rational_content(arena: &Arena, id: ExprId) -> Coeff8 {
+    let big = arena.big_for(RegionKind::Scratch);
+    let additive = arena.op(id) == Op::Add;
+    let count = if additive {
+        arena.children_of(id).len()
+    } else {
+        1
+    };
+    let mut content = Coeff8::ZERO;
+    for i in 0..count {
+        let term = if additive {
+            arena.children_of(id)[i]
+        } else {
+            id
+        };
+        content = content.content_gcd(scratch_coeff(arena, term_numeric_coeff(arena, term)), big);
+    }
+    content
+}
+
+/// Number of top-level additive terms (`1` for anything that is not an `Add`).
+#[inline]
+fn term_count(arena: &Arena, id: ExprId) -> usize {
+    if arena.op(id) == Op::Add {
+        arena.children_of(id).len()
+    } else {
+        1
+    }
+}
+
+/// Multiplies one top-level term by the exact rational `scale`.
+#[inline]
+fn scale_term(arena: &Arena, region: RegionKind, term: ExprId, scale: Coeff8) -> ExprId {
+    let big = arena.big_for(RegionKind::Scratch);
+    match arena.op(term) {
+        Op::Int | Op::Rat => {
+            let coeff = scratch_coeff(arena, arena.coeff_of(term).unwrap_or(Coeff8::ONE));
+            arena.intern_int(region, coeff.mul(scale, big))
+        }
+        Op::Mul if arena.node(term).flags & zym_core::NodeFlags::HAS_COEFF != 0 => {
+            let children = arena.children_of(term);
+            let coeff_node = children[0];
+            let coeff = scratch_coeff(arena, arena.coeff_of(coeff_node).unwrap_or(Coeff8::ONE))
+                .mul(scale, big);
+            let rest = &children[1..];
+            if coeff.is_one(big) {
+                match rest {
+                    [] => ExprId::ONE,
+                    [only] => *only,
+                    _ => arena.mul_precano_in(region, rest),
+                }
+            } else {
+                let coeff_id = arena.intern_int(region, coeff);
+                let mut factors: smallvec::SmallVec<[ExprId; 8]> =
+                    smallvec::SmallVec::with_capacity(rest.len() + 1);
+                factors.push(coeff_id);
+                factors.extend_from_slice(rest);
+                arena.mul_precano_in(region, &factors)
+            }
+        }
+        _ => {
+            let coeff_id = arena.intern_int(region, scale);
+            arena.mul(region, &[coeff_id, term])
+        }
+    }
+}
+
+/// Multiplies every top-level term of `id` by the exact rational `scale`.
+fn scale_side(arena: &Arena, region: RegionKind, id: ExprId, scale: Coeff8) -> ExprId {
+    match arena.op(id) {
+        Op::Add => {
+            let mut terms: Vec<ExprId> = Vec::with_capacity(arena.children_of(id).len());
+            for &t in arena.children_of(id) {
+                terms.push(scale_term(arena, region, t, scale));
+            }
+            arena.add(region, &terms)
+        }
+        _ => scale_term(arena, region, id, scale),
+    }
+}
+
+/// Cancels the exact numeric content of a `(num, den)` pair at the DAG level.
+///
+/// Works on the *unexpanded* shapes, so `(6*(a+b+c+d+e)^12)/(9*f*g*h)` reduces
+/// to `(2*(a+b+c+d+e)^12)/(3*f*g*h)` without expanding the power, and
+/// transcendental summations such as `(2*sin(x) + 4*cos(x))/(6*sin(x) + 2)`
+/// reduce term-wise. Over Q it also clears rational coefficient denominators
+/// (`(x/2 + 1/2)/(x/3 + 1/3)` becomes `(3x + 3)/(2x + 2)`) and normalizes a
+/// negative denominator sign, folding all three into one scaling pass.
+///
+/// Returns `None` — after at most one term of the smaller side — whenever the
+/// content is a unit, which is the pairwise-coprime case this path must never
+/// slow down. No node is interned, no `ScratchScope` is entered and no
+/// allocation is made before that decision; the denominator's sign is only
+/// normalized as part of a scaling pass that has content to remove anyway.
+fn cancel_numeric_content_dag(
+    arena: &Arena,
+    region: RegionKind,
+    num: ExprId,
+    den: ExprId,
+) -> Option<(ExprId, ExprId)> {
+    // A zero numerator or an empty side has no content to pull out.
+    if num == ExprId::ZERO || den == ExprId::ONE {
+        return None;
+    }
+    // Nodes are interned in `region` (the caller's build region), while
+    // coefficient *arithmetic* always runs in the scratch arena, so a temporary
+    // `BigVal` is reclaimed with the scratch scope instead of landing in
+    // `base_big`. A pair assembled from single factors keeps the children's own
+    // region, so the sides — and the build region — can disagree; every
+    // coefficient is re-based by `scratch_coeff` and re-interned through
+    // `Arena::intern_int`, which makes the mixed case safe.
+    let big = arena.big_for(RegionKind::Scratch);
+    // Both sides integral: a unit content is minimal (`gcd(1, n) == 1`), so the
+    // harder side is never even scanned. The moment a rational coefficient is
+    // anywhere in the pair, `1/2` divides `1` and the fold has to visit both
+    // sides.
+    let integer_pair =
+        (arena.meta(num).feat_mask | arena.meta(den).feat_mask) & FeatFlags::HAS_RAT == 0;
+    let content = if integer_pair {
+        // Scan the side with fewer top-level terms first: a product-shaped side
+        // (`9*f*g*h`) is decided by its own coefficient alone.
+        let (first, second) = if term_count(arena, num) <= term_count(arena, den) {
+            (num, den)
+        } else {
+            (den, num)
+        };
+        match int_content_pair(arena, first, second) {
+            // The content is a unit: `gcd(1, n) == 1` is already the answer, so
+            // the pair is left alone. A sign-only normalisation is *not* done
+            // here — the polynomial stage normalises the denominator leading
+            // coefficient, and rewriting a pair that needs no scaling would
+            // wrap already-canonical terms for no gain.
+            Some(g) if g <= 1 => return None,
+            Some(g) => Coeff8::from_i128(g as i128, big),
+            // A big coefficient after the inline fold: the exact rational GCD
+            // covers every representation.
+            None => rational_content(arena, num).content_gcd(rational_content(arena, den), big),
+        }
+    } else {
+        rational_content(arena, num).content_gcd(rational_content(arena, den), big)
+    };
+    let has_content = !content.is_one(big);
+    if !has_content || content.is_zero(big) {
+        // Nothing to cancel (zero content means every coefficient is zero).
+        return None;
+    }
+    // One combined scale: `1/content` clears the content, and the same pass
+    // flips both sides when the denominator's leading coefficient is negative,
+    // so the sign normalisation costs no extra traversal.
+    let mut scale = content.recip(big)?;
+    // The leading denominator sign uses the same structural verdict as
+    // `cancel_difference_of_squares`: a numeric leaf, a term with a negative
+    // coefficient, a negative odd power, or a sum whose terms are all negative.
+    if is_negative_leading(arena, den) {
+        scale = scale.neg(big);
+    }
+    Some((
+        scale_side(arena, region, num, scale),
+        scale_side(arena, region, den, scale),
+    ))
+}
+
+/// Integer content over both sides of a pair, aborting the instant it reaches
+/// one; `None` when a coefficient needs the exact rational GCD.
+fn int_content_pair(arena: &Arena, first: ExprId, second: ExprId) -> Option<u64> {
+    let g = int_content_u64(arena, first)?;
+    if g <= 1 {
+        return Some(1);
+    }
+    let d = int_content_u64(arena, second)?;
+    Some(zym_core::coeff::gcd_u64(g, d))
+}
+
+/// Cancels the exact numeric content of a quotient and nothing else.
+///
+/// This is the transcendental-safe subset of [`cancel`]: it splits `expr` into
+/// a `(num, den)` pair structurally, runs [`cancel_numeric_content_dag`] and
+/// rebuilds the fraction, with no polynomial conversion, no GCD and no
+/// expansion. `(2*sin(x) + 4*cos(x))/(6*sin(x) + 2)` therefore reduces to
+/// `(sin(x) + 2*cos(x))/(3*sin(x) + 1)` — a shape [`cancel`] cannot reach,
+/// because a trigonometric quotient never becomes a polynomial over Q.
+///
+/// Returns `expr` unchanged (in `O(1)` for a denominator-free input) when there
+/// is no content to cancel.
+pub fn cancel_numeric_content(arena: &Arena, expr: ExprId) -> ExprId {
+    if arena.meta(expr).feat_mask & FeatFlags::HAS_NON_POS_INT_POW == 0 {
+        return expr;
+    }
+    let home = region_of(expr);
+    let Some((num, den)) = flat_quotient_parts(arena, home, expr) else {
+        return expr;
+    };
+    if den == ExprId::ONE {
+        return expr;
+    }
+    match cancel_numeric_content_dag(arena, home, num, den) {
+        Some((reduced_num, reduced_den)) => {
+            lift_base(arena, build_fraction(arena, home, reduced_num, reduced_den))
+        }
+        None => expr,
+    }
+}
+
 /// `true` when the canonical leading coefficient of `den` is negative.
 ///
 /// The leading term is selected under lexicographic order with symbols sorted
@@ -2349,6 +2708,59 @@ fn denominator_is_negative(arena: &Arena, region: RegionKind, den: ExprId) -> bo
     poly.coeff_of(best).is_negative(arena.big_for(region))
 }
 
+/// Divides the joint numeric content out of a polynomial pair and clears any
+/// remaining rational coefficient denominators, in one `O(terms)` pass.
+///
+/// `zym_factor::gcd` is primitive by design — Brown/Zippel interpolation and
+/// the factorization kernels need primitive operands — so the numeric content
+/// always survives the symbolic division: the GCD of `6x + 9` and `3y + 6` is a
+/// unit even though both sides carry `3`, and the cofactors of
+/// `(4x^2 - 4)/(6x - 6)` after dividing by `x - 1` are `4x + 4` over `6`. This
+/// pass removes that content, and normalizes a negative leading denominator
+/// coefficient in the same scaling, which is what makes `(-2x - 2)/(-2y - 2)`
+/// print as `(x + 1)/(y + 1)`.
+///
+/// Returns the applied rational scale, or `None` when the pair already was
+/// content-free, integral and positively signed — in which case the caller
+/// keeps its own (possibly unexpanded) DAG instead of rebuilding one from the
+/// polynomial pair.
+fn scale_pair_content(
+    qnum: &mut MPoly,
+    qden: &mut MPoly,
+    big: &zym_core::BigArena,
+) -> Option<Coeff8> {
+    // One `O(terms)` scan per side, with an early exit as soon as the content
+    // reaches one: a primitive integer pair never touches the arena.
+    let (cn, ln) = qnum.int_content_and_clear_denoms(big);
+    let (cd, ld) = qden.int_content_and_clear_denoms(big);
+    let content = if ln.is_one(big) && ld.is_one(big) && cn.is_one(big) && cd.is_one(big) {
+        Coeff8::ONE
+    } else {
+        cd.content_gcd(cn, big)
+    };
+    if content.is_one(big) {
+        // Nothing to divide out. A sign-only flip is left to the caller's own
+        // DAG: rebuilding a pair that needs no scaling would replace an
+        // unexpanded numerator with its expansion for no gain.
+        return None;
+    }
+    let mut scale = content.recip(big)?;
+    // A negative leading denominator coefficient flips both sides, folded into
+    // the same scaling pass.
+    if let Some(&lead) = qden.coeffs.first() {
+        if lead.is_negative(big) {
+            scale = scale.neg(big);
+        }
+    }
+    for c in qnum.coeffs.iter_mut() {
+        *c = c.mul(scale, big);
+    }
+    for c in qden.coeffs.iter_mut() {
+        *c = c.mul(scale, big);
+    }
+    Some(scale)
+}
+
 /// Cancels a flattened polynomial pair over Q (structural strip + factored
 /// trial division + exact GCD for small unfactored denominators).
 fn cancel_flat_pair(
@@ -2374,6 +2786,24 @@ fn cancel_flat_pair(
     if arena.coeff_of(num).is_some() {
         return (num, den);
     }
+    // Layer 1: exact numeric content and the denominator sign are visible
+    // without expanding either side, so they are folded in before any probe,
+    // factor scan or polynomial conversion. A coprime flat pair — the shape
+    // this path exists for — is rejected after one term of the smaller side.
+    let (num, den) = match cancel_numeric_content_dag(arena, region, num, den) {
+        Some((reduced_num, reduced_den)) => (reduced_num, reduced_den),
+        None => (num, den),
+    };
+    if den == ExprId::ONE {
+        // The content scaling removed the whole denominator. A numerator that
+        // still hides products keeps the historical distribution so a hidden
+        // zero collapses; an already-flat one is its own result.
+        return if arena.meta(num).feat_mask & FeatFlags::HAS_UNEXPANDED != 0 {
+            (expand(arena, num), ExprId::ONE)
+        } else {
+            (num, ExprId::ONE)
+        };
+    }
     // An unexpanded numerator can hide a zero or a monomial factor behind a
     // `Mul`/`Pow` (the symmetric stamp subtraction `a + b - (a + b)` is the
     // canonical example). Probe first: a non-zero F_p image is an exact proof,
@@ -2392,7 +2822,17 @@ fn cancel_flat_pair(
     {
         match hidden_zero::resolve_pair(arena, region, num, den) {
             hidden_zero::HiddenZero::Zero => return (ExprId::ZERO, ExprId::ONE),
-            hidden_zero::HiddenZero::Coprime => return (num, den),
+            // Coprime as polynomials, yet the unexpanded numerator may hide a
+            // content that the denominator's content can cancel:
+            // `((x+2)^2 - (x-2)^2)/(16y + 8)` is `8x/(16y + 8)`. Only a
+            // denominator with a non-unit content is worth one bounded
+            // expansion; everything else keeps the zero-work answer.
+            hidden_zero::HiddenZero::Coprime => {
+                let hidden = den_has_content(arena, den) || coefficient_hides_content(arena, num);
+                if !hidden || !expandable_within(arena, num) {
+                    return (num, den);
+                }
+            }
             hidden_zero::HiddenZero::Reduced {
                 num: reduced_num,
                 den: reduced_den,
@@ -2482,7 +2922,7 @@ fn cancel_flat_pair(
                             den_factors.push(arena.intern_int(region, coeff));
                         }
                         let d_expr = arena.mul(region, &den_factors);
-                        return (n_expr, d_expr);
+                        return finish_pair(arena, region, n_expr, d_expr);
                     }
                 }
             }
@@ -2507,17 +2947,165 @@ fn cancel_flat_pair(
         return (num, den);
     }
     let g = zym_factor::gcd(&pnum, &pden, arena);
-    if poly_is_constant(&g) {
+    let big = arena.big_for(region);
+    let symbolic = !poly_is_constant(&g);
+    let (mut qnum, mut qden) = if symbolic {
+        let (Some(qn), Some(qd)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
+            return (num, den);
+        };
+        (qn, qd)
+    } else {
+        // A unit symbolic GCD; only the numeric content can still cancel.
+        (pnum, pden)
+    };
+    // Layer 2: content + denominator clearing over the exact cofactors. A pair
+    // with nothing to scale keeps the caller's own (possibly unexpanded) DAG.
+    let scaled = scale_pair_content(&mut qnum, &mut qden, big).is_some();
+    if !symbolic && !scaled {
         return (num, den);
     }
-    let big = arena.big_for(region);
-    let (Some(qnum), Some(qden)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
-        return (num, den);
-    };
-    (
+    finish_pair(
+        arena,
+        region,
         qnum.to_dag(arena, region, &gens.gens),
         qden.to_dag(arena, region, &gens.gens),
     )
+}
+
+/// Final Layer-1 pass on a rebuilt pair.
+///
+/// A stage that expands the numerator (the factored trial division, or the
+/// polynomial GCD with a unit result) can expose a numeric content the input
+/// hid, so every rebuilt pair passes through the same exact content scan before
+/// it leaves. A pair that is already content-free returns unchanged, in one
+/// term of the smaller side.
+fn finish_pair(arena: &Arena, region: RegionKind, num: ExprId, den: ExprId) -> (ExprId, ExprId) {
+    match cancel_numeric_content_dag(arena, region, num, den) {
+        Some((reduced_num, reduced_den)) => (reduced_num, reduced_den),
+        None => (num, den),
+    }
+}
+
+/// `true` when `den`'s top-level terms share a non-unit numeric content.
+///
+/// This is the cheap gate for the bounded "hidden content" retry: a laurent or
+/// plain denominator without content cannot start cancelling anything, so the
+/// coprime verdict is final for it.
+fn den_has_content(arena: &Arena, den: ExprId) -> bool {
+    dag_numeric_content(arena, den).is_some()
+}
+
+/// `true` when a product's numeric coefficient sits on top of a sum, so the
+/// top-level coefficient is not the side's content.
+///
+/// `2*(x/2 + y/4)` has leading coefficient `2` but content `1`: the rational
+/// coefficients are inside the sum, and only distributing the product exposes
+/// them. Such a side must not settle for the coprime verdict of the structural
+/// probe, which cannot see through the unexpanded product.
+fn coefficient_hides_content(arena: &Arena, id: ExprId) -> bool {
+    if arena.op(id) != Op::Mul || arena.node(id).flags & zym_core::NodeFlags::HAS_COEFF == 0 {
+        return false;
+    }
+    let children = arena.children_of(id);
+    children[1..].iter().any(|&c| arena.op(c) == Op::Add)
+}
+
+/// `true` when expanding `id` stays inside [`CONTENT_RETRY_TERMS`] monomials.
+///
+/// The retry that pulls a hidden content out from behind an unexpanded
+/// numerator costs one expansion, so it is only taken when the numerator cannot
+/// blow up: `(x + 2)^2 - (x - 2)^2` qualifies (six monomials) while
+/// `(a + b + c + d + e)^12` is rejected on its first factor.
+fn expandable_within(arena: &Arena, id: ExprId) -> bool {
+    expansion_terms_bounded(arena, id, CONTENT_RETRY_TERMS).is_some()
+}
+
+/// Maximum monomial count the hidden-content retry is allowed to expand.
+const CONTENT_RETRY_TERMS: u64 = 256;
+
+/// Upper bound on the number of monomials `root` expands to, or `None` when the
+/// bound exceeds `limit`.
+///
+/// `Add` sums, `Mul` multiplies and `Pow(base, k)` is bounded by the number of
+/// `k`-element multisets of the base's monomials, `C(n + k - 1, k)` — which is
+/// exact for a sum of `n` distinct monomials and far tighter than `n^k`
+/// (`(x + 1)^20` is 21, not a million). The bound ignores like-term collection
+/// on purpose: it must never under-estimate the expansion.
+fn expansion_terms_bounded(arena: &Arena, root: ExprId, limit: u64) -> Option<u64> {
+    let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
+    let mut sizes: HashMap<ExprId, u64> = HashMap::default();
+    while let Some((id, expanded)) = stack.pop() {
+        if sizes.contains_key(&id) {
+            continue;
+        }
+        let children = arena.children_of(id);
+        if !expanded && !children.is_empty() {
+            stack.push((id, true));
+            for &c in children {
+                if c != id && !sizes.contains_key(&c) {
+                    stack.push((c, false));
+                }
+            }
+            continue;
+        }
+        let size = match arena.op(id) {
+            Op::Add => {
+                let mut total: u64 = 0;
+                for &c in children {
+                    total = total.saturating_add(*sizes.get(&c)?);
+                    if total > limit {
+                        return None;
+                    }
+                }
+                total
+            }
+            Op::Mul => {
+                let mut total: u64 = 1;
+                for &c in children {
+                    total = total.saturating_mul(*sizes.get(&c)?);
+                    if total > limit {
+                        return None;
+                    }
+                }
+                total
+            }
+            Op::Pow => {
+                let base = *sizes.get(children.first()?)?;
+                match children.get(1).and_then(|&e| int_exp(arena, e)) {
+                    // A power `expand` actually distributes: bounded by the
+                    // number of monomial multisets of the base.
+                    Some(e) if e >= 0 => multiset_power_bounded(base, e as u64, limit)?,
+                    // A negative, fractional or symbolic exponent is left alone
+                    // by `expand`, so it stays a single term.
+                    _ => 1,
+                }
+            }
+            _ => 1,
+        };
+        if size > limit {
+            return None;
+        }
+        sizes.insert(id, size);
+    }
+    sizes.get(&root).copied()
+}
+
+/// `C(n + k - 1, k)`, the number of `k`-element multisets of `n` monomials,
+/// saturated to `None` above `limit`.
+fn multiset_power_bounded(n: u64, k: u64, limit: u64) -> Option<u64> {
+    if k == 0 || n <= 1 {
+        return Some(1);
+    }
+    let top = n as u128 + k as u128 - 1;
+    let steps = (k as u128).min(top - k as u128);
+    let mut acc: u128 = 1;
+    for i in 1..=steps {
+        acc = acc * (top - steps + i) / i;
+        if acc > limit as u128 {
+            return None;
+        }
+    }
+    Some(acc as u64)
 }
 
 /// Flattens `expr` into `(numerator, denominator)` with a positive leading
@@ -2539,12 +3127,17 @@ pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
     // Skip the full shape scan and split directly.
     // The overwhelmingly common `num * den^-1` shape can be resolved by the
     // read-only probe without a scratch scope: a non-zero image is an exact
-    // coprime proof and a zero image gates the exact zero stages.
+    // coprime proof and a zero image gates the exact zero stages. A product
+    // whose coefficient hides an inner sum (`2*(x/2 + y/4)`) is the exception:
+    // its structural coefficient is not its content, so the flattening below
+    // has to run before the pair is final.
     if let Some((num, den)) = simple_quotient(arena, expr) {
-        match hidden_zero::probe_pair_readonly(arena, num, den) {
-            hidden_zero::HiddenZero::Coprime => return (num, den),
-            hidden_zero::HiddenZero::Zero => return (ExprId::ZERO, ExprId::ONE),
-            _ => {}
+        if !coefficient_hides_content(arena, num) {
+            match hidden_zero::probe_pair_readonly(arena, num, den) {
+                hidden_zero::HiddenZero::Coprime => return (num, den),
+                hidden_zero::HiddenZero::Zero => return (ExprId::ZERO, ExprId::ONE),
+                _ => {}
+            }
         }
     }
     let _scratch = zym_core::ScratchScope::enter(arena);
@@ -2556,6 +3149,13 @@ pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
             None => rat_parts(arena, region, expr),
         }
     };
+    // Layer 1: fold the exact numeric content (and a negative denominator
+    // sign) into one scaling pass before any structural or polynomial stage.
+    // The coprime case exits on the first term of the smaller side.
+    if let Some((reduced_num, reduced_den)) = cancel_numeric_content_dag(arena, region, num, den) {
+        num = reduced_num;
+        den = reduced_den;
+    }
     if denominator_is_negative(arena, region, den) {
         num = arena.neg(region, num);
         den = arena.neg(region, den);

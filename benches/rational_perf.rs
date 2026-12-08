@@ -829,6 +829,44 @@ fn r2_hidden_zero_bench(a: &Arena) {
     });
     report("R2 large coprime power ^12", n, secs, "");
 
+    // 3b. Numeric content behind an unexpanded power. The content scan folds
+    //     the top-level coefficients and never expands, so `(sum)^12` stays a
+    //     single node: expanding it would be 1 820 terms.
+    let content = mul(
+        a,
+        &[
+            int(a, 6),
+            powi(a, sum5, 12),
+            inv(a, mul(a, &[int(a, 9), sf, sg, sh])),
+        ],
+    );
+    let content_out = rat_normal(a, content);
+    let content_ops = a.meta(content_out).n_ops;
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, content));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, content));
+    });
+    report(
+        "R2 numeric content ^12 (no expansion)",
+        n,
+        secs,
+        &format!("{content_ops} ops"),
+    );
+    let n = auto_iters(|| {
+        std::hint::black_box(cancel(a, content));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(cancel(a, content));
+    });
+    report(
+        "R2 numeric content ^12 cancel",
+        n,
+        secs,
+        &format!("{} ops", a.meta(cancel(a, content)).n_ops),
+    );
+
     // 4a. 2,500-op linear hidden zero: probe zero + exact accumulator.
     let terms: Vec<ExprId> = (0..2500).map(|i| powi(a, x, i as i64)).collect();
     let big_sum = add(a, &terms);

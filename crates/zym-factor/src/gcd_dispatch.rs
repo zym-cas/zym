@@ -41,6 +41,13 @@ pub struct GcdOutcome {
 }
 
 /// GCD over `Q`; the result is primitive with a positive leading coefficient.
+///
+/// Primitive is the contract, not an implementation detail: stage 0 strips the
+/// numeric content (`zpoly::primitive_positive`) before Brown/Zippel see the
+/// operands, and their interpolation and trial divisions rely on primitive
+/// inputs. Callers that need the *numeric* content as well — `cancel` and
+/// `rat_normal` do, since `6x + 9` and `3y + 6` have a unit GCD but the content
+/// `3` — must compute it separately (`MPoly::int_content_and_clear_denoms`).
 pub fn gcd(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
     gcd_with_info(a, b, arena).gcd
 }
