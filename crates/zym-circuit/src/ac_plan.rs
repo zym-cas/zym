@@ -6,8 +6,6 @@
 //! `(a0, a1)` coefficient table (`Z(s) = a0 + a1*s`), so no ordering, symbolic
 //! factorization or heap allocation happens in the inner loop.
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
@@ -155,6 +153,34 @@ impl AcScratch {
             self.x.resize(n, [0.0, 0.0]);
         }
     }
+}
+
+struct TileGuard {
+    re: Vec<f64>,
+    im: Vec<f64>,
+}
+
+impl Drop for TileGuard {
+    fn drop(&mut self) {
+        let re = std::mem::take(&mut self.re);
+        let im = std::mem::take(&mut self.im);
+        RUN_TILE.with(|cell| {
+            let mut bufs = cell.borrow_mut();
+            bufs.0 = re;
+            bufs.1 = im;
+        });
+    }
+}
+
+thread_local! {
+    /// Reusable tile buffers for the SIMD sensitivity sweep (zero allocation
+    /// after the first warm-up call).
+    static RUN_TILE: RefCell<(Vec<f64>, Vec<f64>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+    /// Frequency-local scratch for the coupled DC→AC adjoint (zero allocation
+    /// after the first warm-up call).
+    static COUPLED_AC_SCRATCH: RefCell<AcScratch> = RefCell::new(AcScratch::default());
+    static COUPLED_SEL: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -356,11 +382,14 @@ fn visit_stamps(
                 add_rhs(b, scalar);
             }
             Element::Isrc { p, n: q, .. } => {
+                // SPICE drives positive current from N+ to N- *inside* the
+                // source, so the injected node current is -I at N+ and +I at
+                // N- (the opposite of a naive RHS stamp).
                 if let Some(i) = node(*p) {
-                    add_rhs(i, scalar);
+                    add_rhs(i, -scalar);
                 }
                 if let Some(i) = node(*q) {
-                    add_rhs(i, -scalar);
+                    add_rhs(i, scalar);
                 }
             }
         }
@@ -487,7 +516,7 @@ fn compile_derivs(
                 d.rhs_a = brow(*branch);
             }
             Element::Isrc { p, n: q, .. } => {
-                d.rhs = 1.0;
+                d.rhs = -1.0;
                 d.rhs_a = nrow(*p);
                 d.rhs_b = nrow(*q);
             }
@@ -1055,12 +1084,12 @@ impl SparseAcPlan {
                     }
                     Element::Isrc { p, n: q, .. } => {
                         if let Some(i) = pad(*p) {
-                            rhs[i][0] += v[0];
-                            rhs[i][1] += v[1];
-                        }
-                        if let Some(i) = pad(*q) {
                             rhs[i][0] -= v[0];
                             rhs[i][1] -= v[1];
+                        }
+                        if let Some(i) = pad(*q) {
+                            rhs[i][0] += v[0];
+                            rhs[i][1] += v[1];
                         }
                     }
                 }
@@ -1105,6 +1134,32 @@ impl SparseAcPlan {
         sens_re: &mut [f64],
         sens_im: &mut [f64],
         stride: usize,
+    ) -> Result<Complex64, AcSweepError> {
+        self.solve_stamped_impl_with(
+            s,
+            scratch,
+            freq_index,
+            sel,
+            write_sens,
+            sens_re,
+            sens_im,
+            stride,
+            &self.derivs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_stamped_impl_with(
+        &self,
+        s: Complex64,
+        scratch: &mut AcScratch,
+        freq_index: usize,
+        sel: &[u32],
+        write_sens: bool,
+        sens_re: &mut [f64],
+        sens_im: &mut [f64],
+        stride: usize,
+        derivs: &[ElemDerivStamp],
     ) -> Result<Complex64, AcSweepError> {
         {
             let vals = &mut scratch.vals;
@@ -1160,7 +1215,7 @@ impl SparseAcPlan {
             }
             let x_perm = &scratch.x_perm;
             for (k, &elem) in sel.iter().enumerate() {
-                let d = &self.derivs[elem as usize];
+                let d = &derivs[elem as usize];
                 let mut acc = [0.0, 0.0];
                 if d.a0 != 0.0 || d.a1 != 0.0 {
                     let dv = [d.a0 + d.a1 * s[0], d.a1 * s[1]];
@@ -1182,7 +1237,12 @@ impl SparseAcPlan {
         Ok(output)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn schedule(&self) -> ComplexSched<'_> {
+        self.schedule_with(&self.derivs)
+    }
+
+    fn schedule_with<'a>(&'a self, derivs: &'a [ElemDerivStamp]) -> ComplexSched<'a> {
         ComplexSched {
             n: self.n,
             n_slots: self.n_slots,
@@ -1203,7 +1263,7 @@ impl SparseAcPlan {
             adj_rhs: &self.adj_rhs,
             out_p_perm: self.out_p_perm,
             out_n_perm: self.out_n_perm,
-            derivs: &self.derivs,
+            derivs,
         }
     }
 
@@ -1223,6 +1283,7 @@ impl SparseAcPlan {
         sens_re: &mut [f64],
         sens_im: &mut [f64],
         sens_stride: usize,
+        derivs: &[ElemDerivStamp],
     ) -> Result<(), AcSweepError>
     where
         F: Fn(usize) -> (f64, f64) + Sync,
@@ -1231,7 +1292,7 @@ impl SparseAcPlan {
         if kernel == Kernel::Scalar || n_freq < w {
             for i in 0..n_freq {
                 let (sr, si) = get(i);
-                let value = self.solve_stamped_impl(
+                let value = self.solve_stamped_impl_with(
                     [sr, si],
                     scratch,
                     i,
@@ -1240,13 +1301,14 @@ impl SparseAcPlan {
                     sens_re,
                     sens_im,
                     sens_stride,
+                    derivs,
                 )?;
                 out_re[i] = value[0];
                 out_im[i] = value[1];
             }
             return Ok(());
         }
-        let sched = self.schedule();
+        let sched = self.schedule_with(derivs);
         let n_sel = sel.len();
         // Sensitivity output is element-major, so writing one 64-byte SIMD
         // row per element per block touches n_sel distant pages. Accumulate
@@ -1254,16 +1316,21 @@ impl SparseAcPlan {
         // out as one contiguous run instead.
         const TILE_BLOCKS: usize = 16;
         let tile_freq = TILE_BLOCKS * w;
-        let mut tile_re = if write_sens {
-            vec![0.0f64; n_sel * tile_freq]
-        } else {
-            Vec::new()
-        };
-        let mut tile_im = if write_sens {
-            vec![0.0f64; n_sel * tile_freq]
-        } else {
-            Vec::new()
-        };
+        let mut guard = RUN_TILE.with(|cell| {
+            let mut bufs = cell.borrow_mut();
+            TileGuard {
+                re: std::mem::take(&mut bufs.0),
+                im: std::mem::take(&mut bufs.1),
+            }
+        });
+        if write_sens && guard.re.len() < n_sel * tile_freq {
+            guard.re.resize(n_sel * tile_freq, 0.0);
+            guard.im.resize(n_sel * tile_freq, 0.0);
+        }
+        let TileGuard {
+            re: tile_re,
+            im: tile_im,
+        } = &mut guard;
         let mut tile_start = 0usize;
         let mut block = 0usize;
         while block + w <= n_freq {
@@ -1329,7 +1396,7 @@ impl SparseAcPlan {
         }
         for i in block..n_freq {
             let (sr, si) = get(i);
-            let value = self.solve_stamped_impl(
+            let value = self.solve_stamped_impl_with(
                 [sr, si],
                 scratch,
                 i,
@@ -1338,6 +1405,7 @@ impl SparseAcPlan {
                 sens_re,
                 sens_im,
                 sens_stride,
+                derivs,
             )?;
             out_re[i] = value[0];
             out_im[i] = value[1];
@@ -1377,6 +1445,7 @@ impl SparseAcPlan {
             sens_re,
             sens_im,
             sens_stride,
+            &self.derivs,
         )
     }
 
@@ -1441,6 +1510,7 @@ impl SparseAcPlan {
                             &mut [],
                             &mut [],
                             n_freq,
+                            &self.derivs,
                         )
                     }));
                 }
@@ -1684,6 +1754,7 @@ impl SparseAcPlan {
                     &mut [],
                     &mut [],
                     n_freq,
+                    &self.derivs,
                 )?;
             }
             Ok(())
@@ -1723,6 +1794,7 @@ impl SparseAcPlan {
                                 &mut [],
                                 &mut [],
                                 n_freq,
+                                &self.derivs,
                             )?;
                         }
                         Ok(())
@@ -1814,6 +1886,7 @@ impl SparseAcPlan {
                     &mut [],
                     &mut [],
                     n_freq,
+                    &self.derivs,
                 )?;
             }
             Ok(())
@@ -1853,6 +1926,7 @@ impl SparseAcPlan {
                                 &mut [],
                                 &mut [],
                                 n_freq,
+                                &self.derivs,
                             )?;
                         }
                         Ok(())
@@ -2002,7 +2076,234 @@ impl SparseAcPlan {
             sens_re,
             sens_im,
             n_freq,
+            &self.derivs,
         )
+    }
+
+    /// Clone of this plan with a different output node pair (the compiled
+    /// topology, ordering and factorisation schedule are reused verbatim).
+    pub(crate) fn with_output(&self, out_p: NodeId, out_n: NodeId) -> Self {
+        let mut plan = self.clone();
+        plan.out_p = plan.netlist.node_unknown(out_p);
+        plan.out_n = plan.netlist.node_unknown(out_n);
+        let mut adj_rhs = vec![0.0f64; plan.n];
+        let mut inv_col = vec![0usize; plan.n];
+        for (k, &c) in plan.plan.col_perm.iter().enumerate() {
+            inv_col[c] = k;
+        }
+        for (k, &c) in plan.plan.col_perm.iter().enumerate() {
+            if Some(c) == plan.out_p {
+                adj_rhs[k] += 1.0;
+            }
+            if Some(c) == plan.out_n {
+                adj_rhs[k] -= 1.0;
+            }
+        }
+        plan.out_p_perm = plan.out_p.map(|i| inv_col[i]);
+        plan.out_n_perm = plan.out_n.map(|i| inv_col[i]);
+        plan.adj_rhs = adj_rhs;
+        plan
+    }
+
+    /// One compiled element derivative stamp (already in permuted coordinates).
+    pub(crate) fn element_stamp(&self, index: usize) -> ElemDerivStamp {
+        self.derivs[index]
+    }
+
+    /// Maps an original `(row, col)` MNA position to a contraction stamp in the
+    /// factorisation's permuted coordinates.
+    pub(crate) fn map_stamp(&self, row: usize, col: usize, a0: f64, a1: f64) -> ElemDerivStamp {
+        let pad = self.n as u32;
+        let mut inv_row = vec![0usize; self.n];
+        let mut inv_col = vec![0usize; self.n];
+        for (k, &r) in self.plan.row_perm.iter().enumerate() {
+            inv_row[r] = k;
+        }
+        for (k, &c) in self.plan.col_perm.iter().enumerate() {
+            inv_col[c] = k;
+        }
+        ElemDerivStamp {
+            row_a: if row < self.n {
+                inv_row[row] as u32
+            } else {
+                pad
+            },
+            row_b: pad,
+            col_a: if col < self.n {
+                inv_col[col] as u32
+            } else {
+                pad
+            },
+            col_b: pad,
+            a0,
+            a1,
+            rhs_a: pad,
+            rhs_b: pad,
+            rhs: 0.0,
+        }
+    }
+
+    /// Builds a rank-one contraction stamp from original MNA coordinates.
+    pub(crate) fn map_rank_one(
+        &self,
+        r0: usize,
+        r1: Option<usize>,
+        c0: usize,
+        c1: Option<usize>,
+        a0: f64,
+        a1: f64,
+    ) -> ElemDerivStamp {
+        let pad = self.n as u32;
+        let mut inv_row = vec![0usize; self.n];
+        let mut inv_col = vec![0usize; self.n];
+        for (k, &r) in self.plan.row_perm.iter().enumerate() {
+            inv_row[r] = k;
+        }
+        for (k, &c) in self.plan.col_perm.iter().enumerate() {
+            inv_col[c] = k;
+        }
+        ElemDerivStamp {
+            row_a: if r0 < self.n { inv_row[r0] as u32 } else { pad },
+            row_b: r1.map(|r| inv_row[r] as u32).unwrap_or(pad),
+            col_a: if c0 < self.n { inv_col[c0] as u32 } else { pad },
+            col_b: c1.map(|c| inv_col[c] as u32).unwrap_or(pad),
+            a0,
+            a1,
+            rhs_a: pad,
+            rhs_b: pad,
+            rhs: 0.0,
+        }
+    }
+
+    /// The out-of-netlist reactive stamps `(row, col, value_index)` in original
+    /// MNA coordinates.
+    pub(crate) fn extra_reactive_entries(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.extra_react
+            .iter()
+            .map(|entry| (entry.row, entry.col, entry.index))
+    }
+
+    /// One frequency sweep that returns the forward response **and** the
+    /// per-frequency unit-adjoint contraction of every supplied stamp.
+    ///
+    /// `stamp_re[e * n_freq + k]` / `stamp_im[...]` equal
+    /// `-Re/ -Im( mu_k^T dA_e z_k )` with `A_k^T mu_k = c` for the plan's
+    /// compiled output functional `c`. A caller with a complex cotangent
+    /// `alpha_k = u_k - j v_k` contracts
+    /// `W_e = sum_k (u_k * stamp_re + v_k * stamp_im)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coupled_sweep_into(
+        &self,
+        values: &[f64],
+        omegas: &[f64],
+        stamps: &[ElemDerivStamp],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        stamp_re: &mut [f64],
+        stamp_im: &mut [f64],
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.coupled_local_sweep_into(
+            values,
+            omegas,
+            stamps,
+            out_re,
+            out_im,
+            stamp_re,
+            stamp_im,
+            omegas.len(),
+            mode,
+        )
+    }
+
+    /// [`Self::coupled_sweep_into`] restricted to `local_omegas`, writing
+    /// `out_re/im` from index 0 and stamp contractions with an explicit
+    /// element-major stride. Disjoint frequency chunks can therefore run in
+    /// parallel with their own local output buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coupled_local_sweep_into(
+        &self,
+        values: &[f64],
+        local_omegas: &[f64],
+        stamps: &[ElemDerivStamp],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        stamp_re: &mut [f64],
+        stamp_im: &mut [f64],
+        stamp_stride: usize,
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        let n_values = self.value_count();
+        if values.len() < n_values {
+            return Err(AcSweepError::Circuit(CircuitError::Shape(format!(
+                "need {n_values} AC values, got {}",
+                values.len()
+            ))));
+        }
+        let n_freq = local_omegas.len();
+        if out_re.len() < n_freq || out_im.len() < n_freq {
+            return Err(AcSweepError::Circuit(CircuitError::Shape(
+                "forward output buffer is shorter than the frequency list".into(),
+            )));
+        }
+        if stamp_stride < n_freq
+            || stamp_re.len() < stamps.len() * stamp_stride
+            || stamp_im.len() < stamps.len() * stamp_stride
+        {
+            return Err(AcSweepError::Circuit(CircuitError::Shape(
+                "stamp contraction buffer is too short".into(),
+            )));
+        }
+        if n_freq == 0 {
+            return Ok(());
+        }
+        if stamps.is_empty() {
+            // Still produce the forward response for an empty stamp list.
+            let mut scratch = AcScratch::default();
+            self.stamp_into(Some(values), None, &mut scratch)?;
+            for (k, &omega) in local_omegas.iter().enumerate() {
+                let value = self.solve_stamped_impl(
+                    [0.0, omega],
+                    &mut scratch,
+                    k,
+                    &[],
+                    false,
+                    &mut [],
+                    &mut [],
+                    0,
+                )?;
+                out_re[k] = value[0];
+                out_im[k] = value[1];
+            }
+            return Ok(());
+        }
+        let kernel = resolve_mode(mode);
+        let get = |i: usize| (0.0, local_omegas[i]);
+        COUPLED_SEL.with(|cell| {
+            let mut sel = cell.borrow_mut();
+            sel.clear();
+            sel.extend(0..stamps.len() as u32);
+            COUPLED_AC_SCRATCH.with(|scratch_cell| {
+                let mut scratch = scratch_cell.borrow_mut();
+                self.stamp_into(Some(values), None, &mut scratch)?;
+                self.run_points(
+                    kernel,
+                    n_freq,
+                    &get,
+                    out_re,
+                    out_im,
+                    &mut scratch,
+                    &sel,
+                    true,
+                    stamp_re,
+                    stamp_im,
+                    stamp_stride,
+                    stamps,
+                )
+            })
+        })
     }
 
     /// Exact direct-method derivative `Y dx = dJ - dY x` for verification.

@@ -230,6 +230,11 @@ path = "benches/spice_nlcap.rs"
 harness = false
 
 [[bench]]
+name = "dc_ac_adjoint"
+path = "benches/dc_ac_adjoint.rs"
+harness = false
+
+[[bench]]
 name = "harmonic_balance"
 path = "benches/harmonic_balance.rs"
 harness = false
