@@ -14,7 +14,10 @@
 //! * `simd128` mode maps every slot to `f64x2` (`v128`) local(s), runs a
 //!   2-point main loop and a scalar tail;
 //! * loop-invariant instructions (constants, parameters and pure chains of
-//!   them) are emitted once before the loop into immutable locals.
+//!   them) are emitted once before the loop into immutable `f64` locals, one
+//!   per **SSA invariant id** — never one per physical slot, because
+//!   [`crate::ir`] reuses slots and a slot-keyed prelude would clobber an
+//!   earlier invariant with a later one before the loop runs.
 
 use crate::ir::{FlatProgram, Instr8, Opcode};
 use crate::JitError;
@@ -86,7 +89,6 @@ const S_V128_LOAD: u32 = 0x00;
 const S_V128_STORE: u32 = 0x0B;
 const S_I8X16_SHUFFLE: u32 = 0x0D;
 const S_F64X2_SPLAT: u32 = 0x14;
-const S_F64X2_EXTRACT_LANE: u32 = 0x21;
 const S_F64X2_ABS: u32 = 0xEC;
 const S_F64X2_NEG: u32 = 0xED;
 const S_F64X2_SQRT: u32 = 0xEF;
@@ -137,14 +139,21 @@ pub fn emit_wasm_module(
     let simd = cfg.simd128 && !(cfg.mode == WasmKernelMode::Real && has_function);
 
     let math = math_imports(prog, cfg.mode);
-    let (plans, final_inv) = analyze_invariants(prog);
+    let (plans, out_inv) = analyze_invariants(prog);
     let mut func = Func::new();
-    let layout = Layout::new(&mut func, prog.num_slots as usize, cfg.mode, simd);
+    let layout = Layout::new(
+        &mut func,
+        prog.num_slots as usize,
+        cfg.mode,
+        simd,
+        &plans,
+        &out_inv,
+    );
     let mut em = Emitter {
         prog,
         mode: cfg.mode,
         plans: &plans,
-        final_inv: &final_inv,
+        out_inv: &out_inv,
         layout: &layout,
         math: &math,
         func: &mut func,
@@ -209,95 +218,128 @@ fn program_supported(prog: &FlatProgram, mode: WasmKernelMode) -> bool {
         .all(|ins| ins.op_kind().is_some_and(allowed))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct InvariantPlan {
-    pub(crate) inv: bool,
-    pub(crate) s0_inv: bool,
-    pub(crate) s1_inv: bool,
-    pub(crate) dst_inv: bool,
+/// Per-instruction loop-invariance facts, keyed by **SSA invariant id**.
+///
+/// [`crate::ir`] reuses physical slots, so a slot-keyed map would let a later
+/// hoisted invariant clobber an earlier one in the pre-loop prelude. Every
+/// hoisted definition therefore gets a fresh [`InvariantPlan::inv_id`] and the
+/// emitter gives each id its own local.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct InvariantPlan {
+    /// The instruction is hoisted into the pre-loop prelude.
+    pub inv: bool,
+    /// SSA id of this instruction's hoisted value (`Some` iff `inv`).
+    pub inv_id: Option<u32>,
+    /// Invariant id holding the value this instruction reads from `src0`;
+    /// `None` when `src0` is a loop-variant slot.
+    pub s0: Option<u32>,
+    /// Invariant id holding the value read from `src1`.
+    pub s1: Option<u32>,
+    /// Invariant id holding the value read from the old `dst`, i.e. the
+    /// read-modify-write accumulator of [`Opcode::FmaAcc`].
+    pub acc: Option<u32>,
 }
 
-/// Marks loop-invariant instructions and source-slot invariance at each
-/// program point. Physical slots can be reused, so this is a forward pass.
-pub(crate) fn analyze_invariants(prog: &FlatProgram) -> (Vec<InvariantPlan>, Vec<bool>) {
-    let n = (prog.num_slots as usize).max(1);
-    let mut slot_inv = vec![false; n];
+/// Which physical slots an opcode reads, as `(src0, src1, old dst)`.
+///
+/// The last element is the read-modify-write accumulator of
+/// [`Opcode::FmaAcc`], where `dst` is both a source and the destination.
+const fn op_reads(op: Opcode) -> (bool, bool, bool) {
+    match op {
+        // Immediates only: `src0` is an input/constant/param index.
+        Opcode::LoadInput | Opcode::LoadConst | Opcode::LoadComplexConst | Opcode::LoadParam => {
+            (false, false, false)
+        }
+        // `src1` is the immediate exponent, not a slot.
+        Opcode::Powi => (true, false, false),
+        Opcode::Neg
+        | Opcode::Recip
+        | Opcode::Square
+        | Opcode::Sin
+        | Opcode::Cos
+        | Opcode::Tan
+        | Opcode::Cot
+        | Opcode::Sec
+        | Opcode::Csc
+        | Opcode::Exp
+        | Opcode::Log
+        | Opcode::Sqrt
+        | Opcode::Abs
+        | Opcode::Sinh
+        | Opcode::Cosh
+        | Opcode::Tanh
+        | Opcode::Asin
+        | Opcode::Atan => (true, false, false),
+        // The accumulator is both a source and the destination.
+        Opcode::FmaAcc => (true, true, true),
+        Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Div
+        | Opcode::Powf
+        | Opcode::Hypot2
+        | Opcode::LogSumExp2 => (true, true, false),
+    }
+}
+
+/// Marks loop-invariant instructions and resolves every source read to the SSA
+/// invariant id that defines it.
+///
+/// The walk is sequential: `slot_state` maps a physical slot to the invariant
+/// id currently living in it, or `None` once a loop-variant instruction writes
+/// that slot. Sources are read *before* the destination is updated, so the
+/// `FmaAcc` accumulator is resolved against the pre-instruction state. Slot
+/// reuse is therefore invisible to the analysis: two invariants that share a
+/// slot get different ids, and the emitter keeps them in different locals.
+///
+/// Returns the per-instruction plans plus the invariant id (if any) that
+/// defines each requested output.
+pub fn analyze_invariants(prog: &FlatProgram) -> (Vec<InvariantPlan>, Vec<Option<u32>>) {
+    let n_slots = (prog.num_slots as usize).max(1);
+    let mut slot_state: Vec<Option<u32>> = vec![None; n_slots];
     let mut plans = Vec::with_capacity(prog.instrs.len());
+    let mut next_inv: u32 = 0;
     for ins in &prog.instrs {
         let Some(op) = ins.op_kind() else {
             plans.push(InvariantPlan::default());
             continue;
         };
-        let (s0_inv, s1_inv, dst_inv) = match op {
-            Opcode::LoadInput
-            | Opcode::LoadConst
-            | Opcode::LoadComplexConst
-            | Opcode::LoadParam => (false, false, false),
-            Opcode::Powi => (slot_at(&slot_inv, ins.src0), false, false),
-            Opcode::Neg
-            | Opcode::Recip
-            | Opcode::Square
-            | Opcode::Sin
-            | Opcode::Cos
-            | Opcode::Tan
-            | Opcode::Cot
-            | Opcode::Sec
-            | Opcode::Csc
-            | Opcode::Exp
-            | Opcode::Log
-            | Opcode::Sqrt
-            | Opcode::Abs
-            | Opcode::Sinh
-            | Opcode::Cosh
-            | Opcode::Tanh
-            | Opcode::Asin
-            | Opcode::Atan => (slot_at(&slot_inv, ins.src0), false, false),
-            _ => (
-                slot_at(&slot_inv, ins.src0),
-                slot_at(&slot_inv, ins.src1),
-                slot_at(&slot_inv, ins.dst),
-            ),
-        };
+        let read = |slot: u16| slot_state.get(slot as usize).copied().flatten();
+        let (reads0, reads1, reads_acc) = op_reads(op);
+        let s0 = if reads0 { read(ins.src0) } else { None };
+        let s1 = if reads1 { read(ins.src1) } else { None };
+        let acc = if reads_acc { read(ins.dst) } else { None };
         let inv = match op {
             Opcode::LoadConst | Opcode::LoadComplexConst | Opcode::LoadParam => true,
             Opcode::LoadInput => false,
-            Opcode::Powi => s0_inv,
-            Opcode::Neg
-            | Opcode::Recip
-            | Opcode::Square
-            | Opcode::Sin
-            | Opcode::Cos
-            | Opcode::Tan
-            | Opcode::Cot
-            | Opcode::Sec
-            | Opcode::Csc
-            | Opcode::Exp
-            | Opcode::Log
-            | Opcode::Sqrt
-            | Opcode::Abs
-            | Opcode::Sinh
-            | Opcode::Cosh
-            | Opcode::Tanh
-            | Opcode::Asin
-            | Opcode::Atan => s0_inv,
-            Opcode::FmaAcc => s0_inv && s1_inv && dst_inv,
-            _ => s0_inv && s1_inv,
+            // Every slot the opcode consumes must hold an invariant value.
+            _ => reads0 == s0.is_some() && reads1 == s1.is_some() && reads_acc == acc.is_some(),
+        };
+        let inv_id = if inv {
+            let id = next_inv;
+            next_inv += 1;
+            Some(id)
+        } else {
+            None
         };
         plans.push(InvariantPlan {
             inv,
-            s0_inv,
-            s1_inv,
-            dst_inv,
+            inv_id,
+            s0,
+            s1,
+            acc,
         });
-        if let Some(slot) = slot_inv.get_mut(ins.dst as usize) {
-            *slot = inv;
+        if let Some(slot) = slot_state.get_mut(ins.dst as usize) {
+            *slot = inv_id;
         }
     }
-    (plans, slot_inv)
-}
-
-fn slot_at(v: &[bool], i: u16) -> bool {
-    v.get(i as usize).copied().unwrap_or(false)
+    let out_inv = prog
+        .output_slots
+        .iter()
+        .map(|&slot| slot_state.get(slot as usize).copied().flatten())
+        .collect();
+    (plans, out_inv)
 }
 
 // ---------------------------------------------------------------------------
@@ -374,13 +416,24 @@ struct Layout {
     t_scalar: [u32; 5],
     t_tail: [u32; 5],
     work: Vec<u32>,
-    inv: Vec<u32>,
+    /// `f64` local holding `(inv_id, component)`.
+    inv_scalar: Vec<u32>,
+    /// `v128` mirror of `(inv_id, component)`, allocated only for the ids the
+    /// loop body (or the output store) reads; `None` everywhere else.
+    inv_vec: Vec<Option<u32>>,
     tail: Vec<u32>,
     comps: usize,
 }
 
 impl Layout {
-    fn new(f: &mut Func, slots: usize, mode: WasmKernelMode, simd: bool) -> Self {
+    fn new(
+        f: &mut Func,
+        slots: usize,
+        mode: WasmKernelMode,
+        simd: bool,
+        plans: &[InvariantPlan],
+        out_inv: &[Option<u32>],
+    ) -> Self {
         let comps = if mode == WasmKernelMode::Real { 1 } else { 2 };
         let idx = f.declare(I32);
         let addr = f.declare(I32);
@@ -400,11 +453,14 @@ impl Layout {
         }
         let value_ty = if simd { V128 } else { F64 };
         let mut work = Vec::with_capacity(slots * comps);
-        let mut inv = Vec::with_capacity(slots * comps);
         for _ in 0..slots * comps {
             work.push(f.declare(value_ty));
-            inv.push(f.declare(value_ty));
         }
+        // Invariant mirrors are declared next: they are read once per loop
+        // iteration, so their local indices must stay below 128 (a single-byte
+        // LEB128 `local.get`). The scalar prelude and tail locals are cold and
+        // go afterwards.
+        let inv = InvLocals::new(f, plans, out_inv, comps, simd);
         let tail = if simd {
             (0..slots * comps).map(|_| f.declare(F64)).collect()
         } else {
@@ -417,7 +473,8 @@ impl Layout {
             t_scalar,
             t_tail,
             work,
-            inv,
+            inv_scalar: inv.scalar,
+            inv_vec: inv.mirror,
             tail,
             comps,
         }
@@ -429,6 +486,118 @@ impl Layout {
             Ctx::Scalar => &self.t_scalar,
             Ctx::Tail => &self.t_tail,
         }
+    }
+}
+
+/// Invariant locals: the `f64` prelude slots and the `v128` loop mirrors.
+///
+/// The prelude evaluates every hoisted definition exactly once, in SSA order,
+/// so a definition's `f64` local can be shared once its last prelude consumer
+/// is past — ids read by the loop body (or the output store) stay pinned until
+/// the splat pass. That keeps the `f64` local count near the historical
+/// one-per-physical-slot layout instead of one per SSA value.
+///
+/// The `v128` mirror exists only for ids the loop actually reads, and is
+/// declared *first* so the hot loop's `local.get`s keep 1-byte LEB indices.
+struct InvLocals {
+    /// Absolute `f64` local of each `(inv_id, component)`.
+    scalar: Vec<u32>,
+    /// Absolute `v128` local of each `(inv_id, component)`, when mirrored.
+    mirror: Vec<Option<u32>>,
+}
+
+impl InvLocals {
+    fn new(
+        f: &mut Func,
+        plans: &[InvariantPlan],
+        out_inv: &[Option<u32>],
+        comps: usize,
+        simd: bool,
+    ) -> Self {
+        let n_inv = plans.iter().filter(|plan| plan.inv).count();
+        if n_inv == 0 {
+            return Self {
+                scalar: Vec::new(),
+                mirror: Vec::new(),
+            };
+        }
+        // Prelude positions are the invariant ids (ids are handed out in
+        // programme order), so a consumer always has a larger id than its
+        // producer.
+        let mut last_use: Vec<u32> = (0..n_inv as u32).collect();
+        let mut loop_used = vec![false; n_inv];
+        for plan in plans {
+            match plan.inv_id {
+                Some(def) => {
+                    for id in [plan.s0, plan.s1, plan.acc].into_iter().flatten() {
+                        let slot = &mut last_use[id as usize];
+                        *slot = (*slot).max(def);
+                    }
+                }
+                // A loop-variant instruction reads its operands inside the loop.
+                None => {
+                    for id in [plan.s0, plan.s1, plan.acc].into_iter().flatten() {
+                        loop_used[id as usize] = true;
+                    }
+                }
+            }
+        }
+        for id in out_inv.iter().flatten() {
+            loop_used[*id as usize] = true;
+        }
+        for (id, &used) in loop_used.iter().enumerate() {
+            if used {
+                last_use[id] = u32::MAX;
+            }
+        }
+
+        // Mirror locals first (hot), then the shared scalar prelude slots.
+        let mut mirror = vec![None; n_inv * comps];
+        if simd {
+            for (id, &used) in loop_used.iter().enumerate() {
+                if !used {
+                    continue;
+                }
+                for comp in 0..comps {
+                    mirror[id * comps + comp] = Some(f.declare(V128));
+                }
+            }
+        }
+
+        // Linear scan over the prelude: one f64 local per simultaneously live id.
+        let mut slot_of = vec![0u32; n_inv];
+        let mut active: Vec<(u32, u32)> = Vec::new();
+        let mut free: Vec<u32> = Vec::new();
+        let mut n_locals = 0u32;
+        for id in 0..n_inv {
+            let cur = id as u32;
+            active.retain(|&(end, slot)| {
+                if end < cur {
+                    free.push(slot);
+                    false
+                } else {
+                    true
+                }
+            });
+            let slot = match free.pop() {
+                Some(slot) => slot,
+                None => {
+                    let slot = n_locals;
+                    n_locals += 1;
+                    slot
+                }
+            };
+            active.push((last_use[id], slot));
+            slot_of[id] = slot;
+        }
+        let base = f.declare_run(n_locals as usize * comps, F64);
+        let mut scalar = Vec::with_capacity(n_inv * comps);
+        for id in 0..n_inv {
+            for comp in 0..comps {
+                scalar.push(base + slot_of[id] * comps as u32 + comp as u32);
+            }
+        }
+        Self { scalar, mirror }
     }
 }
 
@@ -453,6 +622,17 @@ impl Func {
     fn declare(&mut self, ty: u8) -> u32 {
         let index = RUN_PARAMS + self.locals.len() as u32;
         self.locals.push((1, ty));
+        index
+    }
+
+    /// Declares `count` consecutive locals of `ty` and returns the first index.
+    #[inline(never)]
+    fn declare_run(&mut self, count: usize, ty: u8) -> u32 {
+        debug_assert!(count > 0, "declare_run needs at least one local");
+        let index = RUN_PARAMS + self.locals.len() as u32;
+        for _ in 0..count {
+            self.locals.push((1, ty));
+        }
         index
     }
 
@@ -572,7 +752,7 @@ struct Emitter<'a> {
     prog: &'a FlatProgram,
     mode: WasmKernelMode,
     plans: &'a [InvariantPlan],
-    final_inv: &'a [bool],
+    out_inv: &'a [Option<u32>],
     layout: &'a Layout,
     math: &'a MathImports,
     func: &'a mut Func,
@@ -580,11 +760,16 @@ struct Emitter<'a> {
 
 impl Emitter<'_> {
     fn emit_kernel(&mut self, simd: bool) {
-        let prelude_ctx = if simd { Ctx::Pair } else { Ctx::Scalar };
+        // Prelude: every hoisted invariant exactly once, in programme order,
+        // in plain `f64` locals. A later invariant cannot clobber an earlier
+        // one because each SSA definition owns a distinct local.
         for i in 0..self.prog.instrs.len() {
-            if self.plans[i].inv {
-                self.emit_instr(i, prelude_ctx, true);
+            if let Some(id) = self.plans[i].inv_id {
+                self.emit_instr(i, Ctx::Scalar, Some(id));
             }
+        }
+        if simd {
+            self.emit_inv_splats();
         }
 
         self.func.i32_const(0);
@@ -634,16 +819,29 @@ impl Emitter<'_> {
         }
     }
 
+    /// Publishes the invariants the loop reads as `f64x2` locals (one splat
+    /// each). Prelude-only invariants stay plain `f64`, and every scalar
+    /// prelude value is a distinct local, so nothing is clobbered here either.
+    fn emit_inv_splats(&mut self) {
+        for (k, &mirror) in self.layout.inv_vec.iter().enumerate() {
+            if let Some(dst) = mirror {
+                self.func.local_get(self.layout.inv_scalar[k]);
+                self.splat();
+                self.func.local_set(dst);
+            }
+        }
+    }
+
     fn emit_loop_body(&mut self, ctx: Ctx) {
         for i in 0..self.prog.instrs.len() {
-            if !self.plans[i].inv {
-                self.emit_instr(i, ctx, false);
+            if self.plans[i].inv_id.is_none() {
+                self.emit_instr(i, ctx, None);
             }
         }
         self.emit_outputs(ctx);
     }
 
-    fn emit_instr(&mut self, index: usize, ctx: Ctx, write_inv: bool) {
+    fn emit_instr(&mut self, index: usize, ctx: Ctx, write_inv: Option<u32>) {
         let ins = self.prog.instrs[index];
         let plan = self.plans[index];
         let Some(op) = ins.op_kind() else {
@@ -698,37 +896,42 @@ impl Emitter<'_> {
 
     // -- value access -------------------------------------------------------
 
+    /// Local holding `(slot, comp)`.
+    ///
+    /// `inv = Some(id)` names the SSA invariant that defines the value, so the
+    /// read ignores the physical slot entirely: mirror from the SIMD pair loop
+    /// (`v128`), plain scalar local in the prelude and the scalar tail.
     #[inline(never)]
-    fn local_for(&self, slot: u16, comp: usize, ctx: Ctx, inv: bool) -> u32 {
+    fn local_for(&self, slot: u16, comp: usize, ctx: Ctx, inv: Option<u32>) -> u32 {
+        if let Some(id) = inv {
+            let k = id as usize * self.layout.comps + comp;
+            return match ctx {
+                Ctx::Pair => self.layout.inv_vec[k]
+                    .expect("invariant read inside the SIMD loop must have a v128 mirror"),
+                Ctx::Scalar | Ctx::Tail => self.layout.inv_scalar[k],
+            };
+        }
         let k = slot as usize * self.layout.comps + comp;
-        if inv {
-            self.layout.inv[k]
-        } else {
-            match ctx {
-                Ctx::Pair | Ctx::Scalar => self.layout.work[k],
-                Ctx::Tail => self.layout.tail[k],
-            }
+        match ctx {
+            Ctx::Pair | Ctx::Scalar => self.layout.work[k],
+            Ctx::Tail => self.layout.tail[k],
         }
     }
 
     #[inline(never)]
-    fn get(&mut self, slot: u16, comp: usize, ctx: Ctx, inv: bool) {
+    fn get(&mut self, slot: u16, comp: usize, ctx: Ctx, inv: Option<u32>) {
         let local = self.local_for(slot, comp, ctx, inv);
         self.func.local_get(local);
-        if inv && ctx == Ctx::Tail {
-            self.func.simd_op(S_F64X2_EXTRACT_LANE);
-            self.func.op(0);
-        }
     }
 
     #[inline(never)]
-    fn set(&mut self, slot: u16, comp: usize, ctx: Ctx, inv: bool) {
+    fn set(&mut self, slot: u16, comp: usize, ctx: Ctx, inv: Option<u32>) {
         let local = self.local_for(slot, comp, ctx, inv);
         self.func.local_set(local);
     }
 
     #[inline(never)]
-    fn set_value(&mut self, slot: u16, ctx: Ctx, inv: bool) {
+    fn set_value(&mut self, slot: u16, ctx: Ctx, inv: Option<u32>) {
         self.set(slot, 0, ctx, inv);
     }
 
@@ -739,7 +942,7 @@ impl Emitter<'_> {
 
     // -- loads --------------------------------------------------------------
 
-    fn emit_load_input(&mut self, ins: Instr8, ctx: Ctx, write_inv: bool) {
+    fn emit_load_input(&mut self, ins: Instr8, ctx: Ctx, write_inv: Option<u32>) {
         match self.mode {
             WasmKernelMode::Real => {
                 self.emit_addr(1, ins.src0, 8);
@@ -793,7 +996,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_const_scalar(&mut self, value: f64, ctx: Ctx, inv: bool, dst: u16) {
+    fn emit_const_scalar(&mut self, value: f64, ctx: Ctx, inv: Option<u32>, dst: u16) {
         self.func.f64_const(value);
         if ctx == Ctx::Pair {
             self.splat();
@@ -808,7 +1011,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_const_complex(&mut self, value: [f64; 2], ctx: Ctx, inv: bool, dst: u16) {
+    fn emit_const_complex(&mut self, value: [f64; 2], ctx: Ctx, inv: Option<u32>, dst: u16) {
         self.func.f64_const(value[0]);
         if ctx == Ctx::Pair {
             self.splat();
@@ -821,7 +1024,7 @@ impl Emitter<'_> {
         self.set(dst, 1, ctx, inv);
     }
 
-    fn emit_load_param(&mut self, ins: Instr8, ctx: Ctx, inv: bool) {
+    fn emit_load_param(&mut self, ins: Instr8, ctx: Ctx, inv: Option<u32>) {
         let p = ins.src0 as u32;
         if self.layout.comps == 1 {
             self.func.local_get(3);
@@ -859,7 +1062,7 @@ impl Emitter<'_> {
         ctx: Ctx,
         dst: u16,
         comp: usize,
-        inv: bool,
+        inv: Option<u32>,
     ) {
         self.func.local_get(3);
         self.func.i32_const(offset as i32);
@@ -879,14 +1082,14 @@ impl Emitter<'_> {
         ins: Instr8,
         plan: InvariantPlan,
         ctx: Ctx,
-        write_inv: bool,
+        write_inv: Option<u32>,
     ) {
         if self.layout.comps == 2 {
             self.emit_complex_binop(op, ins, plan, ctx, write_inv);
             return;
         }
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         let native = match op {
             Opcode::Add => Some((OP_F64_ADD, S_F64X2_ADD)),
             Opcode::Sub => Some((OP_F64_SUB, S_F64X2_SUB)),
@@ -909,21 +1112,21 @@ impl Emitter<'_> {
         ins: Instr8,
         plan: InvariantPlan,
         ctx: Ctx,
-        write_inv: bool,
+        write_inv: Option<u32>,
     ) {
         let (add, sub, _) = self.arith_triplet(ctx);
         match op {
             Opcode::Add | Opcode::Sub => {
                 for comp in 0..2 {
-                    self.get(ins.src0, comp, ctx, plan.s0_inv);
-                    self.get(ins.src1, comp, ctx, plan.s1_inv);
+                    self.get(ins.src0, comp, ctx, plan.s0);
+                    self.get(ins.src1, comp, ctx, plan.s1);
                     self.emit_numeric(if op == Opcode::Add { add } else { sub }, ctx);
                     let t = self.layout.temps(ctx)[3 + comp];
                     self.func.local_set(t);
                 }
             }
             Opcode::Mul => {
-                self.emit_cmul_slots(ins.src0, plan.s0_inv, ins.src1, plan.s1_inv, ctx);
+                self.emit_cmul_slots(ins.src0, plan.s0, ins.src1, plan.s1, ctx);
             }
             _ => unreachable!(),
         }
@@ -935,7 +1138,14 @@ impl Emitter<'_> {
     }
 
     /// Emits `t3,t4 = a*b` for two complex slot values.
-    fn emit_cmul_slots(&mut self, a: u16, a_inv: bool, b: u16, b_inv: bool, ctx: Ctx) {
+    fn emit_cmul_slots(
+        &mut self,
+        a: u16,
+        a_inv: Option<u32>,
+        b: u16,
+        b_inv: Option<u32>,
+        ctx: Ctx,
+    ) {
         let (add, sub, mul) = self.arith_triplet(ctx);
         let t = self.layout.temps(ctx);
         // re = ar*br - ai*bi
@@ -981,14 +1191,20 @@ impl Emitter<'_> {
     }
 
     /// Complex division with a `max(|c|,|d|)` guard and scaled cold path.
-    fn emit_complex_div(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
+    fn emit_complex_div(
+        &mut self,
+        ins: Instr8,
+        plan: InvariantPlan,
+        ctx: Ctx,
+        write_inv: Option<u32>,
+    ) {
         let (add, sub, mul, div) = self.arith_quad(ctx);
         let (abs, pmax, gt, lt) = self.guard_ops(ctx);
         let t = self.layout.temps(ctx);
         // m = max(|br|, |bi|)
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.emit_numeric(abs, ctx);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
+        self.get(ins.src1, 1, ctx, plan.s1);
         self.emit_numeric(abs, ctx);
         self.emit_numeric(pmax, ctx);
         self.func.local_set(t[2]);
@@ -1018,81 +1234,45 @@ impl Emitter<'_> {
         self.func.local_get(t[2]);
         self.emit_numeric(div, ctx);
         self.func.local_set(t[0]);
-        self.scaled_sq_sum(ins.src1, 0, ins.src1, 1, plan.s1_inv, t[0], ctx);
+        self.scaled_sq_sum(ins.src1, 0, ins.src1, 1, plan.s1, t[0], ctx);
         self.func.local_set(t[1]);
-        self.scaled_prod(
-            ins.src0,
-            0,
-            plan.s0_inv,
-            ins.src1,
-            0,
-            plan.s1_inv,
-            t[0],
-            ctx,
-        );
-        self.scaled_prod(
-            ins.src0,
-            1,
-            plan.s0_inv,
-            ins.src1,
-            1,
-            plan.s1_inv,
-            t[0],
-            ctx,
-        );
+        self.scaled_prod(ins.src0, 0, plan.s0, ins.src1, 0, plan.s1, t[0], ctx);
+        self.scaled_prod(ins.src0, 1, plan.s0, ins.src1, 1, plan.s1, t[0], ctx);
         self.emit_numeric(add, ctx);
         self.func.local_get(t[1]);
         self.emit_numeric(div, ctx);
         self.func.local_set(t[3]);
-        self.scaled_prod(
-            ins.src0,
-            1,
-            plan.s0_inv,
-            ins.src1,
-            0,
-            plan.s1_inv,
-            t[0],
-            ctx,
-        );
-        self.scaled_prod(
-            ins.src0,
-            0,
-            plan.s0_inv,
-            ins.src1,
-            1,
-            plan.s1_inv,
-            t[0],
-            ctx,
-        );
+        self.scaled_prod(ins.src0, 1, plan.s0, ins.src1, 0, plan.s1, t[0], ctx);
+        self.scaled_prod(ins.src0, 0, plan.s0, ins.src1, 1, plan.s1, t[0], ctx);
         self.emit_numeric(sub, ctx);
         self.func.local_get(t[1]);
         self.emit_numeric(div, ctx);
         self.func.local_set(t[4]);
         self.func.op(OP_ELSE);
         // Hot path: den = br^2 + bi^2.
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src1, 0, ctx, plan.s1);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
+        self.get(ins.src1, 1, ctx, plan.s1);
+        self.get(ins.src1, 1, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
         self.emit_numeric(add, ctx);
         self.func.local_set(t[1]);
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
-        self.get(ins.src0, 1, ctx, plan.s0_inv);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
+        self.get(ins.src0, 1, ctx, plan.s0);
+        self.get(ins.src1, 1, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
         self.emit_numeric(add, ctx);
         self.func.local_get(t[1]);
         self.emit_numeric(div, ctx);
         self.func.local_set(t[3]);
-        self.get(ins.src0, 1, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 1, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 1, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
         self.emit_numeric(sub, ctx);
         self.func.local_get(t[1]);
@@ -1180,38 +1360,38 @@ impl Emitter<'_> {
         let _ = sub;
     }
 
-    fn emit_fma(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
+    fn emit_fma(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: Option<u32>) {
         let (add, sub, mul) = self.arith_triplet(ctx);
         if self.layout.comps == 1 {
-            self.get(ins.src0, 0, ctx, plan.s0_inv);
-            self.get(ins.src1, 0, ctx, plan.s1_inv);
+            self.get(ins.src0, 0, ctx, plan.s0);
+            self.get(ins.src1, 0, ctx, plan.s1);
             self.emit_numeric(mul, ctx);
-            self.get(ins.dst, 0, ctx, plan.dst_inv);
+            self.get(ins.dst, 0, ctx, plan.acc);
             self.emit_numeric(add, ctx);
             self.set_value(ins.dst, ctx, write_inv);
             return;
         }
         let t = self.layout.temps(ctx);
         // re = dr + ar*br - ai*bi
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
-        self.get(ins.src0, 1, ctx, plan.s0_inv);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
+        self.get(ins.src0, 1, ctx, plan.s0);
+        self.get(ins.src1, 1, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
         self.emit_numeric(sub, ctx);
-        self.get(ins.dst, 0, ctx, plan.dst_inv);
+        self.get(ins.dst, 0, ctx, plan.acc);
         self.emit_numeric(add, ctx);
         self.func.local_set(t[3]);
         // im = di + ar*bi + ai*br
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 1, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 1, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
-        self.get(ins.src0, 1, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 1, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.emit_numeric(mul, ctx);
         self.emit_numeric(add, ctx);
-        self.get(ins.dst, 1, ctx, plan.dst_inv);
+        self.get(ins.dst, 1, ctx, plan.acc);
         self.emit_numeric(add, ctx);
         self.func.local_set(t[4]);
         self.func.local_get(t[3]);
@@ -1226,7 +1406,7 @@ impl Emitter<'_> {
         ins: Instr8,
         plan: InvariantPlan,
         ctx: Ctx,
-        write_inv: bool,
+        write_inv: Option<u32>,
     ) {
         if self.layout.comps == 2 {
             self.emit_complex_unary(op, ins, plan, ctx, write_inv);
@@ -1235,13 +1415,13 @@ impl Emitter<'_> {
         let t = self.layout.temps(ctx);
         match op {
             Opcode::Neg => {
-                self.get(ins.src0, 0, ctx, plan.s0_inv);
+                self.get(ins.src0, 0, ctx, plan.s0);
                 self.emit_numeric(if ctx == Ctx::Pair { S_F64X2_NEG } else { 0x9A }, ctx);
                 self.set_value(ins.dst, ctx, write_inv);
             }
             Opcode::Recip => {
                 self.const_one(ctx);
-                self.get(ins.src0, 0, ctx, plan.s0_inv);
+                self.get(ins.src0, 0, ctx, plan.s0);
                 self.emit_numeric(
                     if ctx == Ctx::Pair {
                         S_F64X2_DIV
@@ -1253,8 +1433,8 @@ impl Emitter<'_> {
                 self.set_value(ins.dst, ctx, write_inv);
             }
             Opcode::Square => {
-                self.get(ins.src0, 0, ctx, plan.s0_inv);
-                self.get(ins.src0, 0, ctx, plan.s0_inv);
+                self.get(ins.src0, 0, ctx, plan.s0);
+                self.get(ins.src0, 0, ctx, plan.s0);
                 self.emit_numeric(
                     if ctx == Ctx::Pair {
                         S_F64X2_MUL
@@ -1266,7 +1446,7 @@ impl Emitter<'_> {
                 self.set_value(ins.dst, ctx, write_inv);
             }
             Opcode::Sqrt | Opcode::Abs => {
-                self.get(ins.src0, 0, ctx, plan.s0_inv);
+                self.get(ins.src0, 0, ctx, plan.s0);
                 self.emit_numeric(
                     if ctx == Ctx::Pair {
                         if op == Opcode::Sqrt {
@@ -1307,23 +1487,23 @@ impl Emitter<'_> {
         ins: Instr8,
         plan: InvariantPlan,
         ctx: Ctx,
-        write_inv: bool,
+        write_inv: Option<u32>,
     ) {
         let t = self.layout.temps(ctx);
         match op {
             Opcode::Neg => {
                 for comp in 0..2 {
-                    self.get(ins.src0, comp, ctx, plan.s0_inv);
+                    self.get(ins.src0, comp, ctx, plan.s0);
                     self.emit_numeric(if ctx == Ctx::Pair { S_F64X2_NEG } else { 0x9A }, ctx);
                     self.func.local_set(t[3 + comp]);
                 }
             }
             Opcode::Square => {
-                self.emit_cmul_slots(ins.src0, plan.s0_inv, ins.src0, plan.s0_inv, ctx);
+                self.emit_cmul_slots(ins.src0, plan.s0, ins.src0, plan.s0, ctx);
             }
             Opcode::Recip => {
-                let re = self.local_for(ins.src0, 0, ctx, plan.s0_inv);
-                let im = self.local_for(ins.src0, 1, ctx, plan.s0_inv);
+                let re = self.local_for(ins.src0, 0, ctx, plan.s0);
+                let im = self.local_for(ins.src0, 1, ctx, plan.s0);
                 self.emit_cmplx_recip_locals(re, im, ctx);
             }
             _ => return,
@@ -1340,7 +1520,7 @@ impl Emitter<'_> {
         ins: Instr8,
         plan: InvariantPlan,
         ctx: Ctx,
-        write_inv: bool,
+        write_inv: Option<u32>,
     ) {
         let (name, recip) = match op {
             Opcode::Sin => ("sin", false),
@@ -1364,7 +1544,7 @@ impl Emitter<'_> {
         if recip {
             self.const_one(ctx);
         }
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
         self.func.call(idx);
         if recip {
             self.emit_numeric(
@@ -1379,17 +1559,17 @@ impl Emitter<'_> {
         self.set_value(ins.dst, ctx, write_inv);
     }
 
-    fn emit_powf(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
+    fn emit_powf(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: Option<u32>) {
         let Some(idx) = self.math.func_index("pow") else {
             return;
         };
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.func.call(idx);
         self.set_value(ins.dst, ctx, write_inv);
     }
 
-    fn emit_powi(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
+    fn emit_powi(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: Option<u32>) {
         let k = ins.exponent() as i32;
         let t = self.layout.temps(ctx);
         let dst_re = self.local_for(ins.dst, 0, ctx, write_inv);
@@ -1407,9 +1587,9 @@ impl Emitter<'_> {
         }
         if let Some(dst_im) = dst_im {
             // base = src
-            self.get(ins.src0, 0, ctx, plan.s0_inv);
+            self.get(ins.src0, 0, ctx, plan.s0);
             self.func.local_set(t[0]);
-            self.get(ins.src0, 1, ctx, plan.s0_inv);
+            self.get(ins.src0, 1, ctx, plan.s0);
             self.func.local_set(t[1]);
             self.local_const(dst_re, 1.0, ctx);
             self.local_const(dst_im, 0.0, ctx);
@@ -1440,7 +1620,7 @@ impl Emitter<'_> {
                 self.func.local_set(dst_im);
             }
         } else {
-            self.get(ins.src0, 0, ctx, plan.s0_inv);
+            self.get(ins.src0, 0, ctx, plan.s0);
             self.func.local_set(t[0]);
             self.local_const(dst_re, 1.0, ctx);
             let neg = k < 0;
@@ -1490,13 +1670,13 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_hypot2(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
+    fn emit_hypot2(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: Option<u32>) {
         debug_assert!(ctx != Ctx::Pair, "hypot2 is emitted as a scalar kernel");
         let t = self.layout.temps(ctx);
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
         self.func.op(OP_F64_ABS);
         self.func.local_set(t[0]);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.func.op(OP_F64_ABS);
         self.func.local_set(t[1]);
         self.func.local_get(t[0]);
@@ -1530,15 +1710,21 @@ impl Emitter<'_> {
         self.set_value(ins.dst, ctx, write_inv);
     }
 
-    fn emit_logsumexp2(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
+    fn emit_logsumexp2(
+        &mut self,
+        ins: Instr8,
+        plan: InvariantPlan,
+        ctx: Ctx,
+        write_inv: Option<u32>,
+    ) {
         debug_assert!(ctx != Ctx::Pair, "logsumexp2 is emitted as a scalar kernel");
         let t = self.layout.temps(ctx);
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.func.op(OP_F64_MAX);
         self.func.local_set(t[2]);
-        self.get(ins.src0, 0, ctx, plan.s0_inv);
-        self.get(ins.src1, 0, ctx, plan.s1_inv);
+        self.get(ins.src0, 0, ctx, plan.s0);
+        self.get(ins.src1, 0, ctx, plan.s1);
         self.func.op(OP_F64_MIN);
         self.func.local_set(t[1]);
         self.func.local_get(t[2]);
@@ -1569,7 +1755,9 @@ impl Emitter<'_> {
         let n_out = self.prog.output_slots.len();
         for k in 0..n_out {
             let slot = self.prog.output_slots[k];
-            let inv = self.final_inv.get(slot as usize).copied().unwrap_or(false);
+            // Fully invariant outputs (`y = a*b + 1`) are read straight from
+            // their prelude local instead of a per-point work slot.
+            let inv = self.out_inv.get(k).copied().flatten();
             match self.mode {
                 WasmKernelMode::Real => {
                     self.emit_addr_to(4, k as u16, 8);
@@ -1652,10 +1840,10 @@ impl Emitter<'_> {
         &mut self,
         a: u16,
         ac: usize,
-        a_inv: bool,
+        a_inv: Option<u32>,
         b: u16,
         bc: usize,
-        b_inv: bool,
+        b_inv: Option<u32>,
         scale: u32,
         ctx: Ctx,
     ) {
@@ -1680,7 +1868,7 @@ impl Emitter<'_> {
         ac: usize,
         b: u16,
         bc: usize,
-        inv: bool,
+        inv: Option<u32>,
         scale: u32,
         ctx: Ctx,
     ) {
@@ -1896,5 +2084,161 @@ fn leb(out: &mut Vec<u8>, mut v: u32) {
         if v == 0 {
             break;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the SSA-keyed invariant locals
+// ---------------------------------------------------------------------------
+
+/// Invariant lowering is keyed by SSA definition id, so two hoisted
+/// instructions that reuse one physical slot must never share a prelude local.
+/// These tests are crate-internal because the local map is not part of the
+/// public API; the numeric behaviour is covered by
+/// `tests/invariant_licm.rs` and the Node differential suite.
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::ir::compile_multi;
+    use zym_core::{Arena, ExprId, RegionKind, SymbolId};
+
+    const B: RegionKind = RegionKind::Base;
+
+    fn sym(arena: &Arena, name: &str) -> (SymbolId, ExprId) {
+        let s = arena.symbol(name);
+        (s, arena.intern_sym(B, s))
+    }
+
+    /// `1 + x*R*C`: the literal `1` and the invariant `R*C` share a slot.
+    fn one_plus_x_rc(arena: &Arena) -> FlatProgram {
+        let (x_sym, x) = sym(arena, "x");
+        let (r_sym, r) = sym(arena, "R");
+        let (c_sym, c) = sym(arena, "C");
+        let expr = arena.add(B, &[arena.int(B, 1), arena.mul(B, &[x, r, c])]);
+        compile_multi(arena, &[expr], &[x_sym], &[r_sym, c_sym]).expect("compile")
+    }
+
+    fn ty_of(func: &Func, local: u32) -> u8 {
+        let i = (local - RUN_PARAMS) as usize;
+        func.locals.get(i).map_or(0, |(_, ty)| *ty)
+    }
+
+    /// The ids of the hoisted definitions, in programme order.
+    fn hoisted_ids(plans: &[InvariantPlan]) -> Vec<u32> {
+        plans.iter().filter_map(|p| p.inv_id).collect()
+    }
+
+    #[test]
+    fn shared_physical_slot_keeps_distinct_invariant_locals() {
+        let arena = Arena::new(8);
+        let prog = one_plus_x_rc(&arena);
+        let (plans, out_inv) = analyze_invariants(&prog);
+        // Two hoisted definitions write the same physical slot.
+        let mut slot_seen: Vec<Option<usize>> = vec![None; prog.num_slots as usize];
+        let mut sharing: Option<(u32, u32)> = None;
+        for (pc, ins) in prog.instrs.iter().enumerate() {
+            let Some(id) = plans[pc].inv_id else { continue };
+            if let Some(prev) = slot_seen[ins.dst as usize] {
+                sharing = Some((plans[prev].inv_id.expect("hoisted"), id));
+            }
+            slot_seen[ins.dst as usize] = Some(pc);
+        }
+        let (first, second) = sharing.expect("repro must reuse an invariant's slot");
+
+        let mut func = Func::new();
+        let inv = InvLocals::new(&mut func, &plans, &out_inv, 1, false);
+        let scalar = &inv.scalar;
+        assert_ne!(
+            scalar[first as usize], scalar[second as usize],
+            "invariant ids {first} and {second} share a physical slot but must not share a local"
+        );
+        for &local in scalar {
+            assert_eq!(ty_of(&func, local), F64, "invariant prelude locals are f64");
+        }
+        let ids = hoisted_ids(&plans);
+        assert_eq!(scalar.len(), ids.len());
+    }
+
+    #[test]
+    fn simd_mirrors_only_exist_for_loop_referenced_ids() {
+        let arena = Arena::new(8);
+        let prog = one_plus_x_rc(&arena);
+        let (plans, out_inv) = analyze_invariants(&prog);
+        let mut func = Func::new();
+        let inv = InvLocals::new(&mut func, &plans, &out_inv, 1, true);
+        let (scalar, mirror) = (&inv.scalar, &inv.mirror);
+        assert_eq!(scalar.len(), mirror.len());
+        let n_inv = scalar.len();
+        // Every id the loop reads gets a `v128` mirror; prelude-only ids do not.
+        for pc in 0..prog.instrs.len() {
+            if plans[pc].inv_id.is_some() {
+                continue;
+            }
+            for id in [plans[pc].s0, plans[pc].s1, plans[pc].acc]
+                .into_iter()
+                .flatten()
+            {
+                let local = mirror[id as usize].expect("loop-read invariant needs a v128 mirror");
+                assert_eq!(ty_of(&func, local), V128);
+            }
+        }
+        let mirrored = mirror.iter().filter(|m| m.is_some()).count();
+        assert!(mirrored > 0 && mirrored <= n_inv);
+        for &local in mirror.iter().flatten() {
+            assert_eq!(ty_of(&func, local), V128);
+        }
+        // Reads inside the loop use the mirror, the prelude uses the scalar.
+        assert!(scalar.iter().all(|&l| ty_of(&func, l) == F64));
+    }
+
+    #[test]
+    fn dead_prelude_invariants_share_locals() {
+        // `x * a * b * c * d` with four parameters: the intermediate products
+        // die as soon as the next one is formed, so the prelude must not need
+        // one local per SSA value.
+        let arena = Arena::new(8);
+        let (x_sym, x) = sym(&arena, "x");
+        let mut params = Vec::new();
+        let mut factors = vec![x];
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            let _ = i;
+            let (s, e) = sym(&arena, name);
+            params.push(s);
+            factors.push(e);
+        }
+        let expr = arena.mul(B, &factors);
+        let prog = compile_multi(&arena, &[expr], &[x_sym], &params).expect("compile");
+        let (plans, out_inv) = analyze_invariants(&prog);
+        let n_inv = plans.iter().filter(|p| p.inv).count();
+        assert!(n_inv >= 6, "expected a chain of invariants, got {n_inv}");
+        let mut func = Func::new();
+        let inv = InvLocals::new(&mut func, &plans, &out_inv, 1, false);
+        assert_eq!(inv.scalar.len(), n_inv);
+        let f64_locals = func.locals.iter().filter(|(_, ty)| *ty == F64).count();
+        assert!(
+            f64_locals < n_inv,
+            "dead prelude invariants must share locals ({f64_locals} locals for {n_inv} ids)"
+        );
+    }
+
+    #[test]
+    fn invariant_plan_covers_every_opcode() {
+        // `op_reads` must classify every opcode; a new opcode without a
+        // classification would silently be treated as fully invariant, so the
+        // count is pinned here.
+        let mut readers = 0;
+        for op in Opcode::ALL {
+            let (r0, r1, racc) = op_reads(op);
+            if r0 || r1 || racc {
+                readers += 1;
+            }
+            if op == Opcode::FmaAcc {
+                assert!(r0 && r1 && racc, "FmaAcc reads its destination");
+            }
+            if matches!(op, Opcode::Powi) {
+                assert!(r0 && !r1, "Powi's src1 is an immediate exponent");
+            }
+        }
+        assert_eq!(readers, Opcode::ALL.len() - 4, "loads read no slot");
     }
 }
