@@ -39,7 +39,7 @@ cd examples/python
 python3 -m venv .venv && . .venv/bin/activate
 pip install numpy sympy maturin
 maturin build --release -m ../../crates/zym-py/Cargo.toml -o dist
-pip install dist/zym-0.2.0-*.whl
+pip install dist/zym-0.2.1-*.whl
 python zym_python_demo.py
 python zym_vs_sympy_demo.py
 ```

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "zym"
-version = "0.2.0"
+version = "0.2.1"
 description = "Zym Python bindings: SymPy-ergonomic symbolic/circuit APIs with lock-free zero-copy evaluation"
 readme = "README.md"
 requires-python = ">=3.9"

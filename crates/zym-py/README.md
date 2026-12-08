@@ -128,4 +128,4 @@ maturin develop --release        # or: maturin build --release -o dist
 ```
 
 `maturin develop` requires an active virtual environment; without one, build a
-wheel and install it (`pip install dist/zym-0.2.0-*.whl`).
+wheel and install it (`pip install dist/zym-0.2.1-*.whl`).

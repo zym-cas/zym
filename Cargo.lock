@@ -1699,7 +1699,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zym"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "malachite-nz",
  "parking_lot",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "zym-benches"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "malachite-nz",
@@ -1738,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "zym-calculus"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "zym-circuit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "malachite-base",
  "malachite-nz",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "zym-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "foldhash 0.1.5",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "zym-factor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "malachite-base",
  "malachite-nz",
@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "zym-gpu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "zym-groebner"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "zym-jit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "hashbrown 0.15.5",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "zym-linalg"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "malachite-base",
  "malachite-nz",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "zym-poly"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "foldhash 0.1.5",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "zym-py"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "malachite-nz",
  "pyo3",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "zym-rules"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.15.5",
  "malachite-base",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "zym-syntax"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "malachite-base",
  "malachite-nz",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "zym-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "js-sys",
  "malachite-nz",
