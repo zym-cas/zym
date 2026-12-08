@@ -1,0 +1,10 @@
+* Suite 5.3: two-stage CMOS RF amplifier at 100 MHz (H ~ 15)
+VDD vdd 0 1.8
+Vin in 0 SIN(0.9 0.01 100meg)
+M1 d1 in 0 0 NM W=5u L=180n
+Rd1 vdd d1 1.5k
+M2 d2 d1 0 0 NM W=5u L=180n
+Rd2 vdd d2 1.5k
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05)
+.hb 100meg 15
+.end

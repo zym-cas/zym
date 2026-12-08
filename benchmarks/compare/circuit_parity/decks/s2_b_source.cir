@@ -1,0 +1,6 @@
+* Suite 2.4: behavioral B current source DC operating point
+V1 a 0 0.2
+B1 n 0 I={1e-3*tanh(V(n)/0.1) + 1e-4*V(n,a)^2}
+R1 n 0 1k
+.op
+.end

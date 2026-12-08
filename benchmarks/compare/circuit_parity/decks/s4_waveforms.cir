@@ -1,0 +1,9 @@
+* Suite 4.1: PULSE / SIN(td,theta,phase) / EXP waveform conventions
+Vp p 0 PULSE(0 1 10n 5n 7n 40n 100n)
+Rp p 0 1k
+Vs s 0 SIN(0.1 0.8 5meg 20n 2e6 30)
+Rs s 0 1k
+Ve e 0 EXP(0.2 1.2 15n 4n 50n 9n)
+Re e 0 1k
+.tran 0.5n 120n
+.end

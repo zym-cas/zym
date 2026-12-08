@@ -1,0 +1,10 @@
+* Suite 4.4a: CMOS inverter switching transient
+VDD vdd 0 1.8
+Vin in 0 PULSE(0 1.8 2n 0.1n 0.1n 5n 10n)
+MN out in 0 0 NM W=2u L=180n
+MP out in vdd vdd PM W=4u L=180n
+CL out 0 10f
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05)
+.model PM PMOS(VTO=-0.45 KP=100u LAMBDA=0.05)
+.tran 0.001n 12n
+.end

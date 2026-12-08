@@ -1,0 +1,9 @@
+* Suite 6.2: AC adjoint reference (BJT CE |H| wrt Rc, Rb, Vbb, CJE, CJC)
+.param rc=2k cje=2p cjc=1p rb=1k vbb=0.65
+Vb b0 0 DC {vbb} AC 1
+VCC vcc 0 5
+Rb b0 b {rb}
+Q1 c b 0 QN
+Rc vcc c {rc}
+.model QN NPN(IS=1e-14 BF=100 BR=2 NF=1.0 CJE={cje} VJE=0.75 MJE=0.33 CJC={cjc} VJC=0.75 MJC=0.33 TF=0.5n)
+.end

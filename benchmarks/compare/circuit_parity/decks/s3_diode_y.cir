@@ -1,0 +1,8 @@
+* Suite 3.1: diode small-signal admittance with CJO/VJ/M/FC/TT
+.param vb=0
+V1 in 0 DC {vb} AC 1
+R1 in d 1k
+D1 d 0 DM
+.model DM D(IS=2.52n N=1.752 CJO=4p VJ=0.7 M=0.333 FC=0.5 TT=5n)
+.ac dec 10 1k 1g
+.end

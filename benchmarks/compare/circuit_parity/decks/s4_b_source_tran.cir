@@ -1,0 +1,7 @@
+* Suite 4.5: behavioral B source with linear R/C transient
+V1 in 0 PULSE(0 1 1n 1n 1n 5n 12n)
+R1 in out 1k
+C1 out 0 100p
+B1 out 0 I={-1e-4*V(out)*abs(V(out))}
+.tran 0.1n 6n
+.end

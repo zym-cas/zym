@@ -1,0 +1,7 @@
+* Suite 6.1: DC adjoint reference (V_out wrt R, IS, Vbias)
+.param r=1k is=1e-14 vb=1
+V1 in 0 DC {vb}
+R1 in out {r}
+D1 out 0 DM
+.model DM D(IS={is} N=1.752)
+.end

@@ -1,0 +1,16 @@
+* Suite 1.3: hierarchical .subckt + .param expressions
+.param rbase=1k cbase=1n
+.subckt inv in out vdd vss params: rl={2*rbase} cl={cbase/2}
+R1 in out {rl}
+C1 out vss {cl}
+R2 out vdd {rl}
+.ends
+.subckt chain in out vdd vss params: k=1
+X1 in n1 vdd vss inv
+X2 n1 out vdd vss inv params: rl={rbase*k} cl={cbase*k}
+.ends
+V1 in 0 DC 1 AC 1
+Xd in out 5 0 chain params: k=2
+.op
+.ac dec 20 10 1g
+.end

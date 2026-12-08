@@ -1,0 +1,7 @@
+* Suite 4.2: diode half-wave rectifier with reverse recovery (CJO + TT)
+Vin in 0 SIN(0 5 1meg)
+R1 in out 50
+D1 out 0 DM
+.model DM D(IS=2.52n N=1.752 CJO=4p VJ=0.7 M=0.333 TT=5n)
+.tran 0.5n 3u
+.end

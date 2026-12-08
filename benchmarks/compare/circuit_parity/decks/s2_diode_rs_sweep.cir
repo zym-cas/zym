@@ -1,0 +1,8 @@
+* Suite 2.1b: diode DC sweep with series resistance RS=0.5
+.param vin=0
+V1 in 0 DC {vin}
+R1 in out 1k
+D1 out 0 DM
+.model DM D(IS=2.52n N=1.752 RS=0.5)
+.dc V1 -2 5 0.01
+.end

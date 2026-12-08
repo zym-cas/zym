@@ -1,0 +1,12 @@
+* Suite 1.1: RC/RLC + G (VCCS) + E (VCVS) active filter
+V1 in 0 DC 1 AC 1
+R1 in n1 1k
+C1 n1 0 10n
+G1 0 n2 n1 0 2m
+R2 n2 0 2k
+L1 n2 n3 1u
+E1 n3 n4 n2 0 3
+R3 n4 0 5k
+.op
+.ac dec 20 10 100meg
+.end

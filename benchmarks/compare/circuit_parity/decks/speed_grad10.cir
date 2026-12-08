@@ -1,0 +1,17 @@
+* Speed benchmark: 10-parameter DC gradient (resistor ladder + diode)
+.param p0=1k p1=1k p2=1k p3=1k p4=1k p5=1k p6=1k p7=1k p8=1k p9=1k
+V1 in 0 1
+R0 in n1 {p0}
+R1 n1 n2 {p1}
+R2 n2 n3 {p2}
+R3 n3 n4 {p3}
+R4 n4 n5 {p4}
+R5 n5 n6 {p5}
+R6 n6 n7 {p6}
+R7 n7 n8 {p7}
+R8 n8 n9 {p8}
+R9 n9 out {p9}
+D1 out 0 DM
+.model DM D(IS=1e-14 N=1.752)
+.op
+.end

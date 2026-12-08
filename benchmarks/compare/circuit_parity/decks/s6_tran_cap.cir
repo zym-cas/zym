@@ -1,0 +1,8 @@
+* Suite 6.3b: reverse-biased varactor transient (CJO-dominated, no conduction)
+.param r=50 cjo=4p
+Vin in 0 SIN(-1 0.5 100meg)
+R1 in out {r}
+D1 out 0 DM
+.model DM D(IS=1e-12 N=1 CJO={cjo} VJ=0.7 M=0.333)
+.tran 20p 0.5u
+.end

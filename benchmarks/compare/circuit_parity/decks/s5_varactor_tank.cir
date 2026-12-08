@@ -1,0 +1,11 @@
+* Suite 5.1: high-Q (Q=50) varactor-diode RF tank at 100 MHz
+I1 0 n SIN(0 3m 100meg)
+Vbias nb 0 -2
+Lb nb n 10u
+L1 n g 91.1n
+Cb g 0 1u
+R1 n g 286
+D1 n 0 DV
+.model DV D(IS=1e-14 N=1 CJO=51p VJ=0.7 M=0.45)
+.hb 100meg 15
+.end

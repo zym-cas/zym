@@ -1,0 +1,10 @@
+* Suite 2.3b: PMOS level-1 Vsd sweep through a 1 ohm sense resistor
+.param vd=1.8
+VDD s 0 1.8
+Vg g 0 0.9
+Vd d 0 DC {vd}
+Rs di d 1
+M1 di g s s PM W=4u L=180n
+.model PM PMOS(VTO=-0.45 KP=100u LAMBDA=0.05)
+.dc Vd 0 1.8 0.002
+.end

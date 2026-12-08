@@ -1,0 +1,10 @@
+* Suite 2.3c: CMOS inverter DC transfer curve
+.param vin=0.9
+VDD vdd 0 1.8
+Vin in 0 DC {vin}
+MN out in 0 0 NM W=2u L=180n
+MP out in vdd vdd PM W=4u L=180n
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05)
+.model PM PMOS(VTO=-0.45 KP=100u LAMBDA=0.05)
+.dc Vin 0 1.8 0.001
+.end

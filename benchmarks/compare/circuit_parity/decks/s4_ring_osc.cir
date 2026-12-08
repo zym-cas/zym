@@ -1,0 +1,22 @@
+* Suite 4.4b: 5-stage CMOS ring oscillator
+VDD vdd 0 1.8
+MN1 n1 n5 0 0 NM W=2u L=180n
+MP1 n1 n5 vdd vdd PM W=4u L=180n
+MN2 n2 n1 0 0 NM W=2u L=180n
+MP2 n2 n1 vdd vdd PM W=4u L=180n
+MN3 n3 n2 0 0 NM W=2u L=180n
+MP3 n3 n2 vdd vdd PM W=4u L=180n
+MN4 n4 n3 0 0 NM W=2u L=180n
+MP4 n4 n3 vdd vdd PM W=4u L=180n
+MN5 n5 n4 0 0 NM W=2u L=180n
+MP5 n5 n4 vdd vdd PM W=4u L=180n
+C1 n1 0 5f
+C2 n2 0 5f
+C3 n3 0 5f
+C4 n4 0 5f
+C5 n5 0 5f
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05)
+.model PM PMOS(VTO=-0.45 KP=100u LAMBDA=0.05)
+.ic V(n1)=1.8
+.tran 0.2p 16000p uic
+.end
