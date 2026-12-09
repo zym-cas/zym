@@ -625,7 +625,12 @@ pub(crate) fn contract_reactive(
 
 /// `d(stamp value)/dp` for one branch derivative, including the two-parameter
 /// monomial case.
-fn param_deriv_factor(deriv: &ParamDeriv, params: &[f64], lane: usize, n_params: usize) -> f64 {
+pub(crate) fn param_deriv_factor(
+    deriv: &ParamDeriv,
+    params: &[f64],
+    lane: usize,
+    n_params: usize,
+) -> f64 {
     let p = params[lane * n_params + deriv.param as usize];
     let v = if deriv.other == u32::MAX {
         if deriv.inverse {
@@ -691,6 +696,8 @@ mod tests {
                 va: 0,
                 vb: 1,
                 bdf_sign: 1.0,
+                mu_idx: u32::MAX,
+                trap_lambda: false,
             },
             derivs: vec![
                 ParamDeriv {

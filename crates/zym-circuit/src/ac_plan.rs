@@ -52,8 +52,13 @@ fn ac_simd_env() -> SimdMode {
     SimdMode::from_env("ZYM_AC_SIMD")
 }
 
+/// Complex SIMD tile width used by the noise engine.
+pub(crate) fn noise_width(mode: SimdMode) -> usize {
+    resolve_mode(mode).width()
+}
+
 /// Resolves one AC sweep's concrete kernel.
-fn resolve_mode(mode: SimdMode) -> Kernel {
+pub(crate) fn resolve_mode(mode: SimdMode) -> Kernel {
     match mode {
         SimdMode::Off => Kernel::Scalar,
         SimdMode::Auto => auto_kernel(),
@@ -128,6 +133,8 @@ pub struct AcScratch {
     a0: Vec<f64>,
     a1: Vec<f64>,
     rhs_const: Vec<f64>,
+    z_buf: Vec<Complex64>,
+    b_buf: Vec<Complex64>,
     simd: KernelScratch,
 }
 
@@ -152,6 +159,26 @@ impl AcScratch {
         if self.x.len() < n {
             self.x.resize(n, [0.0, 0.0]);
         }
+        if self.z_buf.len() < n {
+            self.z_buf.resize(n, [0.0, 0.0]);
+            self.b_buf.resize(n, [0.0, 0.0]);
+        }
+    }
+
+    /// Copy cached L/U factors into the kernel scratch.
+    pub(crate) fn set_simd_factors(
+        &mut self,
+        vals_re: &[f64],
+        vals_im: &[f64],
+        inv_re: &[f64],
+        inv_im: &[f64],
+    ) {
+        self.simd.set_factors(vals_re, vals_im, inv_re, inv_im);
+    }
+
+    /// Immutable L/U factor views, for caching a paired VJP.
+    pub(crate) fn simd_factor_slices(&self) -> (&[f64], &[f64], &[f64], &[f64]) {
+        self.simd.factor_slices()
     }
 }
 
@@ -191,6 +218,18 @@ fn csub(a: Complex64, b: Complex64) -> Complex64 {
 #[inline]
 fn cmul(a: Complex64, b: Complex64) -> Complex64 {
     [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
+}
+
+/// Principal complex square root (diagnostic complex-value solver only).
+#[inline]
+fn csqrt(z: Complex64) -> Complex64 {
+    let r = (z[0] * z[0] + z[1] * z[1]).sqrt();
+    if r == 0.0 {
+        return [0.0, 0.0];
+    }
+    let re = ((r + z[0]) * 0.5).sqrt();
+    let im = ((r - z[0]) * 0.5).sqrt();
+    [re, if z[1] < 0.0 { -im } else { im }]
 }
 
 /// Visits every structural / numeric AC stamp.
@@ -394,6 +433,54 @@ fn visit_stamps(
             }
         }
     }
+    // Mutual inductances: `-j*omega*M` at both off-diagonal branch entries,
+    // exactly mirroring the self `-j*omega*L` diagonal.
+    let n_elements = netlist.elements().len();
+    for (m, record) in netlist.mutual_inductances().iter().enumerate() {
+        let value_at = |index: usize| -> Result<f64, CircuitError> {
+            if let Some(vals) = values {
+                vals.get(index)
+                    .copied()
+                    .ok_or_else(|| CircuitError::Shape("corner value vector is too short".into()))
+            } else {
+                netlist.elements()[index]
+                    .value()
+                    .to_f64()
+                    .ok_or(CircuitError::SymbolicValue)
+            }
+        };
+        let (la, lb) = if unit {
+            (1.0, 1.0)
+        } else {
+            (value_at(record.ind_a)?, value_at(record.ind_b)?)
+        };
+        let k = if unit {
+            1.0
+        } else if let Some(vals) = values {
+            vals.get(n_elements + m)
+                .copied()
+                .unwrap_or_else(|| record.coupling.to_f64().unwrap_or(f64::NAN))
+        } else {
+            record
+                .coupling
+                .to_f64()
+                .ok_or(CircuitError::SymbolicValue)?
+        };
+        if !(la.is_finite() && lb.is_finite() && k.is_finite()) {
+            return Err(CircuitError::NonRationalValue);
+        }
+        let m_value = k * (la * lb).sqrt();
+        let branch_a = netlist.inductor_branch(record.ind_a).ok_or_else(|| {
+            CircuitError::Shape("mutual inductance references a non-inductor".into())
+        })?;
+        let branch_b = netlist.inductor_branch(record.ind_b).ok_or_else(|| {
+            CircuitError::Shape("mutual inductance references a non-inductor".into())
+        })?;
+        let ba = netlist.branch_unknown(branch_a);
+        let bb = netlist.branch_unknown(branch_b);
+        add(ba, bb, 0.0, -m_value);
+        add(bb, ba, 0.0, -m_value);
+    }
     Ok(())
 }
 
@@ -408,7 +495,7 @@ fn compile_derivs(
     inv_row: &[usize],
     inv_col: &[usize],
     n: usize,
-) -> (Vec<ElemDerivStamp>, Option<usize>) {
+) -> (Vec<ElemDerivStamp>, Vec<MutualDerivStamp>, Option<usize>) {
     let pad = n as u32;
     let nrow = |id: NodeId| -> u32 {
         netlist
@@ -424,7 +511,9 @@ fn compile_derivs(
     };
     let brow = |b| -> u32 { inv_row[netlist.branch_unknown(b)] as u32 };
     let bcol = |b| -> u32 { inv_col[netlist.branch_unknown(b)] as u32 };
-    let mut out = Vec::with_capacity(netlist.elements().len());
+    let n_elements = netlist.elements().len();
+    let mut out = Vec::with_capacity(n_elements + netlist.mutual_inductances().len());
+    let mut mutual_derivs = Vec::new();
     let mut missing = None;
     for (index, element) in netlist.elements().iter().enumerate() {
         let mut d = ElemDerivStamp {
@@ -523,7 +612,62 @@ fn compile_derivs(
         }
         out.push(d);
     }
-    (out, missing)
+    for (m, record) in netlist.mutual_inductances().iter().enumerate() {
+        // Inactive primary stamp: the mutual record's own sensitivity output is
+        // built entirely from the extra entries below.
+        out.push(ElemDerivStamp {
+            row_a: pad,
+            row_b: pad,
+            col_a: pad,
+            col_b: pad,
+            a0: 0.0,
+            a1: 0.0,
+            rhs_a: pad,
+            rhs_b: pad,
+            rhs: 0.0,
+        });
+        let la = netlist.elements()[record.ind_a].value().to_f64();
+        let lb = netlist.elements()[record.ind_b].value().to_f64();
+        let k = record.coupling.to_f64();
+        let (Some(la), Some(lb), Some(k)) = (la, lb, k) else {
+            missing.get_or_insert(n_elements + m);
+            continue;
+        };
+        if !(la.is_finite() && lb.is_finite() && k.is_finite()) || la <= 0.0 || lb <= 0.0 {
+            missing.get_or_insert(n_elements + m);
+            continue;
+        }
+        let branch_a = netlist.inductor_branch(record.ind_a);
+        let branch_b = netlist.inductor_branch(record.ind_b);
+        let (Some(branch_a), Some(branch_b)) = (branch_a, branch_b) else {
+            missing.get_or_insert(n_elements + m);
+            continue;
+        };
+        let (ba_row, ba_col) = (brow(branch_a), bcol(branch_a));
+        let (bb_row, bb_col) = (brow(branch_b), bcol(branch_b));
+        let mut extra = |target: usize, a1: f64| {
+            if a1 != 0.0 {
+                mutual_derivs.push(MutualDerivStamp {
+                    target: target as u32,
+                    row: ba_row,
+                    col: bb_col,
+                    a1,
+                });
+                mutual_derivs.push(MutualDerivStamp {
+                    target: target as u32,
+                    row: bb_row,
+                    col: ba_col,
+                    a1,
+                });
+            }
+        };
+        // dM/dk = sqrt(La*Lb)
+        extra(n_elements + m, -(la * lb).sqrt());
+        // dM/dLa = k*sqrt(Lb/La)/2, dM/dLb = k*sqrt(La/Lb)/2.
+        extra(record.ind_a, -0.5 * k * (lb / la).sqrt());
+        extra(record.ind_b, -0.5 * k * (la / lb).sqrt());
+    }
+    (out, mutual_derivs, missing)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -548,8 +692,20 @@ thread_local! {
     static TILE_BUFS: RefCell<TileBufs> = RefCell::new(TileBufs::default());
 }
 
-/// One out-of-netlist reactive stamp (nonlinear charge linearization).
+/// One off-diagonal branch-entry derivative of a mutual inductance.
 ///
+/// The chain rule for `M = k*sqrt(L_a*L_b)` is exact:
+/// `dM/dk = sqrt(L_a L_b)`, `dM/dL_a = M/(2 L_a)` and `dM/dL_b = M/(2 L_b)`.
+/// Each record stamps `a1[row][col] += a1` at one branch-matrix position.
+#[derive(Clone, Copy, Debug)]
+struct MutualDerivStamp {
+    target: u32,
+    row: u32,
+    col: u32,
+    a1: f64,
+}
+
+/// One out-of-netlist reactive stamp (nonlinear charge linearization).
 /// `a1[row][col] += value[index]` with the value supplied per corner after the
 /// element values, so a symbolic `dQ/dv_j` at the converged operating point
 /// lands in the imaginary (`j omega C`) part of the AC matrix.
@@ -588,6 +744,10 @@ pub struct SparseAcPlan {
     l_piv: Vec<u32>,
     /// Compiled per-element derivative stamps (indexed by element).
     derivs: Vec<ElemDerivStamp>,
+    /// Extra off-diagonal branch-entry derivatives for mutual inductances.
+    /// `target` selects the sensitivity output: an inductor element index for
+    /// `dM/dL_i`, or `n_elements + m` for `dM/dk_m`.
+    mutual_derivs: Vec<MutualDerivStamp>,
     /// First element with a non-numeric value that a derivative needs.
     deriv_missing: Option<usize>,
     /// Reactive stamps contributed by nonlinear charge linearization.
@@ -701,7 +861,7 @@ impl SparseAcPlan {
             l_op.extend_from_slice(row);
         }
         l_off.push(l_op.len() as u32);
-        let (derivs, deriv_missing) = compile_derivs(netlist, &inv_row, &inv_col, n);
+        let (derivs, mutual_derivs, deriv_missing) = compile_derivs(netlist, &inv_row, &inv_col, n);
         Ok(Self {
             n,
             n_slots: plan.n_slots,
@@ -724,6 +884,7 @@ impl SparseAcPlan {
             l_op,
             l_piv,
             derivs,
+            mutual_derivs,
             deriv_missing,
             extra_react: extra
                 .iter()
@@ -751,7 +912,15 @@ impl SparseAcPlan {
 
     /// Number of element values expected per corner.
     pub fn value_count(&self) -> usize {
-        self.netlist.elements().len() + self.extra_react.len()
+        self.netlist.elements().len()
+            + self.netlist.mutual_inductances().len()
+            + self.extra_react.len()
+    }
+
+    /// Number of mutual-inductance coupling values appended after the element
+    /// values (and before the extra reactive stamps).
+    pub fn mutual_count(&self) -> usize {
+        self.netlist.mutual_inductances().len()
     }
 
     /// Number of nonlinear-charge reactive stamps appended after the element
@@ -765,7 +934,7 @@ impl SparseAcPlan {
         &self.plan
     }
 
-    fn stamp_into(
+    pub(crate) fn stamp_into(
         &self,
         values: Option<&[f64]>,
         excitation: Option<usize>,
@@ -804,7 +973,8 @@ impl SparseAcPlan {
             return Err(e);
         }
         if !self.extra_react.is_empty() {
-            let n_elements = self.netlist.elements().len();
+            let n_elements =
+                self.netlist.elements().len() + self.netlist.mutual_inductances().len();
             for entry in &self.extra_react {
                 let Some(&slot) = slot_of.get(&(entry.row, entry.col)) else {
                     return Err(CircuitError::Shape(format!(
@@ -840,9 +1010,40 @@ impl SparseAcPlan {
         scratch: &mut AcScratch,
         freq_index: usize,
     ) -> Result<Complex64, AcSweepError> {
+        self.factor_pre_stamped(scratch, freq_index)?;
+        Ok(self.forward_pre_factored(scratch))
+    }
+
+    /// Fills `a0 + a1*s` at `s` for an already-stamped matrix, then factors.
+    pub(crate) fn factor_pre_stamped_at(
+        &self,
+        s: Complex64,
+        scratch: &mut AcScratch,
+        freq_index: usize,
+    ) -> Result<(), AcSweepError> {
+        let vals = &mut scratch.vals;
+        for slot in 0..self.n_slots {
+            let a1 = scratch.a1[slot];
+            vals[slot] = [scratch.a0[slot] + a1 * s[0], a1 * s[1]];
+        }
+        if self.gmin != 0.0 {
+            for &slot in &self.diag_slots {
+                vals[slot][0] += self.gmin;
+            }
+        }
+        self.factor_pre_stamped(scratch, freq_index)
+    }
+
+    /// LU-eliminates the already-stamped matrix, storing the pivot
+    /// reciprocals and L factors in `scratch.vals`. The factorization is
+    /// reusable for any number of forward/transpose solves at the same `s`.
+    fn factor_pre_stamped(
+        &self,
+        scratch: &mut AcScratch,
+        freq_index: usize,
+    ) -> Result<(), AcSweepError> {
         let plan = &self.plan;
         let vals = &mut scratch.vals;
-        let rhs = &mut scratch.rhs;
         for (group_index, group) in plan.pivot_ops.iter().enumerate() {
             let pivot = vals[plan.pivot_slots[group_index]];
             let (inv_re, inv_im) = complex_inv_host(pivot[0], pivot[1])
@@ -857,20 +1058,36 @@ impl SparseAcPlan {
                     let value = cmul(factor, vals[plan.src_slots[src]]);
                     vals[plan.dst_slots[dst]] = csub(vals[plan.dst_slots[dst]], value);
                 }
-                let value = cmul(factor, rhs[op.pivot_row]);
-                rhs[op.dst_row] = csub(rhs[op.dst_row], value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Forward solve using the factors from [`Self::factor_pre_stamped`].
+    /// `scratch.rhs` must hold the RHS in permuted row order.
+    fn forward_pre_factored(&self, scratch: &mut AcScratch) -> Complex64 {
+        let plan = &self.plan;
+        {
+            let vals = &scratch.vals;
+            let rhs = &mut scratch.rhs;
+            for group in plan.pivot_ops.iter() {
+                for op in &plan.ops[group.clone()] {
+                    let factor = vals[op.factor_slot];
+                    let value = cmul(factor, rhs[op.pivot_row]);
+                    rhs[op.dst_row] = csub(rhs[op.dst_row], value);
+                }
             }
         }
         {
             let x_perm = &mut scratch.x_perm;
             for i in (0..self.n).rev() {
-                let mut acc = rhs[i];
+                let mut acc = scratch.rhs[i];
                 let lo = self.u_off[i] as usize;
                 let hi = self.u_off[i + 1] as usize;
                 for idx in lo..hi {
                     let c = self.u_col[idx] as usize;
                     let slot = self.u_slot[idx] as usize;
-                    acc = csub(acc, cmul(vals[slot], x_perm[c]));
+                    acc = csub(acc, cmul(scratch.vals[slot], x_perm[c]));
                 }
                 x_perm[i] = cmul(acc, scratch.piv_inv[i]);
             }
@@ -881,7 +1098,120 @@ impl SparseAcPlan {
         }
         let out_p = self.out_p.map(|i| x[i]).unwrap_or([0.0, 0.0]);
         let out_n = self.out_n.map(|i| x[i]).unwrap_or([0.0, 0.0]);
-        Ok(csub(out_p, out_n))
+        csub(out_p, out_n)
+    }
+
+    /// Unconjugated transpose solve `A^T z = c` with the existing factors.
+    ///
+    /// `scratch.adj[..n]` must hold `c` in permuted **column** coordinates on
+    /// entry (see [`Self::adjoint_rhs_perm`]); `out` receives `z` in original
+    /// MNA order. The solve is in place: each forward/back substitution step
+    /// only reads indices it has not overwritten yet.
+    fn transpose_pre_factored(&self, scratch: &mut AcScratch, out: &mut [Complex64]) {
+        let plan = &self.plan;
+        let n = self.n;
+        for k in 0..n {
+            let w = cmul(scratch.adj[k], scratch.piv_inv[k]);
+            scratch.adj[k] = w;
+            let lo = self.u_off[k] as usize;
+            let hi = self.u_off[k + 1] as usize;
+            for idx in lo..hi {
+                let c = self.u_col[idx] as usize;
+                let slot = self.u_slot[idx] as usize;
+                scratch.adj[c] = csub(scratch.adj[c], cmul(scratch.vals[slot], w));
+            }
+        }
+        for i in (0..n).rev() {
+            let v = scratch.adj[i];
+            let lo = self.l_off[i] as usize;
+            let hi = self.l_off[i + 1] as usize;
+            for idx in lo..hi {
+                let op = &plan.ops[self.l_op[idx] as usize];
+                scratch.adj[op.pivot_row] = csub(
+                    scratch.adj[op.pivot_row],
+                    cmul(scratch.vals[op.factor_slot], v),
+                );
+            }
+        }
+        for (k, &r) in plan.row_perm.iter().enumerate() {
+            out[r] = scratch.adj[k];
+        }
+    }
+
+    /// Number of static complex matrix slots in the compiled factorization.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.n_slots
+    }
+
+    /// Row permutation of the factorization's coordinate system.
+    pub(crate) fn row_perm(&self) -> &[usize] {
+        &self.plan.row_perm
+    }
+
+    /// Column permutation of the factorization's coordinate system.
+    pub(crate) fn col_perm(&self) -> &[usize] {
+        &self.plan.col_perm
+    }
+
+    /// Permutes an original-order vector into the factorization's row order.
+    pub(crate) fn permute_rows_into(&self, src: &[Complex64], dst: &mut [Complex64]) {
+        for (k, &r) in self.plan.row_perm.iter().enumerate() {
+            dst[k] = src[r];
+        }
+    }
+
+    /// Permutes an original-order vector into the factorization's column order.
+    pub(crate) fn permute_cols_into(&self, src: &[Complex64], dst: &mut [Complex64]) {
+        for (k, &c) in self.plan.col_perm.iter().enumerate() {
+            dst[k] = src[c];
+        }
+    }
+
+    /// Stamps `values`, evaluates `a0 + a1*s`, applies `gmin` and factors the
+    /// resulting matrix. The factorization is reusable for forward and
+    /// transpose solves at this frequency.
+    pub(crate) fn factor_values_at(
+        &self,
+        values: Option<&[f64]>,
+        s: Complex64,
+        scratch: &mut AcScratch,
+        freq_index: usize,
+    ) -> Result<(), AcSweepError> {
+        self.stamp_into(values, None, scratch)?;
+        let vals = &mut scratch.vals;
+        for slot in 0..self.n_slots {
+            let a1 = scratch.a1[slot];
+            vals[slot] = [scratch.a0[slot] + a1 * s[0], a1 * s[1]];
+        }
+        if self.gmin != 0.0 {
+            for &slot in &self.diag_slots {
+                vals[slot][0] += self.gmin;
+            }
+        }
+        self.factor_pre_stamped(scratch, freq_index)
+    }
+
+    /// Solves `A x = b` and returns the full solution in original MNA order.
+    pub(crate) fn solve_rhs_full_at(
+        &self,
+        scratch: &mut AcScratch,
+        rhs_original: &[Complex64],
+        out: &mut [Complex64],
+    ) {
+        let plan = &self.plan;
+        for i in 0..self.n {
+            scratch.rhs[i] = rhs_original[plan.row_perm[i]];
+        }
+        self.forward_pre_factored(scratch);
+        out[..self.n].copy_from_slice(&scratch.x[..self.n]);
+    }
+
+    /// Solves `A^T z = c_out` for the compiled output probe.
+    pub(crate) fn transpose_output_at(&self, scratch: &mut AcScratch, out: &mut [Complex64]) {
+        for k in 0..self.n {
+            scratch.adj[k] = [self.adj_rhs[k], 0.0];
+        }
+        self.transpose_pre_factored(scratch, out);
     }
 
     /// Diagnostic exact solver with complex element values.
@@ -1094,6 +1424,25 @@ impl SparseAcPlan {
                     }
                 }
             }
+            // Mutual inductances: `-s*M` at both off-diagonal branch entries.
+            let n_elements = net.elements().len();
+            for (m, record) in net.mutual_inductances().iter().enumerate() {
+                let la = values[record.ind_a];
+                let lb = values[record.ind_b];
+                let k = values[n_elements + m];
+                let m_value = cmul(k, csqrt(cmul(la, lb)));
+                let branch_a = net.inductor_branch(record.ind_a).ok_or_else(|| {
+                    CircuitError::Shape("mutual inductance references a non-inductor".into())
+                })?;
+                let branch_b = net.inductor_branch(record.ind_b).ok_or_else(|| {
+                    CircuitError::Shape("mutual inductance references a non-inductor".into())
+                })?;
+                let ba = net.branch_unknown(branch_a);
+                let bb = net.branch_unknown(branch_b);
+                let sm = cmul(m_value, s);
+                add(ba, bb, [-sm[0], -sm[1]]);
+                add(bb, ba, [-sm[0], -sm[1]]);
+            }
         }
         if let Some(e) = failure {
             return Err(AcSweepError::Circuit(e));
@@ -1229,6 +1578,16 @@ impl SparseAcPlan {
                     acc[0] += d.rhs * lr[0];
                     acc[1] += d.rhs * lr[1];
                 }
+                // Mutual-inductance chain-rule entries (`dM/dk`, `dM/dL_i`)
+                // contribute to the same selected element/record output.
+                for md in &self.mutual_derivs {
+                    if md.target == elem {
+                        let dv = [md.a1 * s[0], md.a1 * s[1]];
+                        let term = cmul(dv, cmul(adj[md.row as usize], x_perm[md.col as usize]));
+                        acc[0] -= term[0];
+                        acc[1] -= term[1];
+                    }
+                }
                 sens_re[k * stride + freq_index] = acc[0];
                 sens_im[k * stride + freq_index] = acc[1];
             }
@@ -1237,7 +1596,6 @@ impl SparseAcPlan {
         Ok(output)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn schedule(&self) -> ComplexSched<'_> {
         self.schedule_with(&self.derivs)
     }
@@ -1946,6 +2304,397 @@ impl SparseAcPlan {
         }
     }
 
+    /// Forward solve on the factors left by the immediately preceding noise
+    /// tile call. `rhs_*` / `out_*` are planar (`[row * w + lane]`) and `out`
+    /// is returned in original MNA order.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn noise_forward_tile_from_factors(
+        &self,
+        rhs_re: &[f64],
+        rhs_im: &[f64],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        w: usize,
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+    ) {
+        let n = self.n;
+        let kernel = resolve_mode(mode);
+        if w <= 1 || kernel == Kernel::Scalar {
+            for lane in 0..w {
+                let mut b = vec![[0.0f64; 2]; n];
+                for j in 0..n {
+                    b[j] = [rhs_re[j * w + lane], rhs_im[j * w + lane]];
+                }
+                let mut x = vec![[0.0f64; 2]; n];
+                self.solve_rhs_full_at(scratch, &b, &mut x);
+                for j in 0..n {
+                    out_re[j * w + lane] = x[j][0];
+                    out_im[j * w + lane] = x[j][1];
+                }
+            }
+            return;
+        }
+        let sched = self.schedule();
+        crate::ac_simd::solve_forward_block(
+            kernel,
+            &sched,
+            &mut scratch.simd,
+            &rhs_re[..n * w],
+            &rhs_im[..n * w],
+            out_re,
+            out_im,
+            &self.plan.col_perm,
+        );
+    }
+
+    /// `W`-wide complex frequency tile used by [`crate::noise::NoisePlan`].
+    ///
+    /// Fills the transpose solution `z` (`A^T z = c_out`) for every frequency,
+    /// in original MNA order, with `out[lane * stride + row]`. Full tiles use
+    /// the `W`-wide complex LU; the `< W` tail uses the scalar path.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    pub(crate) fn noise_tile_into(
+        &self,
+        values: &[f64],
+        omegas: &[f64],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        stride: usize,
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.noise_tile_impl(
+            values, omegas, None, out_re, out_im, None, None, stride, scratch, mode, true, true,
+        )
+    }
+
+    /// [`Self::noise_tile_into`] for a matrix already stamped by
+    /// `SparseAcPlan::stamp_into` at this corner's values.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn noise_tile_from_stamps(
+        &self,
+        omegas: &[f64],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        stride: usize,
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.noise_tile_impl(
+            &[],
+            omegas,
+            None,
+            out_re,
+            out_im,
+            None,
+            None,
+            stride,
+            scratch,
+            mode,
+            false,
+            true,
+        )
+    }
+
+    /// [`Self::noise_tile_into`] plus the optional forward solve
+    /// `A_k w_k = rhs_k` on the same factors (`rhs`/`out_w` are
+    /// `[lane * stride + row]`).
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    #[allow(dead_code)] // tile-form VJP entry point kept next to `noise_tile_into`
+    pub(crate) fn noise_vjp_tile_into(
+        &self,
+        values: &[f64],
+        omegas: &[f64],
+        rhs: Option<(&[f64], &[f64])>,
+        out_z_re: &mut [f64],
+        out_z_im: &mut [f64],
+        out_w_re: Option<&mut [f64]>,
+        out_w_im: Option<&mut [f64]>,
+        stride: usize,
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.noise_tile_impl(
+            values, omegas, rhs, out_z_re, out_z_im, out_w_re, out_w_im, stride, scratch, mode,
+            true, true,
+        )
+    }
+
+    /// [`Self::noise_vjp_tile_into`] for a matrix already stamped at this
+    /// corner's values.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn noise_vjp_tile_from_stamps(
+        &self,
+        omegas: &[f64],
+        rhs: Option<(&[f64], &[f64])>,
+        out_z_re: &mut [f64],
+        out_z_im: &mut [f64],
+        out_w_re: Option<&mut [f64]>,
+        out_w_im: Option<&mut [f64]>,
+        stride: usize,
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.noise_tile_impl(
+            &[],
+            omegas,
+            rhs,
+            out_z_re,
+            out_z_im,
+            out_w_re,
+            out_w_im,
+            stride,
+            scratch,
+            mode,
+            false,
+            true,
+        )
+    }
+
+    /// Factors one tile without solving the transpose probe.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn noise_factor_tile_from_stamps(
+        &self,
+        omegas: &[f64],
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.noise_tile_impl(
+            &[],
+            omegas,
+            None,
+            &mut [],
+            &mut [],
+            None,
+            None,
+            self.n,
+            scratch,
+            mode,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn noise_tile_impl(
+        &self,
+        values: &[f64],
+        omegas: &[f64],
+        rhs: Option<(&[f64], &[f64])>,
+        out_z_re: &mut [f64],
+        out_z_im: &mut [f64],
+        mut out_w_re: Option<&mut [f64]>,
+        mut out_w_im: Option<&mut [f64]>,
+        stride: usize,
+        scratch: &mut AcScratch,
+        mode: SimdMode,
+        stamp: bool,
+        transpose: bool,
+    ) -> Result<(), AcSweepError> {
+        let n_freq = omegas.len();
+        if n_freq == 0 {
+            return Ok(());
+        }
+        let n = self.n;
+        if stride < n {
+            return Err(AcSweepError::Circuit(CircuitError::Shape(
+                "noise tile stride is shorter than the unknown count".into(),
+            )));
+        }
+        if stamp {
+            self.stamp_into(Some(values), None, scratch)?;
+        }
+        let kernel = resolve_mode(mode);
+        let w = kernel.width();
+        let trace = crate::noise::trace::enabled();
+        if n_freq < w || kernel == Kernel::Scalar {
+            for (i, &omega) in omegas.iter().enumerate() {
+                let t = crate::noise::trace::start(trace);
+                if stamp {
+                    self.factor_values_at(Some(values), [0.0, omega], scratch, i)?;
+                } else {
+                    self.factor_pre_stamped_at([0.0, omega], scratch, i)?;
+                }
+                crate::noise::trace::add(&crate::noise::trace::FACTOR, t);
+                if !transpose {
+                    continue;
+                }
+                let mut z = std::mem::take(&mut scratch.z_buf);
+                let mut b = std::mem::take(&mut scratch.b_buf);
+                if z.len() < n {
+                    z.resize(n, [0.0f64, 0.0]);
+                    b.resize(n, [0.0f64, 0.0]);
+                }
+                let t = crate::noise::trace::start(trace);
+                self.transpose_output_at(scratch, &mut z[..n]);
+                crate::noise::trace::add(&crate::noise::trace::TRANSPOSE, t);
+                for j in 0..n {
+                    out_z_re[i * stride + j] = z[j][0];
+                    out_z_im[i * stride + j] = z[j][1];
+                }
+                if let (Some((rr, ri)), Some(wr), Some(wi)) =
+                    (rhs, out_w_re.as_deref_mut(), out_w_im.as_deref_mut())
+                {
+                    for j in 0..n {
+                        b[j] = [rr[i * stride + j], ri[i * stride + j]];
+                    }
+                    let t = crate::noise::trace::start(trace);
+                    self.solve_rhs_full_at(scratch, &b[..n], &mut z[..n]);
+                    crate::noise::trace::add(&crate::noise::trace::FORWARD, t);
+                    for j in 0..n {
+                        wr[i * stride + j] = z[j][0];
+                        wi[i * stride + j] = z[j][1];
+                    }
+                }
+                scratch.z_buf = z;
+                scratch.b_buf = b;
+            }
+            return Ok(());
+        }
+        let sched = self.schedule();
+        let mut block = 0usize;
+        while block + w <= n_freq {
+            let mut s_re = [0.0f64; 8];
+            let mut s_im = [0.0f64; 8];
+            for lane in 0..w {
+                s_re[lane] = 0.0;
+                s_im[lane] = omegas[block + lane];
+            }
+            let mut outr = [0.0f64; 8];
+            let mut outi = [0.0f64; 8];
+            let t = crate::noise::trace::start(trace);
+            let solved = solve_block(
+                kernel,
+                &sched,
+                &s_re[..w],
+                &s_im[..w],
+                &scratch.a0,
+                &scratch.a1,
+                &scratch.rhs_const,
+                &mut scratch.simd,
+                &mut outr[..w],
+                &mut outi[..w],
+            );
+            crate::noise::trace::add(&crate::noise::trace::FACTOR, t);
+            if let Err(lane) = solved {
+                return Err(AcSweepError::SingularAtFreq(block + lane));
+            }
+            if transpose {
+                let t = crate::noise::trace::start(trace);
+                solve_block_adjoint(
+                    kernel,
+                    &sched,
+                    &s_re[..w],
+                    &s_im[..w],
+                    &mut scratch.simd,
+                    &[],
+                    1,
+                    &mut [],
+                    &mut [],
+                );
+                crate::noise::trace::add(&crate::noise::trace::TRANSPOSE, t);
+                let (adj_re, adj_im) = scratch.simd.adj_slices();
+                for lane in 0..w {
+                    for k in 0..n {
+                        let row = self.plan.row_perm[k];
+                        out_z_re[(block + lane) * stride + row] = adj_re[k * w + lane];
+                        out_z_im[(block + lane) * stride + row] = adj_im[k * w + lane];
+                    }
+                }
+            }
+            if let (Some((rr, ri)), Some(wr), Some(wi)) =
+                (rhs, out_w_re.as_deref_mut(), out_w_im.as_deref_mut())
+            {
+                let t = crate::noise::trace::start(trace);
+                let (vals_re, vals_im) = scratch.simd.vals_slices();
+                let (inv_re, inv_im) = scratch.simd.inv_slices();
+                for lane in 0..w {
+                    for i in 0..n {
+                        scratch.rhs[i] = [
+                            rr[(block + lane) * stride + self.plan.row_perm[i]],
+                            ri[(block + lane) * stride + self.plan.row_perm[i]],
+                        ];
+                    }
+                    for (group_index, group) in self.plan.pivot_ops.iter().enumerate() {
+                        let _ = group_index;
+                        for op in &self.plan.ops[group.clone()] {
+                            let factor = [
+                                vals_re[op.factor_slot * w + lane],
+                                vals_im[op.factor_slot * w + lane],
+                            ];
+                            let value = cmul(factor, scratch.rhs[op.pivot_row]);
+                            scratch.rhs[op.dst_row] = csub(scratch.rhs[op.dst_row], value);
+                        }
+                    }
+                    for i in (0..n).rev() {
+                        let mut acc = scratch.rhs[i];
+                        let lo = self.u_off[i] as usize;
+                        let hi = self.u_off[i + 1] as usize;
+                        for idx in lo..hi {
+                            let c = self.u_col[idx] as usize;
+                            let slot = self.u_slot[idx] as usize;
+                            let v = [vals_re[slot * w + lane], vals_im[slot * w + lane]];
+                            acc = csub(acc, cmul(v, scratch.x_perm[c]));
+                        }
+                        scratch.x_perm[i] = cmul(acc, [inv_re[i * w + lane], inv_im[i * w + lane]]);
+                    }
+                    for k in 0..n {
+                        let col = self.plan.col_perm[k];
+                        wr[(block + lane) * stride + col] = scratch.x_perm[k][0];
+                        wi[(block + lane) * stride + col] = scratch.x_perm[k][1];
+                    }
+                }
+                crate::noise::trace::add(&crate::noise::trace::FORWARD, t);
+            }
+            block += w;
+        }
+        for i in block..n_freq {
+            let t = crate::noise::trace::start(trace);
+            if stamp {
+                self.factor_values_at(Some(values), [0.0, omegas[i]], scratch, i)?;
+            } else {
+                self.factor_pre_stamped_at([0.0, omegas[i]], scratch, i)?;
+            }
+            crate::noise::trace::add(&crate::noise::trace::FACTOR, t);
+            if !transpose {
+                continue;
+            }
+            let mut z = std::mem::take(&mut scratch.z_buf);
+            let mut b = std::mem::take(&mut scratch.b_buf);
+            if z.len() < n {
+                z.resize(n, [0.0f64, 0.0]);
+                b.resize(n, [0.0f64, 0.0]);
+            }
+            let t = crate::noise::trace::start(trace);
+            self.transpose_output_at(scratch, &mut z[..n]);
+            crate::noise::trace::add(&crate::noise::trace::TRANSPOSE, t);
+            for j in 0..n {
+                out_z_re[i * stride + j] = z[j][0];
+                out_z_im[i * stride + j] = z[j][1];
+            }
+            if let (Some((rr, ri)), Some(wr), Some(wi)) =
+                (rhs, out_w_re.as_deref_mut(), out_w_im.as_deref_mut())
+            {
+                for j in 0..n {
+                    b[j] = [rr[i * stride + j], ri[i * stride + j]];
+                }
+                let t = crate::noise::trace::start(trace);
+                self.solve_rhs_full_at(scratch, &b[..n], &mut z[..n]);
+                crate::noise::trace::add(&crate::noise::trace::FORWARD, t);
+                for j in 0..n {
+                    wr[i * stride + j] = z[j][0];
+                    wi[i * stride + j] = z[j][1];
+                }
+            }
+            scratch.z_buf = z;
+            scratch.b_buf = b;
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Exact adjoint sensitivities
     // ------------------------------------------------------------------
@@ -2057,7 +2806,11 @@ impl SparseAcPlan {
         let kernel = resolve_mode(mode);
         let get = |i: usize| (0.0, omegas[i]);
         #[cfg(not(target_arch = "wasm32"))]
-        if kernel != Kernel::Scalar && n_freq >= 64 && worker_count(n_freq / kernel.width()) > 1 {
+        if kernel != Kernel::Scalar
+            && n_freq >= 64
+            && self.mutual_derivs.is_empty()
+            && worker_count(n_freq / kernel.width()) > 1
+        {
             return self.sweep_sensitivities_tiled_parallel(
                 kernel, n_freq, omegas, &sel, out_re, out_im, sens_re, sens_im,
             );
@@ -2612,7 +3365,7 @@ impl SparseAcPlan {
     }
 
     fn resolve_elements(&self, elem_indices: &[usize]) -> Result<Vec<usize>, AcSweepError> {
-        let n = self.netlist.elements().len();
+        let n = self.netlist.elements().len() + self.netlist.mutual_inductances().len();
         if elem_indices.is_empty() {
             return Ok((0..n).collect());
         }
@@ -2645,4 +3398,137 @@ fn corner_worker_count(unknowns: usize, n_corners: usize, n_freq: usize) -> usiz
         return 1;
     }
     worker_count(n_corners)
+}
+
+#[cfg(test)]
+mod batch_c12_tests {
+    use super::*;
+    use crate::netlist::{ElemValue, Netlist};
+
+    #[test]
+    fn transpose_output_matches_forward_reciprocity() {
+        let mut net = Netlist::new();
+        let vin = net.node("vin");
+        let out = net.node("out");
+        net.add_vsrc(vin, GND, 0i64);
+        net.add_resistor(vin, out, 1000i64);
+        net.add_capacitor(out, GND, ElemValue::Numeric(1e-6));
+        let plan = SparseAcPlan::compile(&net, AcPlanConfig::new(out, GND)).unwrap();
+        let n = plan.unknowns();
+        let mut scratch = AcScratch::default();
+        let omega = std::f64::consts::TAU * 1000.0;
+        plan.factor_values_at(None, [0.0, omega], &mut scratch, 0)
+            .unwrap();
+        let mut z = vec![[0.0f64, 0.0]; n];
+        plan.transpose_output_at(&mut scratch, &mut z);
+        let mut b = vec![[0.0f64, 0.0]; n];
+        b[n - 1] = [1.0, 0.0];
+        let mut h = [0.0f64, 0.0];
+        for i in 0..n {
+            h[0] += z[i][0] * b[i][0] - z[i][1] * b[i][1];
+            h[1] += z[i][0] * b[i][1] + z[i][1] * b[i][0];
+        }
+        let direct = plan.solve_omega(omega).unwrap();
+        assert!((h[0] - direct[0]).abs() < 1e-10 && (h[1] - direct[1]).abs() < 1e-10);
+    }
+}
+
+#[cfg(test)]
+mod noise_tile_tests {
+    use super::*;
+    use crate::netlist::Netlist;
+
+    #[test]
+    fn noise_tile_matches_scalar_transpose() {
+        let mut net = Netlist::new();
+        let vin = net.node("vin");
+        let out = net.node("out");
+        net.add_vsrc(vin, GND, 0i64);
+        net.add_resistor(vin, out, 1000i64);
+        net.add_capacitor(out, GND, 1e-6);
+        let plan = SparseAcPlan::compile(&net, AcPlanConfig::new(out, GND)).unwrap();
+        let n = plan.unknowns();
+        let omegas = [1.0, 100.0, 1000.0, 1e4, 1e5, 1e6, 1e7, 1e8];
+        let mut zr = vec![0.0; n * 8];
+        let mut zi = vec![0.0; n * 8];
+        let mut scratch = AcScratch::default();
+        let values: Vec<f64> = net
+            .elements()
+            .iter()
+            .map(|e| e.value().to_f64().unwrap())
+            .collect();
+        plan.noise_tile_into(
+            &values,
+            &omegas,
+            &mut zr,
+            &mut zi,
+            n,
+            &mut scratch,
+            SimdMode::Avx512,
+        )
+        .unwrap();
+        let mut scratch2 = AcScratch::default();
+        for (k, &omega) in omegas.iter().enumerate() {
+            plan.factor_values_at(Some(&values), [0.0, omega], &mut scratch2, k)
+                .unwrap();
+            let mut z = vec![[0.0; 2]; n];
+            plan.transpose_output_at(&mut scratch2, &mut z);
+            for i in 0..n {
+                assert!(
+                    (zr[k * n + i] - z[i][0]).abs() < 1e-12,
+                    "f{omega} i{i}: {} vs {}",
+                    zr[k * n + i],
+                    z[i][0]
+                );
+                assert!(
+                    (zi[k * n + i] - z[i][1]).abs() < 1e-12,
+                    "f{omega} i{i} im: {} vs {}",
+                    zi[k * n + i],
+                    z[i][1]
+                );
+            }
+        }
+        // Forward solves on the same tile factors.
+        let mut rhs_re = vec![0.0; n * 8];
+        let mut rhs_im = vec![0.0; n * 8];
+        for lane in 0..8 {
+            for i in 0..n {
+                rhs_re[lane * n + i] = 0.5 + i as f64;
+                rhs_im[lane * n + i] = -0.25 * lane as f64;
+            }
+        }
+        let mut wr = vec![0.0; n * 8];
+        let mut wi = vec![0.0; n * 8];
+        let mut scratch3 = AcScratch::default();
+        plan.noise_vjp_tile_into(
+            &values,
+            &omegas,
+            Some((&rhs_re, &rhs_im)),
+            &mut zr,
+            &mut zi,
+            Some(&mut wr),
+            Some(&mut wi),
+            n,
+            &mut scratch3,
+            SimdMode::Avx512,
+        )
+        .unwrap();
+        let mut scratch4 = AcScratch::default();
+        for (k, &omega) in omegas.iter().enumerate() {
+            plan.factor_values_at(Some(&values), [0.0, omega], &mut scratch4, k)
+                .unwrap();
+            let b: Vec<[f64; 2]> = (0..n)
+                .map(|i| [rhs_re[k * n + i], rhs_im[k * n + i]])
+                .collect();
+            let mut x = vec![[0.0; 2]; n];
+            plan.solve_rhs_full_at(&mut scratch4, &b, &mut x);
+            for i in 0..n {
+                assert!((wr[k * n + i] - x[i][0]).abs() < 1e-12, "rhs f{omega} i{i}");
+                assert!(
+                    (wi[k * n + i] - x[i][1]).abs() < 1e-12,
+                    "rhs im f{omega} i{i}"
+                );
+            }
+        }
+    }
 }

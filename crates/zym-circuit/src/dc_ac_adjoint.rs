@@ -49,7 +49,7 @@ pub enum BodeLossKind {
 
 /// One general symbolic element value `{a*b + c}`.
 #[derive(Clone, Copy, Debug)]
-enum ValueDeriv {
+pub(crate) enum ValueDeriv {
     Static,
     Param(u32),
     Pair { a: u32, b: u32, inverse: bool },
@@ -58,7 +58,7 @@ enum ValueDeriv {
 
 /// How the unit matrix stamp is chained to the physical element value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Chain {
+pub(crate) enum Chain {
     /// The stamp coefficient is the element value itself (`C`, `L`, `gm`, ...).
     Value,
     /// The stamp coefficient is the conductance `1/R` of a resistor value.
@@ -76,6 +76,17 @@ enum ContractTarget {
     DevicePort { device: u32, port: u32 },
     /// One charge transcapacitance slot `sign * dQ_q/dv_j`.
     ChargeSlot { charge: u32, port: u32, sign: f64 },
+    /// One mutual-inductance chain-rule entry.
+    Mutual(usize),
+}
+
+/// One mutual-inductance chain-rule contraction (`dM/dk`, `dM/dL_a`,
+/// `dM/dL_b`).
+#[derive(Clone, Copy, Debug)]
+struct MutualTarget {
+    record: u32,
+    which: u8,
+    deriv: ValueDeriv,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,7 +96,7 @@ enum HessInput {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum HessTarget {
+pub(crate) enum HessTarget {
     StateCurrent { device: u32, j: u32, l: u32 },
     StateCharge { charge: u32, j: u32, l: u32 },
     MixedCurrent { device: u32, j: u32, param: u32 },
@@ -93,21 +104,21 @@ enum HessTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct HessEntry {
-    target: HessTarget,
+pub(crate) struct HessEntry {
+    pub(crate) target: HessTarget,
 }
 
 /// One fused programme containing every unique second derivative at the
 /// operating point.
 #[derive(Clone)]
-struct HessProgram {
+pub(crate) struct HessProgram {
     program: AdjointProgram,
     inputs: Vec<HessInput>,
-    entries: Vec<HessEntry>,
+    pub(crate) entries: Vec<HessEntry>,
     n_outs: usize,
     n_inputs: usize,
-    device_ports: Vec<Vec<(NodeId, NodeId)>>,
-    charge_ports: Vec<Vec<(NodeId, NodeId)>>,
+    pub(crate) device_ports: Vec<Vec<(NodeId, NodeId)>>,
+    pub(crate) charge_ports: Vec<Vec<(NodeId, NodeId)>>,
 }
 
 impl std::fmt::Debug for HessProgram {
@@ -194,6 +205,7 @@ struct CoupledScratch {
     contract_re: Vec<f64>,
     contract_im: Vec<f64>,
     stamp_w: Vec<f64>,
+    w_mutual: Vec<f64>,
     dc_iters: Vec<usize>,
     dc_res: Vec<f64>,
     dc_conv: Vec<bool>,
@@ -235,6 +247,7 @@ impl CoupledScratch {
             contract_re: Vec::new(),
             contract_im: Vec::new(),
             stamp_w: Vec::new(),
+            w_mutual: Vec::new(),
             dc_iters: Vec::new(),
             dc_res: Vec::new(),
             dc_conv: Vec::new(),
@@ -317,6 +330,7 @@ pub struct CoupledDcAcAdjointPlan {
     probe_plans: Vec<SparseAcPlan>,
     stamps: Vec<ElemDerivStamp>,
     targets: Vec<ContractTarget>,
+    mutual_targets: Vec<MutualTarget>,
     chains: Vec<Chain>,
     hess: HessProgram,
     value_derivs: Vec<ValueDeriv>,
@@ -425,12 +439,49 @@ impl CoupledDcAcAdjointPlan {
                             sign,
                         });
                         extra_cursor += 1;
-                        charge_index += 1;
                     }
                 }
             }
+            // One dense slot per `(charge, port)` pair: terminal charges whose
+            // reference node is GND contribute no stamp but still need a slot,
+            // so the reverse pass can index `base + port` for every pair.
+            charge_index += charge.ports.len() as u32;
         }
         charge_port_base.push(charge_index);
+
+        // Mutual-inductance chain-rule entries. `dM/dk = sqrt(La Lb)`,
+        // `dM/dLa = M/(2 La)` and `dM/dLb = M/(2 Lb)` are evaluated per corner
+        // from the AC value table; `deriv` maps each value to parameters.
+        let mut mutual_targets: Vec<MutualTarget> = Vec::new();
+        for (m, record) in netlist.net().mutual_inductances().iter().enumerate() {
+            let branch_a = netlist.net().inductor_branch(record.ind_a).ok_or_else(|| {
+                CircuitError::Shape("mutual inductance references a non-inductor".into())
+            })?;
+            let branch_b = netlist.net().inductor_branch(record.ind_b).ok_or_else(|| {
+                CircuitError::Shape("mutual inductance references a non-inductor".into())
+            })?;
+            let ba = netlist.net().branch_unknown(branch_a);
+            let bb = netlist.net().branch_unknown(branch_b);
+            let coupling = mutual_deriv(netlist, record.coupling)?;
+            let la = mutual_deriv(netlist, netlist.net().elements()[record.ind_a].value())?;
+            let lb = mutual_deriv(netlist, netlist.net().elements()[record.ind_b].value())?;
+            for (which, deriv) in [(0u8, coupling), (1u8, la), (2u8, lb)] {
+                stamps.push(probe_plans[0].map_stamp(ba, bb, 0.0, 1.0));
+                targets.push(ContractTarget::Mutual(mutual_targets.len()));
+                mutual_targets.push(MutualTarget {
+                    record: m as u32,
+                    which,
+                    deriv,
+                });
+                stamps.push(probe_plans[0].map_stamp(bb, ba, 0.0, 1.0));
+                targets.push(ContractTarget::Mutual(mutual_targets.len()));
+                mutual_targets.push(MutualTarget {
+                    record: m as u32,
+                    which,
+                    deriv,
+                });
+            }
+        }
 
         let hess = HessProgram::compile(netlist, dc)?;
         let (value_derivs, expr_partial_program, expr_partial_map) =
@@ -444,6 +495,7 @@ impl CoupledDcAcAdjointPlan {
             probe_plans,
             stamps,
             targets,
+            mutual_targets,
             chains,
             hess,
             value_derivs,
@@ -549,6 +601,7 @@ impl CoupledDcAcAdjointPlan {
                 contract_re,
                 contract_im,
                 stamp_w,
+                w_mutual,
                 dc_iters,
                 dc_res,
                 dc_conv,
@@ -596,6 +649,7 @@ impl CoupledDcAcAdjointPlan {
                 w_lin[..n_lin].fill(0.0);
                 w_g[..n_dev].fill(0.0);
                 w_c[..n_chg].fill(0.0);
+                w_mutual[..self.stamps.len()].fill(0.0);
                 for (p, probe_plan) in self.probe_plans.iter().enumerate() {
                     probe_plan
                         .coupled_sweep_into(
@@ -643,6 +697,7 @@ impl CoupledDcAcAdjointPlan {
                                     self.charge_port_base[charge as usize] as usize + port as usize;
                                 w_c[slot] += acc * sign;
                             }
+                            ContractTarget::Mutual(entry) => w_mutual[entry] += acc,
                         }
                     }
                 }
@@ -650,6 +705,26 @@ impl CoupledDcAcAdjointPlan {
                 xb.fill(0.0);
                 let gd = &mut g_direct[lane * n_params..(lane + 1) * n_params];
                 gd.fill(0.0);
+                if !self.mutual_targets.is_empty() {
+                    let n_elem = self.template.ac_netlist().elements().len();
+                    for (entry, target) in self.mutual_targets.iter().enumerate() {
+                        let weight = w_mutual[entry];
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let record = &self.template.ac_netlist().mutual_inductances()
+                            [target.record as usize];
+                        let la = values[record.ind_a];
+                        let lb = values[record.ind_b];
+                        let k = values[n_elem + target.record as usize];
+                        let factor = match target.which {
+                            0 => (la * lb).max(0.0).sqrt(),
+                            1 => 0.5 * k * (lb / la).max(0.0).sqrt(),
+                            _ => 0.5 * k * (la / lb).max(0.0).sqrt(),
+                        };
+                        add_value_deriv(target.deriv, weight * factor, params_lane, gd);
+                    }
+                }
                 self.accumulate_hess(lane, hess, w, w_g, w_c, xb, gd);
                 let n_expr = self.eval_expr_partials(params_lane, expr_out)?;
                 self.accumulate_linear(w_lin, params_lane, values, gd, &expr_out[..n_expr]);
@@ -933,6 +1008,7 @@ impl CoupledDcAcAdjointPlan {
                                 self.charge_port_base[charge as usize] as usize + port as usize;
                             w_c[slot] += acc * sign;
                         }
+                        ContractTarget::Mutual(_) => {}
                     }
                 }
             });
@@ -1048,7 +1124,7 @@ impl CoupledDcAcAdjointPlan {
         let fallback_total: usize;
         let converged_total: usize;
         let max_res: f64;
-        if n_corners == 1 && n_freq >= 8 {
+        if n_corners == 1 && n_freq >= 8 && self.mutual_targets.is_empty() {
             let (fb, cv, res, _) = self.process_vjp_single_parallel(
                 corners,
                 omegas,
@@ -1498,6 +1574,7 @@ impl CoupledDcAcAdjointPlan {
                                     w_c[slot] += sr * sign;
                                     w_c_im[slot] += si * sign;
                                 }
+                                ContractTarget::Mutual(_) => {}
                             }
                         }
                         let xb = &mut x_bar[lane * n..(lane + 1) * n];
@@ -2008,11 +2085,17 @@ impl CoupledScratch {
         if self.stamp_w.len() < n_stamps {
             self.stamp_w.resize(n_stamps, 0.0);
         }
+        if self.w_mutual.len() < n_stamps {
+            self.w_mutual.resize(n_stamps, 0.0);
+        }
     }
 }
 
 impl HessProgram {
-    fn compile(netlist: &NonlinearNetlist, dc: &NonlinearDcPlan) -> Result<Self, CircuitError> {
+    pub(crate) fn compile(
+        netlist: &NonlinearNetlist,
+        dc: &NonlinearDcPlan,
+    ) -> Result<Self, CircuitError> {
         let arena = netlist.arena();
         let params = netlist.param_symbols();
         let mut outputs: Vec<ExprId> = Vec::new();
@@ -2180,7 +2263,7 @@ impl HessProgram {
         })
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.n_outs
     }
 
@@ -2188,7 +2271,7 @@ impl HessProgram {
     /// `W`-wide in the corner direction. Output layout: `[entry][lane]`
     /// with `lane = corner % W` within each block; the returned buffer is
     /// corner-blocked (`block * n_outs * W + entry * W + lane`).
-    fn eval_block(
+    pub(crate) fn eval_block(
         &self,
         x_star: &[f64],
         params: &[f64],
@@ -2248,7 +2331,7 @@ impl HessProgram {
     }
 }
 
-fn unit_stamp(
+pub(crate) fn unit_stamp(
     plan: &SparseAcPlan,
     net: &crate::netlist::Netlist,
     element: &crate::netlist::Element,
@@ -2325,6 +2408,49 @@ fn unit_stamp(
     })
 }
 
+fn mutual_deriv(
+    netlist: &NonlinearNetlist,
+    value: crate::netlist::ElemValue,
+) -> Result<ValueDeriv, CircuitError> {
+    Ok(match value {
+        crate::netlist::ElemValue::Numeric(_) | crate::netlist::ElemValue::Rational(_, _) => {
+            ValueDeriv::Static
+        }
+        crate::netlist::ElemValue::Sym(sym) => {
+            let index = netlist
+                .param_symbols()
+                .iter()
+                .position(|s| s.0 == sym.0)
+                .ok_or(CircuitError::NonNumericValue)?;
+            ValueDeriv::Param(index as u32)
+        }
+        crate::netlist::ElemValue::Expr(_) => {
+            return Err(CircuitError::Unsupported(
+                "expression-valued mutual inductance gradients".into(),
+            ))
+        }
+    })
+}
+
+fn add_value_deriv(deriv: ValueDeriv, weight: f64, params: &[f64], grads: &mut [f64]) {
+    match deriv {
+        ValueDeriv::Static => {}
+        ValueDeriv::Param(p) => grads[p as usize] += weight,
+        ValueDeriv::Pair { a, b, inverse } => {
+            let pa = params[a as usize];
+            let pb = params[b as usize];
+            if inverse {
+                grads[a as usize] -= weight / (pa * pa * pb);
+                grads[b as usize] -= weight / (pb * pb * pa);
+            } else {
+                grads[a as usize] += weight * pb;
+                grads[b as usize] += weight * pa;
+            }
+        }
+        ValueDeriv::Expr(_) => {}
+    }
+}
+
 fn param_index(
     netlist: &NonlinearNetlist,
     _dc: &NonlinearDcPlan,
@@ -2336,7 +2462,7 @@ fn param_index(
         .ok_or_else(|| CircuitError::Shape("unregistered parameter symbol".into()))
 }
 
-fn compile_value_derivs(
+pub(crate) fn compile_value_derivs(
     _dc: &NonlinearDcPlan,
     template: &NonlinearAcTemplate,
     netlist: &NonlinearNetlist,

@@ -5,8 +5,9 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
     AcPlanConfig, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue,
-    HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NonlinearDcPlan,
-    NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NoiseConfig,
+    NoisePlan, NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan,
+    SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -132,6 +133,19 @@ impl ZymNetlist {
     pub fn add_inductor(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
         let val = self.ctx_value(&val, "inductor")?;
         Ok(self.net.add_inductor(NodeId(p), NodeId(n), val))
+    }
+
+    #[wasm_bindgen(js_name = addMutualInductance)]
+    pub fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: JsValue,
+    ) -> Result<usize> {
+        let coupling = self.ctx_value(&coupling, "mutual coupling")?;
+        self.net
+            .add_mutual_inductance(ind_a, ind_b, coupling)
+            .map_err(|e| invalid(e.to_string()))
     }
 
     #[wasm_bindgen(js_name = addVccs)]
@@ -833,6 +847,19 @@ impl ZymNonlinearNetlist {
         Ok(self.net.add_inductor(NodeId(p), NodeId(n), v))
     }
 
+    #[wasm_bindgen(js_name = addMutualInductance)]
+    pub fn add_mutual_inductance(
+        &mut self,
+        ind_a: usize,
+        ind_b: usize,
+        coupling: JsValue,
+    ) -> Result<usize> {
+        let coupling = self.value(&coupling, "mutual coupling")?;
+        self.net
+            .add_mutual_inductance(ind_a, ind_b, coupling)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
     #[wasm_bindgen(js_name = addVsrc)]
     pub fn add_vsrc(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
         let v = self.value(&val, "vsrc")?;
@@ -843,6 +870,89 @@ impl ZymNonlinearNetlist {
     pub fn add_isrc(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
         let v = self.value(&val, "isrc")?;
         Ok(self.net.add_isrc(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addSmoothSwitch)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_smooth_switch(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_p: u32,
+        ctrl_n: u32,
+        ron: JsValue,
+        roff: JsValue,
+        vth: JsValue,
+        v_width: JsValue,
+    ) -> Result<usize> {
+        let ron = self.value(&ron, "ron")?;
+        let roff = self.value(&roff, "roff")?;
+        let vth = self.value(&vth, "vth")?;
+        let v_width = self.value(&v_width, "v_width")?;
+        self.net
+            .add_smooth_switch(
+                NodeId(out_p),
+                NodeId(out_n),
+                NodeId(ctrl_p),
+                NodeId(ctrl_n),
+                ron,
+                roff,
+                vth,
+                v_width,
+            )
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = addNoiseSource)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_noise_source(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ports: &js_sys::Float64Array,
+        white_psd: JsValue,
+        flicker_coeff: JsValue,
+        ef: f64,
+        name: &str,
+    ) -> Result<usize> {
+        let white = borrow(&white_psd).ok_or_else(|| invalid("white PSD must be a ZymExpr"))?;
+        let flicker = borrow(&flicker_coeff)
+            .ok_or_else(|| invalid("flicker coefficient must be a ZymExpr"))?;
+        let raw = read_f64_array(ports);
+        let mut pairs = Vec::with_capacity(raw.len() / 2);
+        for chunk in raw.chunks_exact(2) {
+            pairs.push((NodeId(chunk[0] as u32), NodeId(chunk[1] as u32)));
+        }
+        Ok(self.net.add_noise_source(
+            NodeId(out_p),
+            NodeId(out_n),
+            &pairs,
+            white.id,
+            flicker.id,
+            ef,
+            name,
+        ))
+    }
+
+    #[wasm_bindgen(js_name = compileNoisePlan)]
+    pub fn compile_noise_plan(
+        &self,
+        out_p: u32,
+        out_n: u32,
+        input_source: Option<usize>,
+        temp_k: Option<f64>,
+    ) -> Result<ZymNoisePlan> {
+        let config = NoiseConfig {
+            out_p: NodeId(out_p),
+            out_n: NodeId(out_n),
+            input_source,
+            temp_k: temp_k.unwrap_or(300.15),
+        };
+        let plan = self
+            .net
+            .compile_noise_plan(config)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymNoisePlan { plan })
     }
 
     #[wasm_bindgen(js_name = addDiode)]
@@ -885,6 +995,84 @@ impl ZymNonlinearNetlist {
                 v_smooth.unwrap_or(0.05),
             )
             .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Four-terminal `C-infinity` smooth EKV MOSFET (SPICE `LEVEL=44`).
+    ///
+    /// `opts` carries any of `w, l, kp, vto, n, lambdaExpr, ut, gamma, phi,
+    /// dvt, dbeta, cox, cgso, cgdo, cgbo, cbd, cbs, pb, mj, fc, kf, af, ef,
+    /// pmos, name`; every value accepts a number, a per-corner parameter name
+    /// or a `ZymExpr`.
+    #[wasm_bindgen(js_name = addEkvMos)]
+    pub fn add_ekv_mos(&mut self, d: u32, g: u32, s: u32, b: u32, opts: JsValue) -> Result<usize> {
+        let mut values = zym_circuit::ekv::EkvMosValues::new();
+        if opts.is_object() {
+            let obj: &js_sys::Object = opts.unchecked_ref();
+            let get = |key: &str| js_sys::Reflect::get(obj, &JsValue::from_str(key)).ok();
+            let mut set = |field: &mut zym_circuit::ElemValue, key: &str| -> Result<()> {
+                let Some(value) = get(key) else { return Ok(()) };
+                if value.is_undefined() || value.is_null() {
+                    return Ok(());
+                }
+                *field = self.value(&value, key)?;
+                Ok(())
+            };
+            set(&mut values.w, "w")?;
+            set(&mut values.l, "l")?;
+            set(&mut values.kp, "kp")?;
+            set(&mut values.vto, "vto")?;
+            set(&mut values.n, "n")?;
+            set(&mut values.lambda, "lambdaExpr")?;
+            set(&mut values.ut, "ut")?;
+            set(&mut values.gamma, "gamma")?;
+            set(&mut values.phi, "phi")?;
+            set(&mut values.dvt, "dvt")?;
+            set(&mut values.dbeta, "dbeta")?;
+            set(&mut values.cox, "cox")?;
+            set(&mut values.cgso, "cgso")?;
+            set(&mut values.cgdo, "cgdo")?;
+            set(&mut values.cgbo, "cgbo")?;
+            set(&mut values.cbd, "cbd")?;
+            set(&mut values.cbs, "cbs")?;
+            set(&mut values.pb, "pb")?;
+            set(&mut values.mj, "mj")?;
+            set(&mut values.fc, "fc")?;
+            set(&mut values.kf, "kf")?;
+            set(&mut values.af, "af")?;
+            if let Some(ef) = get("ef").and_then(|v| v.as_f64()) {
+                values.ef = ef;
+            }
+            if get("pmos").and_then(|v| v.as_bool()).unwrap_or(false) {
+                values.polarity = zym_circuit::MosPolarity::Pmos;
+            }
+            let device = self
+                .net
+                .add_ekv_mos_values(NodeId(d), NodeId(g), NodeId(s), NodeId(b), &values)
+                .map_err(|e| invalid(e.to_string()))?;
+            if let Some(name) = get("name").and_then(|v| v.as_string()) {
+                self.net.set_mos_name(device, &name);
+            }
+            return Ok(device);
+        }
+        self.net
+            .add_ekv_mos_values(NodeId(d), NodeId(g), NodeId(s), NodeId(b), &values)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Registered MOSFET instance names, in insertion order.
+    #[wasm_bindgen(getter, js_name = mosDeviceNames)]
+    pub fn mos_device_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for record in self.net.mos_devices() {
+            out.push(&JsValue::from_str(&record.name));
+        }
+        out
+    }
+
+    /// Renames a registered MOSFET instance.
+    #[wasm_bindgen(js_name = setMosName)]
+    pub fn set_mos_name(&mut self, device: usize, name: &str) {
+        self.net.set_mos_name(device, name);
     }
 
     #[wasm_bindgen(js_name = addPmosSmooth)]
@@ -1302,6 +1490,110 @@ impl ZymNonlinearDcPlan {
     #[wasm_bindgen(getter)]
     pub fn unknowns(&self) -> usize {
         self.plan.unknowns()
+    }
+
+    /// Number of registered MOSFETs.
+    #[wasm_bindgen(getter, js_name = numMosDevices)]
+    pub fn num_mos_devices(&self) -> usize {
+        self.plan.mos_device_count()
+    }
+
+    /// Exact compiled small-signal operating point of every MOSFET.
+    ///
+    /// Returns one JS object per device with `name, kind, polarity, id, vgs,
+    /// vds, vsb, gm, gds, ro, gmb, gmOverId, cgs, cgd, cgb, cds, cdg, cdd,
+    /// inversionCoeff (null for level-1), region, vdsat`. The six
+    /// capacitances are the gate and drain rows of the Ward-Dutton matrix
+    /// (`cdb` follows from charge conservation), so the hybrid-pi model built
+    /// from the dictionary reproduces the compiled AC response exactly.
+    #[wasm_bindgen(js_name = extractMosOp)]
+    pub fn extract_mos_op(
+        &self,
+        dc: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+    ) -> Result<js_sys::Array> {
+        let dc = dc.to_vec();
+        let params = params.to_vec();
+        let ops = self
+            .plan
+            .extract_mos_op(&dc, &params)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        for op in &ops {
+            let obj = js_sys::Object::new();
+            set_field(&obj, "name", &JsValue::from_str(&op.name));
+            set_field(&obj, "kind", &JsValue::from_str(op.kind.name()));
+            set_field(&obj, "polarity", &JsValue::from_str(op.polarity.name()));
+            set_field(&obj, "id", &op.id.into());
+            set_field(&obj, "vgs", &op.vgs.into());
+            set_field(&obj, "vds", &op.vds.into());
+            set_field(&obj, "vsb", &op.vsb.into());
+            set_field(&obj, "gm", &op.gm.into());
+            set_field(&obj, "gds", &op.gds.into());
+            set_field(&obj, "ro", &op.ro.into());
+            set_field(&obj, "gmb", &op.gmb.into());
+            set_field(&obj, "gmOverId", &op.gm_over_id.into());
+            set_field(&obj, "cgs", &op.cgs.into());
+            set_field(&obj, "cgd", &op.cgd.into());
+            set_field(&obj, "cgb", &op.cgb.into());
+            set_field(&obj, "cds", &op.cds.into());
+            set_field(&obj, "cdg", &op.cdg.into());
+            set_field(&obj, "cdd", &op.cdd.into());
+            set_field(
+                &obj,
+                "inversionCoeff",
+                &match op.inversion_coeff {
+                    Some(ic) => JsValue::from_f64(ic),
+                    None => JsValue::NULL,
+                },
+            );
+            set_field(&obj, "region", &JsValue::from_str(op.region.variant_name()));
+            set_field(&obj, "vdsat", &op.vdsat.into());
+            out.push(&obj);
+        }
+        Ok(out)
+    }
+
+    /// `{ "M1_gm": ..., "M1_ro": ... }` flat operating-point dictionary.
+    #[wasm_bindgen(js_name = mosOpDict)]
+    pub fn mos_op_dict(
+        &self,
+        dc: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+    ) -> Result<js_sys::Object> {
+        let map = self
+            .plan
+            .mos_op_dict(&dc.to_vec(), &params.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        for (key, value) in map {
+            set_field(&obj, &key, &value.into());
+        }
+        Ok(obj)
+    }
+
+    /// Flat operating-point row per device, in `mosOpNames` order.
+    #[wasm_bindgen(js_name = mosOpFlat)]
+    pub fn mos_op_flat(
+        &self,
+        dc: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+    ) -> Result<js_sys::Float64Array> {
+        let values = self
+            .plan
+            .mos_op_flat(&dc.to_vec(), &params.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&values))
+    }
+
+    /// Flat key names for `mosOpFlat`.
+    #[wasm_bindgen(js_name = mosOpNames)]
+    pub fn mos_op_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.mos_op_names() {
+            out.push(&JsValue::from_str(&name));
+        }
+        out
     }
 
     #[wasm_bindgen(getter)]
@@ -2810,6 +3102,29 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*f0));
                     entry.push(&JsValue::from_f64(*harmonics as f64));
                 }
+                SpiceAnalysis::Noise {
+                    out_p,
+                    out_n,
+                    input_source,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    entry.push(&JsValue::from_str("noise"));
+                    entry.push(&JsValue::from_f64(out_p.0 as f64));
+                    entry.push(&JsValue::from_f64(out_n.0 as f64));
+                    entry.push(&JsValue::from_f64(*input_source as f64));
+                    entry.push(&JsValue::from_str(kind));
+                    entry.push(&JsValue::from_f64(*n_points as f64));
+                    entry.push(&JsValue::from_f64(*f_start));
+                    entry.push(&JsValue::from_f64(*f_stop));
+                }
             }
             out.push(&entry);
         }
@@ -2939,4 +3254,147 @@ pub fn parse_spice(
         initial_conditions: circuit.initial_conditions,
         analyses: circuit.analyses,
     })
+}
+
+// ----------------------------------------------------------------------
+// NoisePlan
+// ----------------------------------------------------------------------
+
+/// A compiled `.noise` analysis with the O(1) coupled DC→noise adjoint.
+#[wasm_bindgen]
+pub struct ZymNoisePlan {
+    plan: NoisePlan,
+}
+
+#[wasm_bindgen]
+impl ZymNoisePlan {
+    #[wasm_bindgen(getter, js_name = numNoiseSources)]
+    pub fn num_noise_sources(&self) -> usize {
+        self.plan.num_noise_sources()
+    }
+
+    #[wasm_bindgen(js_name = noiseSourceNames)]
+    pub fn noise_source_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.noise_source_names() {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.num_params()
+    }
+
+    #[wasm_bindgen(js_name = solveNoise)]
+    pub fn solve_noise(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        freqs: &js_sys::Float64Array,
+        mode: Option<String>,
+    ) -> Result<js_sys::Array> {
+        let corners = read_f64_array(corners);
+        let freqs = read_f64_array(freqs);
+        let simd = dc_mode(mode.as_deref().unwrap_or("auto"))?;
+        let cfg = DcSolveConfig::default();
+        let (onoise, inoise, gain, _) = self
+            .plan
+            .solve_noise(&corners, n_corners, &freqs, &cfg, simd)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&onoise));
+        out.push(&f64_array(&inoise));
+        out.push(&f64_array(&gain));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveNoiseVjp)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_noise_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        freqs: &js_sys::Float64Array,
+        onoise_cot: &js_sys::Float64Array,
+        inoise_cot: &js_sys::Float64Array,
+        mode: Option<String>,
+    ) -> Result<js_sys::Array> {
+        let corners = read_f64_array(corners);
+        let freqs = read_f64_array(freqs);
+        let onoise_cot = read_f64_array(onoise_cot);
+        let inoise_cot = read_f64_array(inoise_cot);
+        let simd = dc_mode(mode.as_deref().unwrap_or("auto"))?;
+        let cfg = DcSolveConfig::default();
+        let len = n_corners * freqs.len();
+        let mut onoise = vec![0.0; len];
+        let mut inoise = vec![0.0; len];
+        let mut gain = vec![0.0; len];
+        let mut grads = vec![0.0; n_corners * self.plan.num_params()];
+        self.plan
+            .solve_noise_vjp_into(
+                &corners,
+                n_corners,
+                &freqs,
+                &onoise_cot,
+                &inoise_cot,
+                None,
+                &mut onoise,
+                &mut inoise,
+                &mut gain,
+                &mut grads,
+                &cfg,
+                simd,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&onoise));
+        out.push(&f64_array(&inoise));
+        out.push(&f64_array(&gain));
+        out.push(&f64_array(&grads));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveIntegratedNoiseVjp)]
+    pub fn solve_integrated_noise_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        freqs: &js_sys::Float64Array,
+        input_referred: Option<bool>,
+        mode: Option<String>,
+    ) -> Result<js_sys::Array> {
+        let corners = read_f64_array(corners);
+        let freqs = read_f64_array(freqs);
+        let simd = dc_mode(mode.as_deref().unwrap_or("auto"))?;
+        let cfg = DcSolveConfig::default();
+        let len = n_corners * freqs.len();
+        let mut rms = vec![0.0; n_corners];
+        let mut onoise = vec![0.0; len];
+        let mut inoise = vec![0.0; len];
+        let mut device = vec![0.0; n_corners * self.plan.num_noise_sources()];
+        let mut grads = vec![0.0; n_corners * self.plan.num_params()];
+        self.plan
+            .solve_integrated_noise_vjp_into(
+                &corners,
+                n_corners,
+                &freqs,
+                input_referred.unwrap_or(false),
+                &mut rms,
+                &mut onoise,
+                &mut inoise,
+                &mut device,
+                &mut grads,
+                &cfg,
+                simd,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&rms));
+        out.push(&f64_array(&onoise));
+        out.push(&f64_array(&inoise));
+        out.push(&f64_array(&grads));
+        Ok(out)
+    }
 }

@@ -1,0 +1,8 @@
+MOS common-source noise
+VDD vdd 0 3
+RD vdd d 1k
+VGG vgg 0 dc 1.2 ac 1
+M1 d vgg 0 0 MM
+.model MM NMOS(VTO=0.5 KP=1e-3 LAMBDA=0 W=1e-4 L=1e-4 TOX=1e-7 KF=1e-20 AF=1)
+.noise v(d) VGG dec 10 1 100meg
+.end

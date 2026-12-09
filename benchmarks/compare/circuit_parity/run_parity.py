@@ -204,8 +204,15 @@ def ac_phasor(text: str) -> complex:
             idx = [t.lower() for t in tokens].index("ac")
         except ValueError:
             continue
-        mag = float(tokens[idx + 1]) if idx + 1 < len(tokens) else 1.0
-        phase = float(tokens[idx + 2]) if idx + 2 < len(tokens) else 0.0
+        mag = 1.0
+        phase = 0.0
+        if idx + 1 < len(tokens):
+            try:
+                mag = float(tokens[idx + 1])
+                if idx + 2 < len(tokens):
+                    phase = float(tokens[idx + 2])
+            except ValueError:
+                pass
         found = mag * cmath.exp(1j * math.radians(phase))
     return found
 
@@ -408,6 +415,55 @@ def zym_tran(text: str, probe_nodes: list[str], t_step: float, t_stop: float,
 
 def interp_ng(times: np.ndarray, ng: dict, vec: str) -> np.ndarray:
     return np.interp(times, ng["scale"], ng[vec])
+
+
+def ngspice_noise(name: str, text: str, out_node: str, src: str) -> dict:
+    """Run ``.noise`` in ngspice and return PSDs (V^2/Hz) on the directive grid."""
+    import zym
+    c = zym_parse(text)
+    freqs = c.noise_frequencies()
+    sweep = next(a for a in c.analyses() if a[0] == "noise")
+    kind, npts, f0, f1 = sweep[4], sweep[5], sweep[6], sweep[7]
+    run_dir = WORK / "ngspice" / Path(name).stem
+    run_dir.mkdir(parents=True, exist_ok=True)
+    data_path = run_dir / "noise.dat"
+    body = "\n".join(
+        line for line in text.splitlines()
+        if not line.strip().lower().startswith((".noise", ".end"))
+    )
+    ctrl = (
+        ".control\nset wr_vecnames\nset numdgt=17\n"
+        f"noise v({out_node}) {src} {kind} {npts} {f0:g} {f1:g}\n"
+        "setplot noise1\n"
+        f"wrdata {data_path} onoise_spectrum inoise_spectrum\n"
+        ".endc\n.end\n"
+    )
+    opts = (".options reltol=1e-12 abstol=1e-16 vntol=1e-14 gmin=1e-12\n")
+    run_file = run_dir / "run.cir"
+    run_file.write_text(body + "\n" + opts + ctrl)
+    proc = subprocess.run([NGSPICE, "-b", str(run_file)], capture_output=True, text=True,
+                          timeout=900)
+    log = proc.stdout + proc.stderr
+    (run_dir / "ngspice.log").write_text(log)
+    if proc.returncode != 0 or not data_path.exists():
+        raise RuntimeError(f"ngspice noise failed for {name}\n{log[-2000:]}")
+    raw = np.atleast_2d(np.loadtxt(data_path, skiprows=1, ndmin=2))
+    return {
+        "freq": np.array(freqs, dtype=float),
+        "onoise": raw[:, 1] ** 2,
+        "inoise": raw[:, 3] ** 2,
+    }
+
+
+def zym_noise(text: str, symbolic: list[str] | None = None,
+              params: dict[str, float] | None = None):
+    c = zym_parse(text, symbolic)
+    plan = c.compile_noise_plan()
+    freqs = np.array(c.noise_frequencies(), dtype=float)
+    defaults = dict(c.param_defaults())
+    corners = param_vector(plan, defaults, params or {})
+    onoise, inoise, gain = plan.solve_noise(corners, 1, list(freqs))
+    return freqs, np.asarray(onoise), np.asarray(inoise), np.asarray(gain), plan, c
 
 
 # ---------------------------------------------------------------------------
@@ -913,8 +969,8 @@ def suite5() -> None:
 
 
 def _grad_check(deck: str, q: str, zym: float, ng: float, rel: float = 1e-4,
-                abs_tol: float = 1e-12) -> None:
-    check("S6", deck, q, "grad", zym, ng, rel, abs_tol)
+                abs_tol: float = 1e-12, suite: str = "S6") -> None:
+    check(suite, deck, q, "grad", zym, ng, rel, abs_tol)
 
 
 def _grad_check_complex(deck: str, q: str, z_re: float, z_im: float,
@@ -1163,6 +1219,123 @@ def suite6() -> None:
         _grad_check(name, f"dTHD/d{pname}", gthd_z[i], fdst[i], 5e-3, 1e-12)
 
 
+def suite7() -> None:
+    # -- 7.1 RC thermal noise (kT/C) ------------------------------------
+    name = "s7_rc_noise.cir"
+    text = deck_text(name)
+    ng = ngspice_noise(name, text, "out", "V1")
+    f, onoise, inoise, _, _, _ = zym_noise(text)
+    check("S7", name, "onoise PSD", "V^2/Hz", onoise, ng["onoise"], 1e-9, 1e-30)
+    check("S7", name, "inoise PSD", "V^2/Hz", inoise, ng["inoise"], 1e-9, 1e-30)
+
+    # -- 7.2 Diode shot + flicker ---------------------------------------
+    name = "s7_diode_noise.cir"
+    text = deck_text(name)
+    ng = ngspice_noise(name, text, "d", "V1")
+    f, onoise, inoise, _, _, _ = zym_noise(text)
+    check("S7", name, "onoise PSD", "V^2/Hz", onoise, ng["onoise"], 1e-6, 1e-30)
+    check("S7", name, "inoise PSD", "V^2/Hz", inoise, ng["inoise"], 1e-6, 1e-30)
+
+    # -- 7.3 BJT CE: PSD + O(1) DC->noise adjoint vs ngspice FD --------
+    name = "s7_bjt_ce_noise.cir"
+    text = deck_text(name)
+    names = ["rc", "vbb", "rb", "cjc"]
+    base = np.array([1000.0, 0.65, 10.0, 1e-12])
+    ng = ngspice_noise(name, text, "c", "VBB")
+    f, onoise, inoise, _, plan, c = zym_noise(
+        text, names, {n: base[i] for i, n in enumerate(names)})
+    check("S7", name, "onoise PSD", "V^2/Hz", onoise, ng["onoise"], 1e-6, 1e-30)
+    check("S7", name, "inoise PSD", "V^2/Hz", inoise, ng["inoise"], 1e-6, 1e-30)
+    k0 = int(np.argmin(np.abs(f - 1e4)))
+    cot_on = np.zeros_like(f)
+    cot_in = np.zeros_like(f)
+    cot_in[k0] = 1.0
+    _, _, _, grads = plan.solve_noise_vjp(
+        np.ascontiguousarray(base), 1, list(f), list(cot_on), list(cot_in))
+    for i, pname in enumerate(names):
+        h = base[i] * (1e-3 if pname == "cjc" else 1e-5)
+        vals = []
+        for sgn in (1.0, -1.0):
+            sub = _subst_param(text, pname, base[i] + sgn * h)
+            ngr = ngspice_noise(f"{name}_fd_{pname}_{sgn:+.0f}", sub, "c", "VBB")
+            vals.append(ngr["inoise"][k0])
+        fd = (vals[0] - vals[1]) / (2.0 * h)
+        _grad_check(name, f"d(inoise)/d{pname} [O(1)]", grads[i], fd, 1e-5, 1e-30,
+                    suite="S7")
+
+    # -- 7.4 MOS CS noise ------------------------------------------------
+    name = "s7_mos_cs_noise.cir"
+    text = deck_text(name)
+    ng = ngspice_noise(name, text, "d", "VGG")
+    f, onoise, inoise, _, _, _ = zym_noise(text)
+    check("S7", name, "onoise PSD", "V^2/Hz", onoise, ng["onoise"], 1e-6, 1e-30)
+    check("S7", name, "inoise PSD", "V^2/Hz", inoise, ng["inoise"], 1e-6, 1e-30)
+
+    # -- 7.5 Coupled transformer: AC, transient, HB ---------------------
+    name = "s7_transformer_k.cir"
+    text = deck_text(name)
+    a = analysis_of(text, "ac")
+    freq = ac_frequencies(*a[1:])
+    ngac = ngspice_run(name, text, ["v(s)"], a)
+    z = zym_ac(text, "s", freq)
+    check_complex("S7", name, "ac v(s)", z, ngac["v(s)"], 1e-7, 1e-10)
+    at = analysis_of(text, "tran")
+    t, zt, _ = zym_tran(text, ["s"], at[1], at[2], method="trap")
+    ngt = ngspice_run(name, text, ["v(s)"], at, interp=True,
+                      override={"tmax": at[1] / 100.0})
+    vt = np.interp(ngt["scale"], t, zt["s"])
+    l2 = float(np.linalg.norm(vt - ngt["v(s)"]) / np.linalg.norm(ngt["v(s)"]))
+    CHECKS.append(Check("S7", name, "tran v(s) L2", "rel", l2, l2, 2e-2, 2e-2))
+    hb_text = text.replace("pulse(0 1 0 1u 1u 20u 40u)", "sin(0 1 1meg)")
+    ckt = zym_parse(hb_text)
+    hp = ckt.netlist.compile_hb_plan(1e6, 3)
+    spec = np.asarray(hp.solve_single([])).reshape(hp.unknowns, hp.spectrum_len)
+    probe = ckt.node_id("s") - 1
+    hb_mag = math.hypot(spec[probe, 1], spec[probe, 2])
+    ac_mag = abs(zym_ac(text, "s", np.array([1e6]))[0])
+    check("S7", name, "hb fundamental", "V", hb_mag, ac_mag, 1e-6, 1e-12)
+    # d|H|/dk from the coupled DC→AC adjoint vs ngspice FD.
+    kc = zym_parse(text, ["k"])
+    kplan = kc.compile_dc_ac_adjoint_plan([kc.node_id("s")])
+    f0 = 1e6
+    base_k = np.array([0.95])
+    fwd = kplan.solve_vjp(base_k, 1, np.array([2.0 * math.pi * f0]),
+                          np.array([0.0]), np.array([0.0]))
+    h0 = complex(fwd["ac_re"][0], fwd["ac_im"][0])
+    cot_re = np.array([h0.real / max(abs(h0), 1e-300)])
+    cot_im = np.array([h0.imag / max(abs(h0), 1e-300)])
+    mag_sens = kplan.solve_vjp(base_k, 1, np.array([2.0 * math.pi * f0]),
+                               cot_re, cot_im)["param_grads"][0]
+    hk = base_k[0] * 1e-5
+    vals = []
+    for sgn in (1.0, -1.0):
+        sub = _subst_param(text, "k", base_k[0] + sgn * hk)
+        vals.append(abs(complex(ngspice_run(
+            f"{name}_fd_k_{sgn:+.0f}", sub, ["v(s)"],
+            ("ac", "lin", 1, f0, f0))["v(s)"][0])))
+    fd_mag = (vals[0] - vals[1]) / (2.0 * hk)
+    _grad_check(name, "d|H|/dk [O(1)]", mag_sens, fd_mag, 1e-5, 1e-12, suite="S7")
+
+    # -- 7.6 Smooth switch: DC ON/OFF and switched RC --------------------
+    name = "s7_smooth_switch.cir"
+    text = deck_text(name)
+    dc_text = text.replace(".tran 10n 30u", ".dc V1 -1 1 1")
+    ngdc = ngspice_run(name, dc_text, ["v(out)"], ("dc", "V1", -1.0, 1.0, 1.0))
+    for i, vc in enumerate((-1.0, 1.0)):
+        sub = dc_text.replace("V1 c 0 dc 0 pulse(-1 1 1u 10n 10n 10u 20u)",
+                              f"V1 c 0 dc {vc}")
+        op, _, _, _ = zym_dc(sub, ["out"])
+        check("S7", name, f"dc v(out) at vc={vc:+.0f}", "V",
+              op["out"], ngdc["v(out)"][i], 1e-5, 1e-9)
+    a = analysis_of(text, "tran")
+    t, zt, _ = zym_tran(text, ["out"], a[1], a[2], method="trap")
+    ngt = ngspice_run(name, text, ["v(out)"], a, interp=True,
+                      override={"tmax": a[1] / 50.0})
+    vt = np.interp(ngt["scale"], t, zt["out"])
+    l2 = float(np.linalg.norm(vt - ngt["v(out)"]) / np.linalg.norm(ngt["v(out)"]))
+    CHECKS.append(Check("S7", name, "tran v(out) L2", "rel", l2, l2, 5e-2, 5e-2))
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -1175,6 +1348,7 @@ SUITES = {
     4: suite4,
     5: suite5,
     6: suite6,
+    7: suite7,
 }
 
 

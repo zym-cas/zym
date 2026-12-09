@@ -638,6 +638,9 @@ class Netlist:
         gmin: float = ...,
     ) -> SparseAcPlan: ...
 
+    def add_mutual_inductance(
+        self, ind_a: int, ind_b: int, coupling: Any
+    ) -> int: ...
 
 class SparseAcPlan:
     @property
@@ -728,6 +731,50 @@ class NonlinearNetlist:
         lambda_expr: Any,
         v_smooth: float = ...,
     ) -> int: ...
+    def add_ekv_mos(
+        self,
+        d: int,
+        g: int,
+        s: int,
+        b: int,
+        w: Any = ...,
+        l: Any = ...,
+        kp: Any = ...,
+        vto: Any = ...,
+        *,
+        n: Any = ...,
+        lambda_expr: Any = ...,
+        ut: Any = ...,
+        gamma: Any = ...,
+        phi: Any = ...,
+        dvt: Any = ...,
+        dbeta: Any = ...,
+        cox: Any = ...,
+        cgso: Any = ...,
+        cgdo: Any = ...,
+        cgbo: Any = ...,
+        cbd: Any = ...,
+        cbs: Any = ...,
+        pb: Any = ...,
+        mj: Any = ...,
+        fc: Any = ...,
+        kf: Any = ...,
+        af: Any = ...,
+        ef: float = ...,
+        pmos: bool = ...,
+        name: str | None = ...,
+    ) -> int:
+        """Adds a four-terminal C-infinity smooth EKV MOSFET (SPICE LEVEL=44).
+
+        Every parameter accepts a float, a per-corner parameter name or a
+        ``ZymExpr``, so geometry, process, PVT and Pelgrom mismatch offsets are
+        all differentiable.
+        """
+        ...
+
+    @property
+    def mos_device_names(self) -> list[str]: ...
+    def set_mos_name(self, device: int, name: str) -> None: ...
     def add_bjt_ebers_moll(
         self,
         c: int,
@@ -840,6 +887,38 @@ class NonlinearNetlist:
         max_steps: int = ...,
     ) -> NonlinearTransientPlan: ...
 
+    def add_mutual_inductance(
+        self, ind_a: int, ind_b: int, coupling: Any
+    ) -> int: ...
+    def add_smooth_switch(
+        self,
+        out_p: int,
+        out_n: int,
+        ctrl_p: int,
+        ctrl_n: int,
+        ron: Any,
+        roff: Any,
+        vth: Any,
+        v_width: Any,
+    ) -> int: ...
+    def add_noise_source(
+        self,
+        out_p: int,
+        out_n: int,
+        ports: list[tuple[int, int]],
+        white_psd: Expr,
+        flicker_coeff: Expr,
+        ef: float,
+        name: str,
+    ) -> int: ...
+    def compile_noise_plan(
+        self,
+        out_p: int,
+        out_n: int,
+        *,
+        input_source: Optional[int] = ...,
+        temp_k: float = ...,
+    ) -> NoisePlan: ...
 
 class SpiceCircuit:
     """A parsed SPICE `.cir` deck.
@@ -857,6 +936,10 @@ class SpiceCircuit:
     def num_nodes(self) -> int: ...
     @property
     def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def mos_device_names(self) -> list[str]: ...
     def param_defaults(self) -> list[tuple[str, float]]: ...
     def param_default(self, name: str) -> Optional[float]: ...
     def initial_conditions(self) -> list[tuple[int, float]]: ...
@@ -898,6 +981,8 @@ def parse_spice(
     """Parse and flatten a SPICE `.cir` deck."""
     ...
 
+    def compile_noise_plan(self) -> NoisePlan: ...
+    def noise_frequencies(self) -> Optional[list[float]]: ...
 
 class NonlinearDcPlan:
     """Compiled nonlinear DC / PVT Newton plan."""
@@ -919,6 +1004,26 @@ class NonlinearDcPlan:
     def solve_single(
         self, params: Any = ..., mode: str = ..., gmin: float = ...
     ) -> Any: ...
+    @property
+    def num_mos_devices(self) -> int: ...
+    def extract_mos_op(self, dc_solution: Any, params: Any) -> list[dict]:
+        """Exact compiled small-signal operating point of every MOSFET.
+
+        Each dict carries ``name, kind, polarity, id, vgs, vds, vsb, gm, gds,
+        ro, gmb, gm_over_id, cgs, cgd, cgb, cds, cdg, cdd, inversion_coeff,
+        region, vdsat`` from Zym's analytical derivatives. The six
+        capacitances are the gate and drain rows of the Ward-Dutton matrix
+        (``cdb`` follows from charge conservation), so the hybrid-pi model
+        built from the dictionary reproduces the compiled AC linearization.
+        """
+        ...
+
+    def mos_op_dict(self, dc_solution: Any, params: Any) -> dict[str, float]:
+        """``{"M1_gm": ..., "M1_ro": ...}`` map for the symbolic MNA / SAG path."""
+        ...
+
+    def mos_op_flat(self, dc_solution: Any, params: Any) -> Any: ...
+    def mos_op_names(self) -> list[str]: ...
     def solve_batch_into(
         self, corners: Any, n_cases: int, out: Any, mode: str = ...
     ) -> int: ...
@@ -1245,3 +1350,45 @@ class HarmonicBalancePlan:
     def reconstruct_waveform(self, spectrum: Any, probe: int) -> Any: ...
     def residual_into(self, spectrum: Any, params: Any, out: Any) -> None: ...
     def residual_inf_norm(self, spectrum: Any, params: Any) -> float: ...
+
+
+class NoisePlan:
+    """Compiled .noise analysis with the O(1) coupled DC→noise adjoint."""
+
+    @property
+    def num_noise_sources(self) -> int: ...
+    @property
+    def noise_source_names(self) -> list[str]: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_unknowns(self) -> int: ...
+    def solve_noise(
+        self,
+        corners: list[float],
+        n_corners: int,
+        freqs: list[float],
+        mode: str = ...,
+    ) -> tuple[list[float], list[float], list[float]]: ...
+    def solve_noise_vjp(
+        self,
+        corners: list[float],
+        n_corners: int,
+        freqs: list[float],
+        onoise_cot: list[float],
+        inoise_cot: list[float],
+        *,
+        gain_cot: Optional[list[float]] = ...,
+        mode: str = ...,
+    ) -> tuple[list[float], list[float], list[float], list[float]]: ...
+    def solve_integrated_noise_vjp(
+        self,
+        corners: list[float],
+        n_corners: int,
+        freqs: list[float],
+        *,
+        input_referred: bool = ...,
+        mode: str = ...,
+    ) -> tuple[list[float], list[float], list[float], list[float]]: ...

@@ -1,0 +1,10 @@
+BJT common-emitter noise
+.param rc=1k vbb=0.65 rb=10 cjc=1p
+VCC vcc 0 5
+RC vcc c {rc}
+VBB b0 0 dc {vbb} ac 1
+RB b0 b {rb}
+Q1 c b 0 QM
+.model QM NPN(IS=1e-16 BF=100 CJE=1p CJC={cjc} TF=1n KF=1e-15 AF=1)
+.noise v(c) VBB dec 10 1 100meg
+.end

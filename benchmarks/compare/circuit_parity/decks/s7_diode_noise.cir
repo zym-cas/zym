@@ -1,0 +1,7 @@
+Biased diode shot + flicker noise
+V1 in 0 dc 0.7 ac 1
+R1 in d 1k
+D1 d 0 DM
+.model DM D(IS=1e-14 N=1 RS=0 CJO=1p KF=1e-16 AF=1)
+.noise v(d) V1 dec 10 1 100meg
+.end

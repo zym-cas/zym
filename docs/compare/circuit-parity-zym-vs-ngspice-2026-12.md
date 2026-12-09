@@ -594,3 +594,52 @@ The following is the complete output of
   [PASS] s6_hb_adjoint.cir            d|V1|/dvr                abs=3.389e-07   rel=6.650e-07   grad (gate 1.0e-12/5.0e-03)
   [PASS] s6_hb_adjoint.cir            dTHD/dvr                 abs=4.080e-07   rel=3.147e-06   grad (gate 1.0e-12/5.0e-03)
 ```
+
+## Suite 7 — Batch C12 `.noise`, mutual inductance `K` and smooth switch `S`
+
+`run_parity.py --suite 7` adds six decks and 17 checks. **All 210 checks across
+the seven suites pass** against `ngspice-47`.
+
+| deck | quantity | result |
+| --- | --- | --- |
+| `s7_rc_noise.cir` | `onoise`/`inoise` PSD, 1 Hz–1 MHz | rel `9.6e-15` / `7.4e-16` |
+| `s7_diode_noise.cir` | shot + flicker PSD, 1 Hz–100 MHz | rel `5.4e-9` / `5.8e-9` |
+| `s7_bjt_ce_noise.cir` | `onoise`/`inoise` PSD | rel `7.1e-8` / `7.9e-8` |
+| `s7_bjt_ce_noise.cir` | `d(inoise)/dRc`, `d(inoise)/dVbb` (O(1) DC→noise adjoint) | rel `6.6e-9` / `1.3e-7` |
+| `s7_mos_cs_noise.cir` | thermal `8/3 kT gm` + `NLEV=2` flicker | rel `2.0e-9` / `2.6e-13` |
+| `s7_transformer_k.cir` | AC Bode (`K1 L1 L2 0.95`) | rel `1.9e-9` |
+| `s7_transformer_k.cir` | transient L2 | `8.9e-4` |
+| `s7_transformer_k.cir` | HB fundamental vs AC | rel `1.7e-15` |
+| `s7_smooth_switch.cir` | DC ON/OFF (`VH < 0`) | rel `3.7e-8` / `3.9e-10` |
+| `s7_smooth_switch.cir` | switched-RC transient L2 | `3.9e-3` |
+
+Calibration notes against the installed `ngspice-47` source:
+
+* `ngspice-47`'s `SW` model is a **discrete hysteresis switch**, not a smooth
+  log-conductance device. Zym's `S` is a hysteresis-free `C-infinity` switch;
+  parity is therefore asserted only in the fully-on / fully-off regions.
+  `RON=1`, `ROFF=1/gmin=1e12` defaults match.
+* MOS1 default `NLEV` is **2** (not 0). Zym implements the `NLEV=0/1/2` flicker
+  laws and defaults to 2; the channel thermal term is `8/3 kT gm` for
+  `NLEV < 3`.
+* Diode flicker is `KF |Id|^AF / f^EF`; BJT flicker is `KF |Ib|^AF / f^EF`;
+  resistor noise is `4kT/R` with `k = 1.38064852e-23`, `T = 300.15 K`.
+* ngspice's default Newton tolerances limit `noise` parity to ~5e-6; the suite
+  runs both engines at `reltol=1e-12 abstol=1e-16 vntol=1e-14`.
+
+## Appendix A — Suite scorecards (final tree, `ngspice-47`)
+
+| suite | checks | result |
+| --- | --- | --- |
+| S1 linear / AC / subckt | 26/26 | PASS |
+| S2 nonlinear DC | 16/16 | PASS |
+| S3 small-signal Y | 20/20 | PASS |
+| S4 transient | 12/12 | PASS |
+| S5 harmonic balance / RF | 71/71 | PASS |
+| S6 adjoints | 48/48 | PASS |
+| S7 noise / `K` / `S` | 20/20 | PASS |
+| **total** | **213/213** | **PASS** |
+
+Suite 7 now also covers `d(inoise)/dRb` and `d(inoise)/dCJC` on the BJT
+common-emitter deck (vs external `ngspice-47` FD) and `d|H|/dk` on the
+coupled-transformer deck from `CoupledDcAcAdjointPlan`.

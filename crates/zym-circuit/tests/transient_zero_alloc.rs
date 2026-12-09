@@ -372,3 +372,59 @@ fn charge_transient_hot_loops_allocate_nothing() {
         }
     }
 }
+
+#[test]
+fn transformer_mutual_bdf2_vjp_allocates_nothing() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut net = NonlinearNetlist::new();
+    let vin = net.node("vin");
+    let p = net.node("p");
+    let s = net.node("s");
+    let k = net.param("k");
+    let l1 = net.param("L1");
+    let l2 = net.param("L2");
+    net.add_vsrc_sine(vin, GND, 0.0, 1.0, 1e5, 0.0, 0.0, 0.0);
+    net.add_resistor(vin, p, 50.0);
+    let a = net.add_inductor(p, GND, zym_circuit::ElemValue::Sym(l1));
+    let b = net.add_inductor(s, GND, zym_circuit::ElemValue::Sym(l2));
+    net.add_mutual_inductance(a, b, zym_circuit::ElemValue::Sym(k))
+        .unwrap();
+    net.add_resistor(s, GND, 1e3);
+    net.add_diode(s, GND, 1e-14, 0.025_864_8).unwrap();
+    let cfg = TransientConfig {
+        method: zym_circuit::TransientMethod::Bdf2,
+        ic: InitialCondition::DcOp,
+        max_newton_iters: 80,
+        ..TransientConfig::default()
+    };
+    let plan = NonlinearTransientPlan::compile(&net, cfg.clone()).unwrap();
+    let base = [0.95, 1e-3, 4e-3];
+    let n_steps = 20;
+    let probe = [s.0 as usize - 1];
+    let dloss = vec![1.0; n_steps + 1];
+    let mut probes = vec![0.0; n_steps + 1];
+    let mut grads = vec![0.0; 3];
+    let run = |probes: &mut [f64], grads: &mut [f64]| {
+        plan.solve_fixed_step_vjp_into(
+            &base,
+            2e-6,
+            n_steps,
+            &probe,
+            &dloss,
+            probes,
+            grads,
+            &cfg,
+            SimdMode::Off,
+        )
+        .unwrap();
+    };
+    for _ in 0..3 {
+        run(&mut probes, &mut grads);
+    }
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::SeqCst);
+    run(&mut probes, &mut grads);
+    ACTIVE.store(false, Ordering::SeqCst);
+    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+    assert_eq!(allocations, 0, "mutual BDF2 VJP allocated {allocations}");
+}

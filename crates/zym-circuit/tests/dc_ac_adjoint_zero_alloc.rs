@@ -227,3 +227,72 @@ fn coupled_dc_ac_adjoint_hot_loops_allocate_nothing() {
         }
     }
 }
+
+#[test]
+fn transformer_mutual_coupled_ac_vjp_allocates_nothing() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut net = zym_circuit::NonlinearNetlist::new();
+    let vcc = net.node("vcc");
+    let b = net.node("b");
+    let c = net.node("c");
+    let s = net.node("s");
+    let k = net.param("k");
+    let l1 = net.param("L1");
+    let l2 = net.param("L2");
+    net.add_vsrc(vcc, zym_circuit::GND, 5.0);
+    let a = net.add_inductor(vcc, c, zym_circuit::ElemValue::Sym(l1));
+    let b2 = net.add_inductor(s, zym_circuit::GND, zym_circuit::ElemValue::Sym(l2));
+    net.add_mutual_inductance(a, b2, zym_circuit::ElemValue::Sym(k))
+        .unwrap();
+    net.add_resistor(s, zym_circuit::GND, 1e3);
+    net.add_vsrc(b, zym_circuit::GND, 0.65);
+    net.add_bjt_ebers_moll(c, b, zym_circuit::GND, 1e-16, 100.0, 1.0, 0.025_864_8)
+        .unwrap();
+    let plan = net
+        .compile_dc_ac_adjoint_plan(&[s])
+        .expect("compile coupled plan");
+    let base = [0.95, 1e-3, 4e-3];
+    let omegas = [1e3, 1e4, 1e5, 1e6];
+    let cot_re = [1.0, 0.0, 0.0, 0.0];
+    let cot_im = [0.0; 4];
+    let mut dc = [0.0];
+    let mut ar = [0.0; 4];
+    let mut ai = [0.0; 4];
+    let mut grads = [0.0; 3];
+    let cfg = DcSolveConfig::default();
+    let run = |dc: &mut [f64], ar: &mut [f64], ai: &mut [f64], grads: &mut [f64]| {
+        plan.solve_dc_ac_vjp_into(
+            &base,
+            1,
+            &omegas,
+            &cot_re,
+            &cot_im,
+            None,
+            dc,
+            ar,
+            ai,
+            grads,
+            &cfg,
+            SimdMode::Off,
+        )
+        .expect("coupled vjp");
+    };
+    for _ in 0..3 {
+        run(&mut dc, &mut ar, &mut ai, &mut grads);
+    }
+    let mut allocations = 1usize;
+    for _ in 0..64 {
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::SeqCst);
+        run(&mut dc, &mut ar, &mut ai, &mut grads);
+        ACTIVE.store(false, Ordering::SeqCst);
+        allocations = ALLOCATIONS.load(Ordering::Relaxed);
+        if allocations == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        allocations, 0,
+        "mutual coupled AC VJP allocated {allocations}"
+    );
+}

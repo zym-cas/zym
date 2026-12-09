@@ -357,6 +357,32 @@ pub fn stamp_symbolic(
             }
         }
     }
+    // Mutual inductances: `M = k * sqrt(L_a * L_b)` stamped at both
+    // off-diagonal branch positions with the same sign as the self term
+    // `-s*L` (branch equation `V_p - V_n - s*L*I_L - s*M*I_other = 0`).
+    for record in netlist.mutual_inductances() {
+        let la = value_expr(arena, netlist.elements()[record.ind_a].value())?;
+        let lb = value_expr(arena, netlist.elements()[record.ind_b].value())?;
+        let k = value_expr(arena, record.coupling)?;
+        let product = arena.mul(RegionKind::Base, &[la, lb]);
+        // Algebraic `(L_a L_b)^(1/2)` rather than a `sqrt` function node: the
+        // symbolic RREF canonicalises rational powers as monomial exponents.
+        let half = arena.rat(RegionKind::Base, 1, 2);
+        let root = arena.pow(RegionKind::Base, product, half);
+        let m = arena.mul(RegionKind::Base, &[k, root]);
+        let sm = arena.mul(RegionKind::Base, &[s, m]);
+        let neg = arena.neg(RegionKind::Base, sm);
+        let branch_a = netlist.inductor_branch(record.ind_a).ok_or_else(|| {
+            CircuitError::Shape("mutual inductance references a non-inductor".into())
+        })?;
+        let branch_b = netlist.inductor_branch(record.ind_b).ok_or_else(|| {
+            CircuitError::Shape("mutual inductance references a non-inductor".into())
+        })?;
+        let ba = netlist.branch_unknown(branch_a);
+        let bb = netlist.branch_unknown(branch_b);
+        add(&mut matrix, arena, ba, bb, neg);
+        add(&mut matrix, arena, bb, ba, neg);
+    }
     Ok((matrix, rhs))
 }
 
@@ -618,6 +644,45 @@ pub fn stamp_spoly(netlist: &Netlist, big: &BigArena) -> Result<MnaSystem, Circu
                 }
             }
         }
+    }
+    // Mutual inductances. `M = k*sqrt(L_a*L_b)` is generally irrational, so
+    // the exact semi-symbolic tier rationalizes it once (the same bounded
+    // 1e-9-denominator contract every numeric element value already uses).
+    for record in netlist.mutual_inductances() {
+        let la = netlist.elements()[record.ind_a]
+            .value()
+            .to_f64()
+            .ok_or(CircuitError::NonRationalValue)?;
+        let lb = netlist.elements()[record.ind_b]
+            .value()
+            .to_f64()
+            .ok_or(CircuitError::NonRationalValue)?;
+        let k = record
+            .coupling
+            .to_f64()
+            .ok_or(CircuitError::NonRationalValue)?;
+        if !(la.is_finite() && lb.is_finite() && k.is_finite()) {
+            return Err(CircuitError::NonRationalValue);
+        }
+        let m = k * (la * lb).sqrt();
+        let (num, den) =
+            crate::netlist::rationalize_f64(m).ok_or(CircuitError::NonRationalValue)?;
+        if num.abs() > i64::MAX as i128 || den > i64::MAX as i128 {
+            return Err(CircuitError::NonRationalValue);
+        }
+        let coeff = Coeff8::from_rat_i128(num, den, big).ok_or(CircuitError::NonRationalValue)?;
+        let branch_a = netlist.inductor_branch(record.ind_a).ok_or_else(|| {
+            CircuitError::Shape("mutual inductance references a non-inductor".into())
+        })?;
+        let branch_b = netlist.inductor_branch(record.ind_b).ok_or_else(|| {
+            CircuitError::Shape("mutual inductance references a non-inductor".into())
+        })?;
+        let ba = netlist.branch_unknown(branch_a);
+        let bb = netlist.branch_unknown(branch_b);
+        // Same sign convention as the self `-s*L` branch diagonal.
+        let neg = coeff.neg(big);
+        acc.add(ba, bb, vec![(1, neg.clone())]);
+        acc.add(bb, ba, vec![(1, neg)]);
     }
     // The modular pipeline evaluates integer polynomials only. Clear each
     // row's rational denominators by scaling the row and its rhs by the row
