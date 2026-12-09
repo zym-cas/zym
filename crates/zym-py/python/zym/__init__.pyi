@@ -731,6 +731,50 @@ class NonlinearNetlist:
         lambda_expr: Any,
         v_smooth: float = ...,
     ) -> int: ...
+    def add_ekv_mos(
+        self,
+        d: int,
+        g: int,
+        s: int,
+        b: int,
+        w: Any = ...,
+        l: Any = ...,
+        kp: Any = ...,
+        vto: Any = ...,
+        *,
+        n: Any = ...,
+        lambda_expr: Any = ...,
+        ut: Any = ...,
+        gamma: Any = ...,
+        phi: Any = ...,
+        dvt: Any = ...,
+        dbeta: Any = ...,
+        cox: Any = ...,
+        cgso: Any = ...,
+        cgdo: Any = ...,
+        cgbo: Any = ...,
+        cbd: Any = ...,
+        cbs: Any = ...,
+        pb: Any = ...,
+        mj: Any = ...,
+        fc: Any = ...,
+        kf: Any = ...,
+        af: Any = ...,
+        ef: float = ...,
+        pmos: bool = ...,
+        name: str | None = ...,
+    ) -> int:
+        """Adds a four-terminal C-infinity smooth EKV MOSFET (SPICE LEVEL=44).
+
+        Every parameter accepts a float, a per-corner parameter name or a
+        ``ZymExpr``, so geometry, process, PVT and Pelgrom mismatch offsets are
+        all differentiable.
+        """
+        ...
+
+    @property
+    def mos_device_names(self) -> list[str]: ...
+    def set_mos_name(self, device: int, name: str) -> None: ...
     def add_bjt_ebers_moll(
         self,
         c: int,
@@ -892,6 +936,10 @@ class SpiceCircuit:
     def num_nodes(self) -> int: ...
     @property
     def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def mos_device_names(self) -> list[str]: ...
     def param_defaults(self) -> list[tuple[str, float]]: ...
     def param_default(self, name: str) -> Optional[float]: ...
     def initial_conditions(self) -> list[tuple[int, float]]: ...
@@ -956,6 +1004,26 @@ class NonlinearDcPlan:
     def solve_single(
         self, params: Any = ..., mode: str = ..., gmin: float = ...
     ) -> Any: ...
+    @property
+    def num_mos_devices(self) -> int: ...
+    def extract_mos_op(self, dc_solution: Any, params: Any) -> list[dict]:
+        """Exact compiled small-signal operating point of every MOSFET.
+
+        Each dict carries ``name, kind, polarity, id, vgs, vds, vsb, gm, gds,
+        ro, gmb, gm_over_id, cgs, cgd, cgb, cds, cdg, cdd, inversion_coeff,
+        region, vdsat`` from Zym's analytical derivatives. The six
+        capacitances are the gate and drain rows of the Ward-Dutton matrix
+        (``cdb`` follows from charge conservation), so the hybrid-pi model
+        built from the dictionary reproduces the compiled AC linearization.
+        """
+        ...
+
+    def mos_op_dict(self, dc_solution: Any, params: Any) -> dict[str, float]:
+        """``{"M1_gm": ..., "M1_ro": ...}`` map for the symbolic MNA / SAG path."""
+        ...
+
+    def mos_op_flat(self, dc_solution: Any, params: Any) -> Any: ...
+    def mos_op_names(self) -> list[str]: ...
     def solve_batch_into(
         self, corners: Any, n_cases: int, out: Any, mode: str = ...
     ) -> int: ...

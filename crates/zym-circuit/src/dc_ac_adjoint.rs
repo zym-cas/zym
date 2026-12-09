@@ -439,10 +439,13 @@ impl CoupledDcAcAdjointPlan {
                             sign,
                         });
                         extra_cursor += 1;
-                        charge_index += 1;
                     }
                 }
             }
+            // One dense slot per `(charge, port)` pair: terminal charges whose
+            // reference node is GND contribute no stamp but still need a slot,
+            // so the reverse pass can index `base + port` for every pair.
+            charge_index += charge.ports.len() as u32;
         }
         charge_port_base.push(charge_index);
 

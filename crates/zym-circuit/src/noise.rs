@@ -622,10 +622,13 @@ impl NoisePlan {
                             sign,
                         });
                         extra_cursor += 1;
-                        charge_index += 1;
                     }
                 }
             }
+            // One dense slot per `(charge, port)` pair: a terminal charge whose
+            // reference node is GND contributes no stamp but still needs a
+            // slot so the reverse pass can index `base + port` for every pair.
+            charge_index += charge.ports.len() as u32;
         }
         charge_port_base.push(charge_index);
 
@@ -1359,10 +1362,19 @@ impl NoisePlan {
                 scratch.ac_exprs.resize(n_expr, 0.0);
             }
             let n_charge = self.template.charge_output_count();
+            // Each block is sized independently: the thread-local scratch is
+            // shared across plans, so a previous plan with a larger element
+            // value count must not leave the charge / expression blocks short.
             if scratch.values_block.len() < n_values * n_corners {
                 scratch.values_block.resize(n_values * n_corners, 0.0);
+            }
+            if scratch.ac_outs_block.len() < n_dc_out * n_corners {
                 scratch.ac_outs_block.resize(n_dc_out * n_corners, 0.0);
+            }
+            if scratch.ac_exprs_block.len() < n_expr * n_corners {
                 scratch.ac_exprs_block.resize(n_expr * n_corners, 0.0);
+            }
+            if scratch.charge_block.len() < n_charge * n_corners {
                 scratch.charge_block.resize(n_charge * n_corners, 0.0);
             }
             let n_src_out = n_src * 2;
@@ -2342,10 +2354,19 @@ impl NoisePlan {
             let n_dc_out = self.template.dc_output_count();
             let n_expr = self.template.ac_expr_count();
             let n_charge = self.template.charge_output_count();
+            // Each block is sized independently: the thread-local scratch is
+            // shared across plans, so a previous plan with a larger element
+            // value count must not leave the charge / expression blocks short.
             if scratch.values_block.len() < n_values * n_corners {
                 scratch.values_block.resize(n_values * n_corners, 0.0);
+            }
+            if scratch.ac_outs_block.len() < n_dc_out * n_corners {
                 scratch.ac_outs_block.resize(n_dc_out * n_corners, 0.0);
+            }
+            if scratch.ac_exprs_block.len() < n_expr * n_corners {
                 scratch.ac_exprs_block.resize(n_expr * n_corners, 0.0);
+            }
+            if scratch.charge_block.len() < n_charge * n_corners {
                 scratch.charge_block.resize(n_charge * n_corners, 0.0);
             }
             need(&mut scratch.w_lin, n_lin);

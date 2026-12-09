@@ -1275,6 +1275,131 @@ impl PyNonlinearNetlist {
             .map_err(map_error)
     }
 
+    /// Four-terminal `C-infinity` smooth EKV MOSFET (`LEVEL=44`).
+    ///
+    /// Every parameter accepts a number, a per-corner parameter name or a
+    /// `ZymExpr`, so geometry, process, PVT and Pelgrom mismatch offsets all
+    /// take part in the compiled Jacobian and in every adjoint.
+    #[pyo3(signature = (
+        d, g, s, b,
+        w=None, l=None, kp=None, vto=None,
+        *,
+        n=None,
+        lambda_expr=None,
+        ut=None,
+        gamma=None,
+        phi=None,
+        dvt=None,
+        dbeta=None,
+        cox=None,
+        cgso=None,
+        cgdo=None,
+        cgbo=None,
+        cbd=None,
+        cbs=None,
+        pb=None,
+        mj=None,
+        fc=None,
+        kf=None,
+        af=None,
+        ef=1.0,
+        pmos=false,
+        name=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_ekv_mos(
+        &mut self,
+        d: u32,
+        g: u32,
+        s: u32,
+        b: u32,
+        w: Option<&Bound<'_, PyAny>>,
+        l: Option<&Bound<'_, PyAny>>,
+        kp: Option<&Bound<'_, PyAny>>,
+        vto: Option<&Bound<'_, PyAny>>,
+        n: Option<&Bound<'_, PyAny>>,
+        lambda_expr: Option<&Bound<'_, PyAny>>,
+        ut: Option<&Bound<'_, PyAny>>,
+        gamma: Option<&Bound<'_, PyAny>>,
+        phi: Option<&Bound<'_, PyAny>>,
+        dvt: Option<&Bound<'_, PyAny>>,
+        dbeta: Option<&Bound<'_, PyAny>>,
+        cox: Option<&Bound<'_, PyAny>>,
+        cgso: Option<&Bound<'_, PyAny>>,
+        cgdo: Option<&Bound<'_, PyAny>>,
+        cgbo: Option<&Bound<'_, PyAny>>,
+        cbd: Option<&Bound<'_, PyAny>>,
+        cbs: Option<&Bound<'_, PyAny>>,
+        pb: Option<&Bound<'_, PyAny>>,
+        mj: Option<&Bound<'_, PyAny>>,
+        fc: Option<&Bound<'_, PyAny>>,
+        kf: Option<&Bound<'_, PyAny>>,
+        af: Option<&Bound<'_, PyAny>>,
+        ef: f64,
+        pmos: bool,
+        name: Option<&str>,
+    ) -> PyResult<usize> {
+        let mut values = zym_circuit::ekv::EkvMosValues::new();
+        values.polarity = if pmos {
+            zym_circuit::MosPolarity::Pmos
+        } else {
+            zym_circuit::MosPolarity::Nmos
+        };
+        macro_rules! assign {
+            ($field:ident : $arg:expr) => {
+                if let Some(value) = $arg {
+                    values.$field = self.value(value)?;
+                }
+            };
+        }
+        assign!(w: w);
+        assign!(l: l);
+        assign!(kp: kp);
+        assign!(vto: vto);
+        assign!(n: n);
+        assign!(lambda: lambda_expr);
+        assign!(ut: ut);
+        assign!(gamma: gamma);
+        assign!(phi: phi);
+        assign!(dvt: dvt);
+        assign!(dbeta: dbeta);
+        assign!(cox: cox);
+        assign!(cgso: cgso);
+        assign!(cgdo: cgdo);
+        assign!(cgbo: cgbo);
+        assign!(cbd: cbd);
+        assign!(cbs: cbs);
+        assign!(pb: pb);
+        assign!(mj: mj);
+        assign!(fc: fc);
+        assign!(kf: kf);
+        assign!(af: af);
+        values.ef = ef;
+        let device = self
+            .net
+            .add_ekv_mos_values(NodeId(d), NodeId(g), NodeId(s), NodeId(b), &values)
+            .map_err(map_error)?;
+        if let Some(name) = name {
+            self.net.set_mos_name(device, name);
+        }
+        Ok(device)
+    }
+
+    /// Registered MOSFET instance names, in insertion order.
+    #[getter]
+    fn mos_device_names(&self) -> Vec<String> {
+        self.net
+            .mos_devices()
+            .iter()
+            .map(|record| record.name.clone())
+            .collect()
+    }
+
+    /// Renames a registered MOSFET instance.
+    fn set_mos_name(&mut self, device: usize, name: &str) {
+        self.net.set_mos_name(device, name);
+    }
+
     #[pyo3(signature = (d, g, s, beta, vth, lambda_expr, v_smooth=0.05))]
     fn add_mosfet_smooth(
         &mut self,
@@ -1983,6 +2108,106 @@ impl PyNonlinearDcPlan {
             .detach(|| self.plan.linearize_ac_plan(&dc, &params, options))
             .map_err(map_error)?;
         Ok(PyAcPlan { plan })
+    }
+
+    /// Compiled device operating-point small-signal dictionary.
+    ///
+    /// Returns one dict per registered MOSFET with the exact analytical
+    /// `id, vgs, vds, vsb, gm, gds, ro, gmb, gm_over_id, cgs, cgd, cgb, cds,
+    /// cdg, cdd`, the EKV inversion coefficient, the region and `vdsat`.
+    /// The six capacitances are the gate and drain rows of the Ward-Dutton
+    /// matrix (`cdb` follows from charge conservation), so the hybrid-pi
+    /// model built from the dictionary reproduces the compiled AC response
+    /// exactly.
+    #[pyo3(signature = (dc_solution, params))]
+    fn extract_mos_op(
+        &self,
+        py: Python<'_>,
+        dc_solution: &Bound<'_, PyAny>,
+        params: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let dc = read_f64s(dc_solution)?;
+        let params = read_f64s(params)?;
+        let ops = py
+            .detach(|| self.plan.extract_mos_op(&dc, &params))
+            .map_err(map_error)?;
+        let list = PyList::empty(py);
+        for op in &ops {
+            let d = PyDict::new(py);
+            d.set_item("name", op.name.clone())?;
+            d.set_item("kind", op.kind.name())?;
+            d.set_item("polarity", op.polarity.name())?;
+            d.set_item("id", op.id)?;
+            d.set_item("vgs", op.vgs)?;
+            d.set_item("vds", op.vds)?;
+            d.set_item("vsb", op.vsb)?;
+            d.set_item("gm", op.gm)?;
+            d.set_item("gds", op.gds)?;
+            d.set_item("ro", op.ro)?;
+            d.set_item("gmb", op.gmb)?;
+            d.set_item("gm_over_id", op.gm_over_id)?;
+            d.set_item("cgs", op.cgs)?;
+            d.set_item("cgd", op.cgd)?;
+            d.set_item("cgb", op.cgb)?;
+            d.set_item("cds", op.cds)?;
+            d.set_item("cdg", op.cdg)?;
+            d.set_item("cdd", op.cdd)?;
+            match op.inversion_coeff {
+                Some(ic) => d.set_item("inversion_coeff", ic)?,
+                None => d.set_item("inversion_coeff", py.None())?,
+            }
+            d.set_item("region", op.region.variant_name())?;
+            d.set_item("vdsat", op.vdsat)?;
+            list.append(d)?;
+        }
+        Ok(list.into_any().unbind())
+    }
+
+    /// `{ "M1_gm": ..., "M1_ro": ... }` map for the symbolic MNA / SAG path.
+    #[pyo3(signature = (dc_solution, params))]
+    fn mos_op_dict(
+        &self,
+        py: Python<'_>,
+        dc_solution: &Bound<'_, PyAny>,
+        params: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let dc = read_f64s(dc_solution)?;
+        let params = read_f64s(params)?;
+        let map = py
+            .detach(|| self.plan.mos_op_dict(&dc, &params))
+            .map_err(map_error)?;
+        let d = PyDict::new(py);
+        for (key, value) in map {
+            d.set_item(key, value)?;
+        }
+        Ok(d.into_any().unbind())
+    }
+
+    /// Flat operating-point row per device, in `mos_op_names()` order.
+    #[pyo3(signature = (dc_solution, params))]
+    fn mos_op_flat(
+        &self,
+        py: Python<'_>,
+        dc_solution: &Bound<'_, PyAny>,
+        params: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let dc = read_f64s(dc_solution)?;
+        let params = read_f64s(params)?;
+        let values = py
+            .detach(|| self.plan.mos_op_flat(&dc, &params))
+            .map_err(map_error)?;
+        f64_array(py, &values)
+    }
+
+    /// Flat key names for [`Self::mos_op_flat`].
+    fn mos_op_names(&self) -> Vec<String> {
+        self.plan.mos_op_names()
+    }
+
+    /// Number of registered MOSFETs.
+    #[getter]
+    fn num_mos_devices(&self) -> usize {
+        self.plan.mos_device_count()
     }
 }
 
@@ -3676,6 +3901,15 @@ impl PySpiceCircuit {
         self.param_defaults.len()
     }
 
+    /// Registered parameter names, in the order corners supply them.
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.param_defaults
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     fn param_defaults(&self) -> Vec<(String, f64)> {
         self.param_defaults.clone()
     }
@@ -3775,6 +4009,17 @@ impl PySpiceCircuit {
             }
         }
         Ok(list.into())
+    }
+
+    /// Registered MOSFET instance names, in insertion order.
+    #[getter]
+    fn mos_device_names(&mut self) -> PyResult<Vec<String>> {
+        Ok(self
+            .net()?
+            .mos_devices()
+            .iter()
+            .map(|record| record.name.clone())
+            .collect())
     }
 
     /// Compiles the DC plan without moving the netlist out.

@@ -73,6 +73,11 @@ path = "benches/noise_and_k.rs"
 harness = false
 
 [[bench]]
+name = "ekv_mos"
+path = "benches/ekv_mos.rs"
+harness = false
+
+[[bench]]
 name = "circuit_mna"
 path = "benches/circuit_mna.rs"
 harness = false

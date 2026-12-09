@@ -997,6 +997,84 @@ impl ZymNonlinearNetlist {
             .map_err(|e| invalid(e.to_string()))
     }
 
+    /// Four-terminal `C-infinity` smooth EKV MOSFET (SPICE `LEVEL=44`).
+    ///
+    /// `opts` carries any of `w, l, kp, vto, n, lambdaExpr, ut, gamma, phi,
+    /// dvt, dbeta, cox, cgso, cgdo, cgbo, cbd, cbs, pb, mj, fc, kf, af, ef,
+    /// pmos, name`; every value accepts a number, a per-corner parameter name
+    /// or a `ZymExpr`.
+    #[wasm_bindgen(js_name = addEkvMos)]
+    pub fn add_ekv_mos(&mut self, d: u32, g: u32, s: u32, b: u32, opts: JsValue) -> Result<usize> {
+        let mut values = zym_circuit::ekv::EkvMosValues::new();
+        if opts.is_object() {
+            let obj: &js_sys::Object = opts.unchecked_ref();
+            let get = |key: &str| js_sys::Reflect::get(obj, &JsValue::from_str(key)).ok();
+            let mut set = |field: &mut zym_circuit::ElemValue, key: &str| -> Result<()> {
+                let Some(value) = get(key) else { return Ok(()) };
+                if value.is_undefined() || value.is_null() {
+                    return Ok(());
+                }
+                *field = self.value(&value, key)?;
+                Ok(())
+            };
+            set(&mut values.w, "w")?;
+            set(&mut values.l, "l")?;
+            set(&mut values.kp, "kp")?;
+            set(&mut values.vto, "vto")?;
+            set(&mut values.n, "n")?;
+            set(&mut values.lambda, "lambdaExpr")?;
+            set(&mut values.ut, "ut")?;
+            set(&mut values.gamma, "gamma")?;
+            set(&mut values.phi, "phi")?;
+            set(&mut values.dvt, "dvt")?;
+            set(&mut values.dbeta, "dbeta")?;
+            set(&mut values.cox, "cox")?;
+            set(&mut values.cgso, "cgso")?;
+            set(&mut values.cgdo, "cgdo")?;
+            set(&mut values.cgbo, "cgbo")?;
+            set(&mut values.cbd, "cbd")?;
+            set(&mut values.cbs, "cbs")?;
+            set(&mut values.pb, "pb")?;
+            set(&mut values.mj, "mj")?;
+            set(&mut values.fc, "fc")?;
+            set(&mut values.kf, "kf")?;
+            set(&mut values.af, "af")?;
+            if let Some(ef) = get("ef").and_then(|v| v.as_f64()) {
+                values.ef = ef;
+            }
+            if get("pmos").and_then(|v| v.as_bool()).unwrap_or(false) {
+                values.polarity = zym_circuit::MosPolarity::Pmos;
+            }
+            let device = self
+                .net
+                .add_ekv_mos_values(NodeId(d), NodeId(g), NodeId(s), NodeId(b), &values)
+                .map_err(|e| invalid(e.to_string()))?;
+            if let Some(name) = get("name").and_then(|v| v.as_string()) {
+                self.net.set_mos_name(device, &name);
+            }
+            return Ok(device);
+        }
+        self.net
+            .add_ekv_mos_values(NodeId(d), NodeId(g), NodeId(s), NodeId(b), &values)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Registered MOSFET instance names, in insertion order.
+    #[wasm_bindgen(getter, js_name = mosDeviceNames)]
+    pub fn mos_device_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for record in self.net.mos_devices() {
+            out.push(&JsValue::from_str(&record.name));
+        }
+        out
+    }
+
+    /// Renames a registered MOSFET instance.
+    #[wasm_bindgen(js_name = setMosName)]
+    pub fn set_mos_name(&mut self, device: usize, name: &str) {
+        self.net.set_mos_name(device, name);
+    }
+
     #[wasm_bindgen(js_name = addPmosSmooth)]
     pub fn add_pmos_smooth(
         &mut self,
@@ -1412,6 +1490,110 @@ impl ZymNonlinearDcPlan {
     #[wasm_bindgen(getter)]
     pub fn unknowns(&self) -> usize {
         self.plan.unknowns()
+    }
+
+    /// Number of registered MOSFETs.
+    #[wasm_bindgen(getter, js_name = numMosDevices)]
+    pub fn num_mos_devices(&self) -> usize {
+        self.plan.mos_device_count()
+    }
+
+    /// Exact compiled small-signal operating point of every MOSFET.
+    ///
+    /// Returns one JS object per device with `name, kind, polarity, id, vgs,
+    /// vds, vsb, gm, gds, ro, gmb, gmOverId, cgs, cgd, cgb, cds, cdg, cdd,
+    /// inversionCoeff (null for level-1), region, vdsat`. The six
+    /// capacitances are the gate and drain rows of the Ward-Dutton matrix
+    /// (`cdb` follows from charge conservation), so the hybrid-pi model built
+    /// from the dictionary reproduces the compiled AC response exactly.
+    #[wasm_bindgen(js_name = extractMosOp)]
+    pub fn extract_mos_op(
+        &self,
+        dc: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+    ) -> Result<js_sys::Array> {
+        let dc = dc.to_vec();
+        let params = params.to_vec();
+        let ops = self
+            .plan
+            .extract_mos_op(&dc, &params)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        for op in &ops {
+            let obj = js_sys::Object::new();
+            set_field(&obj, "name", &JsValue::from_str(&op.name));
+            set_field(&obj, "kind", &JsValue::from_str(op.kind.name()));
+            set_field(&obj, "polarity", &JsValue::from_str(op.polarity.name()));
+            set_field(&obj, "id", &op.id.into());
+            set_field(&obj, "vgs", &op.vgs.into());
+            set_field(&obj, "vds", &op.vds.into());
+            set_field(&obj, "vsb", &op.vsb.into());
+            set_field(&obj, "gm", &op.gm.into());
+            set_field(&obj, "gds", &op.gds.into());
+            set_field(&obj, "ro", &op.ro.into());
+            set_field(&obj, "gmb", &op.gmb.into());
+            set_field(&obj, "gmOverId", &op.gm_over_id.into());
+            set_field(&obj, "cgs", &op.cgs.into());
+            set_field(&obj, "cgd", &op.cgd.into());
+            set_field(&obj, "cgb", &op.cgb.into());
+            set_field(&obj, "cds", &op.cds.into());
+            set_field(&obj, "cdg", &op.cdg.into());
+            set_field(&obj, "cdd", &op.cdd.into());
+            set_field(
+                &obj,
+                "inversionCoeff",
+                &match op.inversion_coeff {
+                    Some(ic) => JsValue::from_f64(ic),
+                    None => JsValue::NULL,
+                },
+            );
+            set_field(&obj, "region", &JsValue::from_str(op.region.variant_name()));
+            set_field(&obj, "vdsat", &op.vdsat.into());
+            out.push(&obj);
+        }
+        Ok(out)
+    }
+
+    /// `{ "M1_gm": ..., "M1_ro": ... }` flat operating-point dictionary.
+    #[wasm_bindgen(js_name = mosOpDict)]
+    pub fn mos_op_dict(
+        &self,
+        dc: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+    ) -> Result<js_sys::Object> {
+        let map = self
+            .plan
+            .mos_op_dict(&dc.to_vec(), &params.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        for (key, value) in map {
+            set_field(&obj, &key, &value.into());
+        }
+        Ok(obj)
+    }
+
+    /// Flat operating-point row per device, in `mosOpNames` order.
+    #[wasm_bindgen(js_name = mosOpFlat)]
+    pub fn mos_op_flat(
+        &self,
+        dc: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+    ) -> Result<js_sys::Float64Array> {
+        let values = self
+            .plan
+            .mos_op_flat(&dc.to_vec(), &params.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&values))
+    }
+
+    /// Flat key names for `mosOpFlat`.
+    #[wasm_bindgen(js_name = mosOpNames)]
+    pub fn mos_op_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.mos_op_names() {
+            out.push(&JsValue::from_str(&name));
+        }
+        out
     }
 
     #[wasm_bindgen(getter)]

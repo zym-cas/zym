@@ -30,6 +30,7 @@ use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
 
 use crate::ac_plan::{AcPlanConfig, SparseAcPlan};
 use crate::dc_simd::{self, CurrentStamp, JacStamp, RealKernel, RealSched};
+use crate::ekv::{MosDeviceRecord, MosKind, MosOpPoint, MosPolarity, MosRegion};
 use crate::netlist::{ElemValue, Element, Netlist, NodeId, GND};
 use crate::transient::Waveform;
 use crate::CircuitError;
@@ -282,6 +283,8 @@ pub struct NonlinearNetlist {
     diode_expr_cache: HashMap<[u32; 7], (ExprId, ExprId)>,
     junction_expr_cache: HashMap<[u32; 4], ExprId>,
     mos_expr_cache: HashMap<(u32, u32, u32, u64, u8), ExprId>,
+    /// MOSFET metadata for the compiled operating-point extractor.
+    pub(crate) mos_devices: Vec<MosDeviceRecord>,
 }
 
 impl Default for NonlinearNetlist {
@@ -323,6 +326,7 @@ impl NonlinearNetlist {
             diode_expr_cache: HashMap::new(),
             junction_expr_cache: HashMap::new(),
             mos_expr_cache: HashMap::new(),
+            mos_devices: Vec::new(),
         }
     }
 
@@ -536,7 +540,17 @@ impl NonlinearNetlist {
         }
     }
 
-    fn f64_expr(&self, value: f64) -> Result<ExprId, CircuitError> {
+    /// Registers the free symbols of `value` and interns it as one expression.
+    pub(crate) fn expr_from_value(
+        &mut self,
+        value: impl Into<ElemValue>,
+    ) -> Result<ExprId, CircuitError> {
+        let value = value.into();
+        self.note_value(value);
+        self.value_expr(value)
+    }
+
+    pub(crate) fn f64_expr(&self, value: f64) -> Result<ExprId, CircuitError> {
         if !value.is_finite() {
             return Err(CircuitError::NonRationalValue);
         }
@@ -557,7 +571,8 @@ impl NonlinearNetlist {
         ))
     }
 
-    fn port_expr(&self, j: usize) -> ExprId {
+    #[inline]
+    pub(crate) fn port_expr(&self, j: usize) -> ExprId {
         self.arena.intern_sym(RegionKind::Base, self.port_symbol(j))
     }
 
@@ -571,7 +586,7 @@ impl NonlinearNetlist {
     }
 
     #[inline]
-    fn add(&self, a: ExprId, b: ExprId) -> ExprId {
+    pub(crate) fn add(&self, a: ExprId, b: ExprId) -> ExprId {
         self.arena.add(RegionKind::Base, &[a, b])
     }
 
@@ -581,17 +596,17 @@ impl NonlinearNetlist {
     }
 
     #[inline]
-    fn mul(&self, a: ExprId, b: ExprId) -> ExprId {
+    pub(crate) fn mul(&self, a: ExprId, b: ExprId) -> ExprId {
         self.arena.mul(RegionKind::Base, &[a, b])
     }
 
     #[inline]
-    fn pow(&self, base: ExprId, exp: ExprId) -> ExprId {
+    pub(crate) fn pow(&self, base: ExprId, exp: ExprId) -> ExprId {
         self.arena.pow(RegionKind::Base, base, exp)
     }
 
     #[inline]
-    fn div(&self, a: ExprId, b: ExprId) -> ExprId {
+    pub(crate) fn div(&self, a: ExprId, b: ExprId) -> ExprId {
         let inv = self
             .arena
             .pow(RegionKind::Base, b, self.arena.int(RegionKind::Base, -1));
@@ -599,22 +614,38 @@ impl NonlinearNetlist {
     }
 
     #[inline]
-    fn fun(&self, kind: FunKind, a: ExprId) -> ExprId {
+    pub(crate) fn fun(&self, kind: FunKind, a: ExprId) -> ExprId {
         self.arena.intern_fun(RegionKind::Base, kind, &[a])
     }
 
     #[inline]
-    fn sqrt(&self, a: ExprId) -> ExprId {
+    pub(crate) fn sqrt_expr(&self, a: ExprId) -> ExprId {
         self.fun(FunKind::Sqrt, a)
     }
 
+    /// A finite `f64` literal interned in the netlist arena.
+    pub(crate) fn const_id(&self, value: f64) -> ExprId {
+        self.f64_expr(value).unwrap_or(ExprId::ZERO)
+    }
+
+    /// `(x + sqrt(x^2 + eps^2)) / 2`, the `C-infinity` positive part.
+    pub(crate) fn smooth_pos_expr(&self, x: ExprId, eps_sq: f64) -> ExprId {
+        let root = self.sqrt_expr(self.add(self.mul(x, x), self.const_id(eps_sq)));
+        self.mul(self.const_id(0.5), self.add(x, root))
+    }
+
+    /// `sqrt(x^2 + eps^2)`, the `C-infinity` absolute value.
+    pub(crate) fn smooth_abs_expr(&self, x: ExprId, eps_sq: f64) -> ExprId {
+        self.sqrt_expr(self.add(self.mul(x, x), self.const_id(eps_sq)))
+    }
+
     /// Smooth `min(a, b)` with knee width `delta` (C-infinity, no `abs`).
-    fn smooth_min(&self, a: ExprId, b: ExprId, delta: f64) -> ExprId {
+    pub(crate) fn smooth_min(&self, a: ExprId, b: ExprId, delta: f64) -> ExprId {
         let d = self.f64_expr(delta).expect("finite knee width");
         let z = self.sub(a, b);
         let z2 = self.mul(z, z);
         let d2 = self.mul(d, d);
-        let root = self.sqrt(self.add(z2, d2));
+        let root = self.sqrt_expr(self.add(z2, d2));
         let half = self.f64_expr(0.5).expect("finite literal");
         let sum = self.add(a, b);
         self.mul(half, self.sub(sum, root))
@@ -804,7 +835,7 @@ impl NonlinearNetlist {
         let tiny = self.f64_expr(1e-6)?;
         // `w = sqrt(v_width^2 + 1e-12)` is the smooth `max(|v_width|, 1e-6)`.
         let w2 = self.mul(v_width, v_width);
-        let w = self.sqrt(self.add(w2, self.f64_expr(1e-12)?));
+        let w = self.sqrt_expr(self.add(w2, self.f64_expr(1e-12)?));
         let _ = tiny;
         let vc = self.port_expr(1);
         let arg = self.div(self.sub(vc, vth), w);
@@ -1009,7 +1040,7 @@ impl NonlinearNetlist {
     fn smooth_abs(&self, x: ExprId) -> ExprId {
         let eps = 1e-30f64;
         let sq = self.mul(x, x);
-        self.sqrt(self.add(sq, self.f64_expr(eps * eps).unwrap_or(ExprId::ZERO)))
+        self.sqrt_expr(self.add(sq, self.f64_expr(eps * eps).unwrap_or(ExprId::ZERO)))
     }
 
     /// Shockley diode `I = Is * (exp(Vd / (n Vt)) - 1)` with the smooth
@@ -1069,15 +1100,15 @@ impl NonlinearNetlist {
             1e-3
         };
         let key = (beta.0, vth.0, lambda.0, delta.to_bits(), 0);
-        let cur = match self.mos_expr_cache.get(&key) {
-            Some(&cached) => cached,
+        let (cur, vov) = match self.mos_expr_cache.get(&key) {
+            Some(&cached) => (cached, self.level1_overdrive_expr(0, vth, delta)?),
             None => {
                 let vgs = self.port_expr(0);
                 let vds = self.port_expr(1);
                 let arg = self.sub(vgs, vth);
                 let arg2 = self.mul(arg, arg);
                 let d2 = self.f64_expr(delta * delta)?;
-                let root = self.sqrt(self.add(arg2, d2));
+                let root = self.sqrt_expr(self.add(arg2, d2));
                 let vov = self.mul(self.f64_expr(0.5)?, self.add(arg, root));
                 let vdse = self.smooth_min(vds, vov, delta);
                 let tri = self.mul(vov, vdse);
@@ -1086,7 +1117,7 @@ impl NonlinearNetlist {
                 let clm = self.add(ExprId::ONE, self.mul(lambda, vds));
                 let cur = self.simplified(self.mul(self.mul(beta, body), clm));
                 self.mos_expr_cache.insert(key, cur);
-                cur
+                (cur, vov)
             }
         };
         let device = self.add_nonlinear_current(d, s, &[(g, s), (d, s)], cur);
@@ -1101,6 +1132,7 @@ impl NonlinearNetlist {
             2,
             &format!("m{device}"),
         )?;
+        self.register_mos_record(MosPolarity::Nmos, d, g, s, s, device, vov);
         Ok(device)
     }
 
@@ -1132,15 +1164,15 @@ impl NonlinearNetlist {
             1e-3
         };
         let key = (beta.0, vth.0, lambda.0, delta.to_bits(), 1);
-        let cur = match self.mos_expr_cache.get(&key) {
-            Some(&cached) => cached,
+        let (cur, vov) = match self.mos_expr_cache.get(&key) {
+            Some(&cached) => (cached, self.level1_overdrive_expr(0, vth, delta)?),
             None => {
                 let vsg = self.port_expr(0);
                 let vsd = self.port_expr(1);
                 let arg = self.sub(vsg, vth);
                 let arg2 = self.mul(arg, arg);
                 let d2 = self.f64_expr(delta * delta)?;
-                let root = self.sqrt(self.add(arg2, d2));
+                let root = self.sqrt_expr(self.add(arg2, d2));
                 let vov = self.mul(self.f64_expr(0.5)?, self.add(arg, root));
                 let vsde = self.smooth_min(vsd, vov, delta);
                 let tri = self.mul(vov, vsde);
@@ -1149,7 +1181,7 @@ impl NonlinearNetlist {
                 let clm = self.add(ExprId::ONE, self.mul(lambda, vsd));
                 let cur = self.simplified(self.mul(self.mul(beta, body), clm));
                 self.mos_expr_cache.insert(key, cur);
-                cur
+                (cur, vov)
             }
         };
         let device = self.add_nonlinear_current(s, d, &[(s, g), (s, d)], cur);
@@ -1164,7 +1196,60 @@ impl NonlinearNetlist {
             2,
             &format!("m{device}"),
         )?;
+        self.register_mos_record(MosPolarity::Pmos, d, g, s, s, device, vov);
         Ok(device)
+    }
+
+    /// Smoothed level-1 gate overdrive `(v_gs - v_th + sqrt(...))/2` for the
+    /// operating-point region classifier.
+    fn level1_overdrive_expr(
+        &self,
+        port: usize,
+        vth: ExprId,
+        delta: f64,
+    ) -> Result<ExprId, CircuitError> {
+        let vgs = self.port_expr(port);
+        let arg = self.sub(vgs, vth);
+        let arg2 = self.mul(arg, arg);
+        let d2 = self.f64_expr(delta * delta)?;
+        let root = self.sqrt_expr(self.add(arg2, d2));
+        Ok(self.mul(self.f64_expr(0.5)?, self.add(arg, root)))
+    }
+
+    /// Registers the metadata record of a three-terminal level-1 MOSFET.
+    fn register_mos_record(
+        &mut self,
+        polarity: MosPolarity,
+        d: NodeId,
+        g: NodeId,
+        s: NodeId,
+        b: NodeId,
+        device: usize,
+        vdsat: ExprId,
+    ) {
+        self.push_mos_record(MosDeviceRecord {
+            name: format!("m{device}"),
+            kind: MosKind::Level1,
+            polarity,
+            d,
+            g,
+            s,
+            b,
+            device,
+            charges: Vec::new(),
+            gate_charge: None,
+            drain_charge: None,
+            source_charge: None,
+            channel_charge: false,
+            inversion: None,
+            vdsat: Some(vdsat),
+            overdrive: Some(vdsat),
+            cgso_w: ExprId::ZERO,
+            cgdo_w: ExprId::ZERO,
+            cgbo_l: ExprId::ZERO,
+            w: ExprId::ONE,
+            l: ExprId::ONE,
+        });
     }
 
     /// Ebers-Moll BJT **plus** its charge-conserving capacitance model:
@@ -1381,7 +1466,7 @@ impl NonlinearNetlist {
     }
 
     /// Constant value of `expr`, when it has no free symbols.
-    fn const_expr(&self, expr: ExprId) -> Option<f64> {
+    pub(crate) fn const_expr(&self, expr: ExprId) -> Option<f64> {
         zym_jit::eval_f64(&self.arena, expr)
             .ok()
             .filter(|v| v.is_finite())
@@ -1430,7 +1515,7 @@ impl NonlinearNetlist {
         // One shared root for both the smooth positive part and the excess:
         // `z = V - Fc Vj = -u`, so `sqrt(z^2 + delta^2) == sqrt(u^2 +
         // delta^2)`. This removes one `vsqrtpd` and one square per device.
-        let root = self.sqrt(self.add(self.mul(u, u), d2));
+        let root = self.sqrt_expr(self.add(self.mul(u, u), d2));
         // u_+ = (u + sqrt(u^2 + delta^2)) / 2.
         let u_plus = self.mul(half, self.add(u, root));
         // V_ex = (z + sqrt(z^2 + delta^2)) / 2 = (root - u) / 2.
@@ -1456,7 +1541,7 @@ impl NonlinearNetlist {
             // M = 1/2 is exactly `sqrt(w)`: no exp, no log.
             Some(v) if (v - 0.5).abs() <= 1e-12 => {
                 let coeff = self.mul(cjo, self.mul(vj, self.f64_expr(2.0).expect("literal")));
-                self.mul(coeff, self.sub(one, self.sqrt(w)))
+                self.mul(coeff, self.sub(one, self.sqrt_expr(w)))
             }
             _ => {
                 let ln_w = self.fun(FunKind::Log, w);
@@ -1868,6 +1953,12 @@ thread_local! {
     /// Reusable charge scratch for the allocation-free AC value fill.
     static AC_TEMPLATE_SCRATCH: RefCell<(Vec<f64>, Vec<f64>)> =
         const { RefCell::new((Vec::new(), Vec::new())) };
+    /// Operating-point extraction scratch: fused outputs, charge derivatives
+    /// and metadata outputs.
+    static MOS_OP_SCRATCH: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// Reusable [`MosOpPoint`] rows for the flat export.
+    static MOS_OP_POINTS: RefCell<Vec<MosOpPoint>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_worker<R>(f: impl FnOnce(&mut DcWorker) -> R) -> R {
@@ -1922,6 +2013,17 @@ pub struct NonlinearDcPlan {
     /// Small-signal charge-derivative programme (`None` without charges).
     charge_program: Option<FlatProgram>,
     charge_n_outs: usize,
+    /// Terminal charge values (`None` without charges).
+    charge_value_program: Option<FlatProgram>,
+    /// MOSFET metadata cloned from the netlist at compile time.
+    mos_devices: Vec<MosDeviceRecord>,
+    /// Index of every device's channel-current output in the fused programme.
+    device_out_base: Vec<u32>,
+    /// First compiled `dQ/dv` output of every charge entry.
+    charge_out_base: Vec<u32>,
+    /// Operating-point metadata programme (`None` without MOSFETs).
+    mos_op_program: Option<FlatProgram>,
+    mos_op_n_outs: usize,
     /// General symbolic element values (evaluated per corner).
     ac_expr_program: Option<FlatProgram>,
     ac_expr_count: usize,
@@ -1994,7 +2096,9 @@ impl NonlinearDcPlan {
         let mut jac_positions: Vec<(u32, u32, u32, bool)> = Vec::new();
         let mut ac_deriv_outs: Vec<u32> = Vec::new();
         let mut used_nodes: BTreeSet<u32> = BTreeSet::new();
+        let mut device_out_base: Vec<u32> = Vec::with_capacity(netlist.devices.len());
         for device in &netlist.devices {
+            device_out_base.push(outputs.len() as u32);
             let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(device.ports.len());
             for &(cp, cn) in &device.ports {
                 let expr = if cp == cn {
@@ -2064,6 +2168,7 @@ impl NonlinearDcPlan {
         // separate programme that is only evaluated by the AC linearization
         // path, keeping every DC Newton step free of charge work.
         let mut charge_outputs: Vec<ExprId> = Vec::new();
+        let mut charge_values: Vec<ExprId> = Vec::new();
         let mut charge_derivs: Vec<ChargeAcDeriv> = Vec::new();
         for (qi, charge) in netlist.charges.iter().enumerate() {
             let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(charge.ports.len());
@@ -2083,6 +2188,10 @@ impl NonlinearDcPlan {
                 }
                 pairs.push((netlist.port_symbol(pairs.len()), expr));
             }
+            charge_values.push(zym_rules::simplify_fast(
+                arena,
+                zym_rules::subs(arena, charge.charge, &pairs),
+            ));
             for (j, _) in charge.ports.iter().enumerate() {
                 let raw = zym_rules::diff(arena, charge.charge, netlist.port_symbol(j));
                 let raw = zym_rules::simplify_fast(arena, raw);
@@ -2106,6 +2215,52 @@ impl NonlinearDcPlan {
         }
 
         // ------------------------------------------------------------------
+        // Operating-point small-signal metadata
+        // ------------------------------------------------------------------
+        // One six-output block per registered MOSFET: `i_f`, `V_dsat`, the
+        // level-1 overdrive and the three already-scaled overlap capacitances.
+        // These outputs share the fused programme's input layout but live in
+        // their own programme, so a DC Newton step never evaluates them.
+        let mos_devices: Vec<MosDeviceRecord> = netlist.mos_devices.clone();
+        let mut mos_op_outputs: Vec<ExprId> = Vec::new();
+        for record in &mos_devices {
+            // The metadata expressions are written in the device's own port
+            // symbols, so they take exactly the same substitution as the
+            // channel current.
+            let ports = &netlist.devices[record.device].ports;
+            let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(ports.len());
+            for &(cp, cn) in ports {
+                let expr = if cp == cn {
+                    ExprId::ZERO
+                } else {
+                    netlist.sub(netlist.node_expr(cp), netlist.node_expr(cn))
+                };
+                if cp != GND {
+                    used_nodes.insert(cp.0);
+                }
+                if cn != GND {
+                    used_nodes.insert(cn.0);
+                }
+                pairs.push((netlist.port_symbol(pairs.len()), expr));
+            }
+            let subst = |expr: ExprId| -> ExprId {
+                zym_rules::simplify_fast(arena, zym_rules::subs(arena, expr, &pairs))
+            };
+            mos_op_outputs.push(subst(record.inversion.unwrap_or(ExprId::ZERO)));
+            mos_op_outputs.push(subst(record.vdsat.unwrap_or(ExprId::ZERO)));
+            mos_op_outputs.push(subst(record.overdrive.unwrap_or(ExprId::ZERO)));
+            mos_op_outputs.push(record.cgso_w);
+            mos_op_outputs.push(record.cgdo_w);
+            mos_op_outputs.push(record.cgbo_l);
+        }
+        let mut charge_out_base: Vec<u32> = Vec::with_capacity(netlist.charges.len());
+        let mut charge_acc = 0u32;
+        for charge in &netlist.charges {
+            charge_out_base.push(charge_acc);
+            charge_acc += charge.ports.len() as u32;
+        }
+
+        // ------------------------------------------------------------------
         // Input layout: node voltages first (ascending), then parameters.
         // ------------------------------------------------------------------
         let mut input_symbols: Vec<SymbolId> = Vec::new();
@@ -2126,7 +2281,12 @@ impl NonlinearDcPlan {
                 inputs.push(InputRef::Node(unknown as u32));
             }
         }
-        for out in outputs.iter().chain(charge_outputs.iter()) {
+        for out in outputs
+            .iter()
+            .chain(charge_outputs.iter())
+            .chain(charge_values.iter())
+            .chain(mos_op_outputs.iter())
+        {
             for sym in zym_rules::free_symbols(arena, *out) {
                 if seen_syms.contains(&sym.0) {
                     continue;
@@ -2202,6 +2362,36 @@ impl NonlinearDcPlan {
             if program.n_inputs != inputs.len() || program.n_outputs() != charge_outputs.len() {
                 return Err(CircuitError::Shape(
                     "charge small-signal programme input/output mismatch".into(),
+                ));
+            }
+            Some(program)
+        };
+
+        let mos_op_program = if mos_op_outputs.is_empty() {
+            None
+        } else {
+            let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
+            let program = compiler
+                .compile_multi(arena, &mos_op_outputs, &input_symbols, &[])
+                .map_err(CircuitError::Jit)?;
+            if program.n_inputs != inputs.len() || program.n_outputs() != mos_op_outputs.len() {
+                return Err(CircuitError::Shape(
+                    "MOS operating-point programme input/output mismatch".into(),
+                ));
+            }
+            Some(program)
+        };
+
+        let charge_value_program = if charge_values.is_empty() {
+            None
+        } else {
+            let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
+            let program = compiler
+                .compile_multi(arena, &charge_values, &input_symbols, &[])
+                .map_err(CircuitError::Jit)?;
+            if program.n_inputs != inputs.len() || program.n_outputs() != charge_values.len() {
+                return Err(CircuitError::Shape(
+                    "charge value programme input/output mismatch".into(),
                 ));
             }
             Some(program)
@@ -2436,6 +2626,12 @@ impl NonlinearDcPlan {
             charge_derivs,
             charge_program,
             charge_n_outs: charge_outputs.len(),
+            charge_value_program,
+            mos_devices,
+            device_out_base,
+            charge_out_base,
+            mos_op_program,
+            mos_op_n_outs: mos_op_outputs.len(),
             ac_expr_program,
             ac_expr_count: ac_expr_outputs.len(),
             ac_expr_exprs: ac_expr_outputs,
@@ -2599,12 +2795,390 @@ impl NonlinearDcPlan {
         })
     }
 
+    // ------------------------------------------------------------------
+    // Compiled device operating-point extraction
+    // ------------------------------------------------------------------
+
+    /// Number of terminal charges (`charge_count()`), one value each.
+    pub fn charge_value_count(&self) -> usize {
+        if self.charge_value_program.is_some() {
+            self.charges.len()
+        } else {
+            0
+        }
+    }
+
+    /// Evaluates every terminal branch charge at `n_cases` operating points
+    /// (`out` is case-major, `n_cases * charge_value_count()`).
+    pub fn eval_charge_values_into(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let Some(program) = self.charge_value_program.as_ref() else {
+            return Ok(());
+        };
+        let n = self.charges.len();
+        if n == 0 || n_cases == 0 {
+            return Ok(());
+        }
+        if dc.len() < n_cases * self.n
+            || params.len() < n_cases * self.n_params
+            || out.len() < n_cases * n
+        {
+            return Err(CircuitError::Shape(
+                "charge value evaluation buffer too short".into(),
+            ));
+        }
+        self.eval_aux_program_into(program, n, dc, params, n_cases, out)
+    }
+
+    /// Number of MOSFETs registered on the compiled netlist.
+    pub fn mos_device_count(&self) -> usize {
+        self.mos_devices.len()
+    }
+
+    /// MOSFET metadata cloned at compile time.
+    pub fn mos_devices(&self) -> &[MosDeviceRecord] {
+        &self.mos_devices
+    }
+
+    /// Instance names of the registered MOSFETs.
+    pub fn mos_device_names(&self) -> Vec<String> {
+        self.mos_devices.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// Evaluates an auxiliary programme that shares the fused input layout.
+    fn eval_aux_program_into(
+        &self,
+        program: &FlatProgram,
+        n_outs: usize,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if n_outs == 0 || n_cases == 0 {
+            return Ok(());
+        }
+        if n_outs * n_cases > out.len() {
+            return Err(CircuitError::Shape(
+                "operating-point evaluation buffer too short".into(),
+            ));
+        }
+        let kernel = dc_kernel(SimdMode::Off);
+        let w = kernel.width();
+        with_worker(|wk| {
+            wk.ensure(
+                self.slots,
+                self.n,
+                self.linear.len(),
+                self.inputs.len(),
+                n_outs,
+                0,
+                self.n_params,
+                w,
+            );
+            let mut case0 = 0usize;
+            while case0 < n_cases {
+                let real = (n_cases - case0).min(w);
+                {
+                    let x = wk.x.as_mut_slice();
+                    let pad = wk.params_pad.as_mut_slice();
+                    for lane in 0..w {
+                        let case = case0 + lane.min(real - 1);
+                        for u in 0..self.n {
+                            x[u * w + lane] = dc[case * self.n + u];
+                        }
+                        for p in 0..self.n_params {
+                            pad[lane * self.n_params + p] = params[case * self.n_params + p];
+                        }
+                    }
+                }
+                self.fill_program_vars(w, wk);
+                zym_jit::eval_multi_real_ptrs_into(program, &wk.var_ptrs, &[], &wk.out_ptrs, w)
+                    .map_err(CircuitError::Jit)?;
+                let outs = wk.outs.as_mut_slice();
+                for lane in 0..real {
+                    for k in 0..n_outs {
+                        out[(case0 + lane) * n_outs + k] = outs[k * w + lane];
+                    }
+                }
+                case0 += w;
+            }
+            Ok(())
+        })
+    }
+
+    #[inline]
+    fn node_voltage(&self, dc: &[f64], case: usize, node: NodeId) -> f64 {
+        match self.net.node_unknown(node) {
+            Some(u) => dc[case * self.n + u],
+            None => 0.0,
+        }
+    }
+
+    /// Extracts the exact small-signal operating point of every registered
+    /// MOSFET at one converged DC operating point.
+    ///
+    /// `dc` is the solution vector (`unknowns()`) and `params` the corner
+    /// parameter row (`param_count()`); `out` receives one [`MosOpPoint`] per
+    /// registered device. Allocation-free after warm-up.
+    pub fn extract_mos_op_into(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        out: &mut [MosOpPoint],
+    ) -> Result<(), CircuitError> {
+        self.extract_mos_op_batch_into(dc, params, 1, out)
+    }
+
+    /// Batch variant of [`Self::extract_mos_op_into`]: `dc` is case-major
+    /// (`n_cases * unknowns`), `params` is case-major (`n_cases *
+    /// param_count`) and `out` receives `n_cases * mos_device_count()` points.
+    pub fn extract_mos_op_batch_into(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        out: &mut [MosOpPoint],
+    ) -> Result<(), CircuitError> {
+        let n_mos = self.mos_devices.len();
+        if n_cases == 0 || n_mos == 0 {
+            return Ok(());
+        }
+        if dc.len() < n_cases * self.n || params.len() < n_cases * self.n_params {
+            return Err(CircuitError::Shape(
+                "operating-point buffers are too short".into(),
+            ));
+        }
+        if out.len() < n_cases * n_mos {
+            return Err(CircuitError::Shape(format!(
+                "operating-point output needs {} entries, got {}",
+                n_cases * n_mos,
+                out.len()
+            )));
+        }
+        let Some(op_program) = self.mos_op_program.as_ref() else {
+            return Err(CircuitError::Shape(
+                "netlist has no compiled MOSFET operating-point programme".into(),
+            ));
+        };
+        MOS_OP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (outs, couts, ops) = &mut *scratch;
+            let n_outs = n_cases * self.n_outs;
+            let n_couts = n_cases * self.charge_n_outs;
+            let n_ops = n_cases * self.mos_op_n_outs;
+            if outs.len() < n_outs {
+                outs.resize(n_outs, 0.0);
+            }
+            if couts.len() < n_couts {
+                couts.resize(n_couts, 0.0);
+            }
+            if ops.len() < n_ops {
+                ops.resize(n_ops, 0.0);
+            }
+            self.eval_outputs_into(
+                dc,
+                params,
+                n_cases,
+                SimdMode::Off,
+                &mut outs[..n_cases * self.n_outs],
+            )?;
+            if self.charge_n_outs > 0 {
+                self.eval_charge_derivs_into(
+                    dc,
+                    params,
+                    n_cases,
+                    SimdMode::Off,
+                    &mut couts[..n_cases * self.charge_n_outs],
+                )?;
+            }
+            self.eval_aux_program_into(
+                op_program,
+                self.mos_op_n_outs,
+                dc,
+                params,
+                n_cases,
+                &mut ops[..n_cases * self.mos_op_n_outs],
+            )?;
+            for case in 0..n_cases {
+                for (r, record) in self.mos_devices.iter().enumerate() {
+                    let slot = case * n_mos + r;
+                    let point = &mut out[slot];
+                    let base = self.device_out_base[record.device] as usize;
+                    // The published drain current is the current flowing into
+                    // the drain terminal from the outside: `+I` when the
+                    // device pushes its channel current from `d` to `s`
+                    // (EKV, level-1 NMOS) and `-I` when it pushes `s -> d`
+                    // (level-1 PMOS).
+                    let out = &self.devices[record.device];
+                    let raw_id = outs[case * self.n_outs + base];
+                    let id = if out.out_p == record.d {
+                        raw_id
+                    } else if out.out_n == record.d {
+                        -raw_id
+                    } else {
+                        raw_id
+                    };
+                    // Model-frame partials: `d[j] = d I / d port_j`. The record
+                    // knows which ports are gate / source / drain / bulk, so
+                    // the mapping stays exact even when a terminal coincides
+                    // with the bulk (`cp == cn` ports carry no node column).
+                    let n_ports = self.devices[record.device].ports.len();
+                    let mut d = [0.0f64; 3];
+                    for (j, slot) in d.iter_mut().enumerate().take(n_ports.min(3)) {
+                        *slot = outs[case * self.n_outs + base + 1 + j];
+                    }
+                    let (gm, gds, gmb) = record.terminal_conductances(&d[..n_ports]);
+                    let sign = record.polarity.sign();
+                    let vg = self.node_voltage(dc, case, record.g);
+                    let vd = self.node_voltage(dc, case, record.d);
+                    let vs = self.node_voltage(dc, case, record.s);
+                    let vb = self.node_voltage(dc, case, record.b);
+                    point.name.clone_from(&record.name);
+                    point.kind = record.kind;
+                    point.polarity = record.polarity;
+                    point.id = id;
+                    point.vgs = sign * (vg - vs);
+                    point.vds = sign * (vd - vs);
+                    point.vsb = sign * (vs - vb);
+                    point.gm = gm;
+                    point.gds = gds;
+                    point.ro = if gds != 0.0 { 1.0 / gds } else { f64::INFINITY };
+                    point.gmb = gmb;
+                    point.gm_over_id = if id != 0.0 { gm / id.abs() } else { 0.0 };
+                    // Small-signal capacitances. `C_xy = ±dQ_x/dV_y` from the
+                    // compiled charge derivatives, plus the overlap caps that
+                    // belong to the device.
+                    let op = case * self.mos_op_n_outs + r * MosDeviceRecord::OP_OUTPUTS;
+                    let inversion = ops[op + MosDeviceRecord::OP_INVERSION];
+                    let vdsat = ops[op + MosDeviceRecord::OP_VDSAT];
+                    let overdrive = ops[op + MosDeviceRecord::OP_OVERDRIVE];
+                    let cgso_w = ops[op + MosDeviceRecord::OP_CGSO];
+                    let cgdo_w = ops[op + MosDeviceRecord::OP_CGDO];
+                    let cgbo_l = ops[op + MosDeviceRecord::OP_CGBO];
+                    let couts_case = if self.charge_n_outs == 0 {
+                        &couts[..0]
+                    } else {
+                        &couts[case * self.charge_n_outs..(case + 1) * self.charge_n_outs]
+                    };
+                    let mut qg = [0.0f64; 3];
+                    let mut qd = [0.0f64; 3];
+                    if let Some(gate) = record.gate_charge {
+                        let gbase = self.charge_out_base[gate] as usize;
+                        let n = self.charges[gate].ports.len().min(3);
+                        for (j, slot) in qg.iter_mut().enumerate().take(n) {
+                            *slot = couts_case[gbase + j];
+                        }
+                    }
+                    if let Some(drain) = record.drain_charge {
+                        let dbase = self.charge_out_base[drain] as usize;
+                        let n = self.charges[drain].ports.len().min(3);
+                        for (j, slot) in qd.iter_mut().enumerate().take(n) {
+                            *slot = couts_case[dbase + j];
+                        }
+                    }
+                    let [cgs, cgd, cgb, cds, cdg, cdd] = record.terminal_capacitances(&qg, &qd);
+                    point.cgs = cgs + cgso_w;
+                    point.cgd = cgd + cgdo_w;
+                    point.cgb = cgb + cgbo_l;
+                    point.cds = cds;
+                    point.cdg = cdg;
+                    point.cdd = cdd;
+                    point.inversion_coeff = if record.kind == MosKind::Ekv {
+                        Some(inversion)
+                    } else {
+                        None
+                    };
+                    point.vdsat = vdsat;
+                    point.region = match record.kind {
+                        MosKind::Ekv => MosRegion::classify_ekv(inversion, point.vds, vdsat),
+                        MosKind::Level1 => MosRegion::classify_level1(overdrive, point.vds),
+                    };
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Allocating convenience wrapper around [`Self::extract_mos_op_into`].
+    pub fn extract_mos_op(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+    ) -> Result<Vec<MosOpPoint>, CircuitError> {
+        let mut out = vec![MosOpPoint::default(); self.mos_devices.len()];
+        self.extract_mos_op_into(dc, params, &mut out)?;
+        Ok(out)
+    }
+
+    /// Flat `"M1_gm"`-style dictionary keys, `mos_device_count() * 13` long.
+    pub fn mos_op_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(self.mos_devices.len() * MosOpPoint::FLAT_FIELDS.len());
+        for record in &self.mos_devices {
+            for field in MosOpPoint::FLAT_FIELDS {
+                names.push(format!("{}_{}", record.name, field));
+            }
+        }
+        names
+    }
+
+    /// Writes the flat 13-value row of every MOSFET into `out`.
+    pub fn mos_op_flat_into(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let n_mos = self.mos_devices.len();
+        let stride = MosOpPoint::FLAT_FIELDS.len();
+        if out.len() < n_mos * stride {
+            return Err(CircuitError::Shape(format!(
+                "flat operating-point output needs {} entries, got {}",
+                n_mos * stride,
+                out.len()
+            )));
+        }
+        MOS_OP_POINTS.with(|cell| {
+            let mut points = cell.borrow_mut();
+            if points.len() < n_mos {
+                points.resize_with(n_mos, MosOpPoint::default);
+            }
+            self.extract_mos_op_into(dc, params, &mut points[..n_mos])?;
+            for (r, point) in points[..n_mos].iter().enumerate() {
+                point.write_flat(&mut out[r * stride..(r + 1) * stride]);
+            }
+            Ok(())
+        })
+    }
+
+    /// Allocating convenience wrapper around [`Self::mos_op_flat_into`].
+    pub fn mos_op_flat(&self, dc: &[f64], params: &[f64]) -> Result<Vec<f64>, CircuitError> {
+        let mut out = vec![0.0; self.mos_devices.len() * MosOpPoint::FLAT_FIELDS.len()];
+        self.mos_op_flat_into(dc, params, &mut out)?;
+        Ok(out)
+    }
+
+    /// `{ "M1_gm": ..., "M1_ro": ... }` map for the symbolic MNA / SAG path.
+    pub fn mos_op_dict(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+    ) -> Result<HashMap<String, f64>, CircuitError> {
+        let names = self.mos_op_names();
+        let values = self.mos_op_flat(dc, params)?;
+        Ok(names.into_iter().zip(values).collect())
+    }
+
     /// Number of general symbolic element values compiled into the AC
     /// expression programme.
     pub fn ac_expr_output_count(&self) -> usize {
         self.ac_expr_count
     }
-
     /// Evaluates the general symbolic element values at `n_cases` corner
     /// parameter rows (`out` is case-major).
     pub fn eval_ac_base_exprs_into(

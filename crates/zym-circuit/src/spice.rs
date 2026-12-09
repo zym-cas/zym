@@ -877,6 +877,19 @@ impl<'a> Parser<'a> {
             params: HashMap::new(),
         };
         for (key, value) in split_assignments(&args) {
+            // `LEVEL=EKV` is the symbolic alias of the EKV model level; it is
+            // resolved before expression parsing so the bare word is not
+            // mistaken for a parameter reference.
+            let bare = value
+                .trim()
+                .trim_matches(|c| c == '{' || c == '}' || c == '\'');
+            if key.eq_ignore_ascii_case("level") && bare.eq_ignore_ascii_case("ekv") {
+                model.params.insert(
+                    key,
+                    ExprVal::constant(self.net.arena(), crate::ekv::EKV_LEVEL),
+                );
+                continue;
+            }
             let val = self
                 .build_expr(scope, &value, line.number, None)
                 .map_err(|e| SpiceError::ExprParse {
@@ -2286,6 +2299,12 @@ impl<'a> Parser<'a> {
             }
         }
         let kp = self.model_val_alias(&model, &["kp", "beta"], 0.0);
+        let level = self.model_num_or(&model, "level", 1.0);
+        if (level - crate::ekv::EKV_LEVEL).abs() < 0.5 {
+            return self.elem_ekv_mosfet(
+                scope, line, tokens, &model, pmos, d, g, s, b, i, w, l, mult, w_num, l_num,
+            );
+        }
         let one = self.ast_num(1.0);
         let mult_expr = mult.unwrap_or(one);
         let beta = match (w, l) {
@@ -2430,6 +2449,120 @@ impl<'a> Parser<'a> {
                 })?;
         }
         let _ = m_num;
+        Ok(())
+    }
+
+    /// Four-terminal EKV MOSFET (`LEVEL=44` / `LEVEL=EKV`).
+    ///
+    /// Instance tokens `DVT={..}` and `DBETA={..}` carry Pelgrom mismatch
+    /// offsets (any `.param` expression), and `M=` multiplies the geometry so
+    /// a multi-finger device scales its capacitances exactly like SPICE.
+    #[allow(clippy::too_many_arguments)]
+    fn elem_ekv_mosfet(
+        &mut self,
+        scope: usize,
+        line: usize,
+        tokens: &[String],
+        model: &LocalModel,
+        pmos: bool,
+        d: NodeId,
+        g: NodeId,
+        s: NodeId,
+        b: NodeId,
+        start: usize,
+        w: Option<ExprVal>,
+        l: Option<ExprVal>,
+        mult: Option<ExprVal>,
+        w_num: Option<f64>,
+        l_num: Option<f64>,
+    ) -> Result<(), SpiceError> {
+        let _ = (w_num, l_num);
+        let mut dvt: Option<ExprVal> = None;
+        let mut dbeta: Option<ExprVal> = None;
+        for token in &tokens[start..] {
+            if let Some((key, value)) = token.split_once('=') {
+                match key.to_ascii_lowercase().as_str() {
+                    "dvt" => dvt = Some(self.build_expr(scope, value, line, None)?),
+                    "dbeta" => dbeta = Some(self.build_expr(scope, value, line, None)?),
+                    _ => {}
+                }
+            }
+        }
+        let w = w.unwrap_or_else(|| self.ast_num(1e-4));
+        let l = l.unwrap_or_else(|| self.ast_num(1e-4));
+        let mult = mult.unwrap_or_else(|| self.ast_num(1.0));
+        let w = self.ast_mul(w, mult);
+        let kp = self.model_val_alias(model, &["kp", "beta"], 0.0);
+        // SPICE writes a negative `VTO` for a PMOS; the model takes the
+        // threshold magnitude and applies the polarity itself.
+        let vto = self.ast_abs(self.model_val_alias(model, &["vto", "vth"], 0.0));
+        let n = self.model_val(model, "n", crate::ekv::EKV_DEFAULT_N);
+        let lambda = self.model_val(model, "lambda", 0.0);
+        let gamma = self.model_val(model, "gamma", 0.0);
+        let phi = self.model_val(model, "phi", crate::ekv::EKV_DEFAULT_PHI);
+        let dvt = dvt.unwrap_or_else(|| self.model_val(model, "dvt", 0.0));
+        let dbeta = dbeta.unwrap_or_else(|| self.model_val(model, "dbeta", 0.0));
+        let cox = match model.val("cox") {
+            Some(value) => value,
+            None => {
+                let tox = self.model_num_or(model, "tox", crate::ekv::EKV_DEFAULT_TOX);
+                let tox = if tox > 0.0 {
+                    tox
+                } else {
+                    crate::ekv::EKV_DEFAULT_TOX
+                };
+                self.ast_num(crate::ekv::EPS_OX / tox)
+            }
+        };
+        let cgso = self.model_val(model, "cgso", 0.0);
+        let cgdo = self.model_val(model, "cgdo", 0.0);
+        let cgbo = self.model_val(model, "cgbo", 0.0);
+        let cbd = self.model_val(model, "cbd", 0.0);
+        let cbs = self.model_val(model, "cbs", 0.0);
+        let pb = self.model_val(model, "pb", 0.8);
+        let mj = self.model_val(model, "mj", 0.5);
+        let fc = self.model_val(model, "fc", 0.5);
+        let kf = self.model_val(model, "kf", 0.0);
+        let af = self.model_val(model, "af", 1.0);
+        let ef = self.model_num_or(model, "ef", 1.0);
+        let ut = self.ast_num(self.v_thermal);
+        let mut values = crate::ekv::EkvMosValues::new();
+        values.polarity = if pmos {
+            crate::ekv::MosPolarity::Pmos
+        } else {
+            crate::ekv::MosPolarity::Nmos
+        };
+        values.w = w.into_elem();
+        values.l = l.into_elem();
+        values.kp = kp.into_elem();
+        values.vto = vto.into_elem();
+        values.n = n.into_elem();
+        values.lambda = lambda.into_elem();
+        values.ut = ut.into_elem();
+        values.gamma = gamma.into_elem();
+        values.phi = phi.into_elem();
+        values.dvt = dvt.into_elem();
+        values.dbeta = dbeta.into_elem();
+        values.cox = cox.into_elem();
+        values.cgso = cgso.into_elem();
+        values.cgdo = cgdo.into_elem();
+        values.cgbo = cgbo.into_elem();
+        values.cbd = cbd.into_elem();
+        values.cbs = cbs.into_elem();
+        values.pb = pb.into_elem();
+        values.mj = mj.into_elem();
+        values.fc = fc.into_elem();
+        values.kf = kf.into_elem();
+        values.af = af.into_elem();
+        values.ef = ef;
+        let device = self
+            .net
+            .add_ekv_mos_values(d, g, s, b, &values)
+            .map_err(|e| SpiceError::Syntax {
+                line,
+                message: e.to_string(),
+            })?;
+        self.net.set_mos_name(device, &tokens[0]);
         Ok(())
     }
 

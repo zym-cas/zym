@@ -1448,6 +1448,7 @@ impl NonlinearTransientPlan {
         let mut charge_rev_index: Vec<u32> = Vec::with_capacity(charge_deriv_outs.len());
         let mut charge_out_to_rev: std::collections::HashMap<u32, u32> =
             std::collections::HashMap::new();
+        #[allow(unused_mut)]
         let mut charge_of_out: std::collections::HashMap<u32, u32> =
             std::collections::HashMap::new();
         for (q, &out_idx) in charge_deriv_outs.iter().enumerate() {
@@ -1604,12 +1605,33 @@ impl NonlinearTransientPlan {
                 slot: slot(row, col)?,
                 sign,
             });
-            rev_qx_rhs.push(crate::charge_kernels::QxKernel {
-                charge: charge_of_out[&out_idx],
-                row,
-                out_idx: rev,
-                sign,
-            });
+        }
+        // Reverse-pass history scatter `Q_x^T s`. The cotangent of
+        // `a_k Q(x_{n-k})` is the *gradient* of `Q` times the charge
+        // co-state, so each port derivative is scattered to the row of its
+        // own terminal (`+` at `cp`, `-` at `cn`). Using the Jacobian rows
+        // (`out_p`/`out_n`) instead would fold every port into the output
+        // rows and cancel multi-terminal (transcapacitance) contributions.
+        {
+            let mut cursor = 0usize;
+            for (qi, charge) in netlist.charges().iter().enumerate() {
+                for &(cp, cn) in charge.ports.iter() {
+                    let out_idx = charge_deriv_outs[cursor];
+                    cursor += 1;
+                    let rev = charge_out_to_rev[&out_idx];
+                    for &(node, sign) in &[(cp, 1.0f64), (cn, -1.0f64)] {
+                        let Some(row) = netlist.net().node_unknown(node).map(|u| u as u32) else {
+                            continue;
+                        };
+                        rev_qx_rhs.push(crate::charge_kernels::QxKernel {
+                            charge: qi as u32,
+                            row,
+                            out_idx: rev,
+                            sign,
+                        });
+                    }
+                }
+            }
         }
 
         // ------------------------------------------------------------------

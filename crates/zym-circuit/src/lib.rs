@@ -34,6 +34,7 @@ mod charge_kernels;
 pub mod dc_ac_adjoint;
 pub mod dc_nonlinear;
 mod dc_simd;
+pub mod ekv;
 mod freq_contract;
 pub mod hb;
 pub mod hb_fft;
@@ -138,6 +139,11 @@ pub use dc_ac_adjoint::{BodeLossKind, CoupledDcAcAdjointPlan};
 pub use dc_nonlinear::{
     DcAcCornersResult, DcBatchResult, DcSolveConfig, NoiseSourceSpec, NonlinearAcTemplate,
     NonlinearCharge, NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
+};
+pub use ekv::{
+    exact_softplus, softplus_f64, EkvMosParams, EkvMosValues, MosDeviceRecord, MosKind, MosOpPoint,
+    MosPolarity, MosRegion, EKV_DEFAULT_N, EKV_DEFAULT_PHI, EKV_DEFAULT_TOX, EKV_DEFAULT_UT,
+    EKV_LEVEL, EPS_OX,
 };
 pub use hb::{
     harmonic_dbm, harmonic_mag_phase, thd, HarmonicBalancePlan, HbBatchResult, HbConfig,
