@@ -70,11 +70,34 @@ fn warm_until_zero(mut run: impl FnMut() -> usize) -> usize {
     run()
 }
 
+/// A diode with a flicker source that is *active* (`KF > 0`, `AF != 1`) and a
+/// general `1/f^EF` bucket (`EF = 0.85`), which is a separate kernel path from
+/// the `ef == 1.0` one.
+const DECK_EF_NONUNIT: &str = "\
+* noise zero alloc (general 1/f^EF bucket)
+.param rc=1k is=1e-14
+V1 in 0 dc 0.7 ac 1
+R1 in d {rc}
+D1 d 0 DM
+.model DM D(IS={is} N=1 RS=0 CJO=1p KF=1e-16 AF=1.2 EF=0.85)
+.noise v(d) V1 dec 8 1 1meg
+.end
+";
+
 #[test]
 fn noise_forward_and_vjp_allocate_nothing() {
+    noise_paths_allocate_nothing(DECK);
+}
+
+#[test]
+fn noise_forward_and_vjp_allocate_nothing_general_flicker() {
+    noise_paths_allocate_nothing(DECK_EF_NONUNIT);
+}
+
+fn noise_paths_allocate_nothing(deck: &'static str) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let circuit = parse_spice(
-        DECK,
+        deck,
         &SpiceParseConfig {
             symbolic_params: vec!["rc".into(), "is".into()],
             temp_k: 300.15,

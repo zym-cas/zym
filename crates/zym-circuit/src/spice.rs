@@ -2525,6 +2525,26 @@ impl<'a> Parser<'a> {
         let kf = self.model_val(model, "kf", 0.0);
         let af = self.model_val(model, "af", 1.0);
         let ef = self.model_num_or(model, "ef", 1.0);
+        // Optional smooth short-channel extensions. Accepted spellings:
+        // `DIBL`; `THETA`; `LAMBDA_CLM` (BSIM4 spelling `PCLM` also accepted);
+        // `VCLM` (or `V_CLM`); `NTNOI`. All are numeric literals or promoted
+        // `.param` expressions, and all default to the bypass value.
+        let dibl = self.model_val(model, "dibl", crate::ekv::EKV_DIBL_DEFAULT);
+        let theta = self.model_val(model, "theta", crate::ekv::EKV_THETA_DEFAULT);
+        let lambda_clm = self.model_val_alias(
+            model,
+            &["lambda_clm", "pclm"],
+            crate::ekv::EKV_LAMBDA_CLM_DEFAULT,
+        );
+        let v_clm = self.model_val_alias(model, &["vclm", "v_clm"], crate::ekv::EKV_V_CLM_DEFAULT);
+        let ntnoi = self.model_val(model, "ntnoi", crate::ekv::EKV_NTNOI_DEFAULT);
+        // EKV 2.6/3.0 core short-channel parameters. `N0` is the baseline
+        // subthreshold slope, `UCRIT` the critical lateral field (V/m), `DL` /
+        // `DLC` the DC / intrinsic-capacitance channel-length reductions (m).
+        let n0 = self.model_val(model, "n0", crate::ekv::EKV_N0_DEFAULT);
+        let ucrit = self.model_val(model, "ucrit", crate::ekv::EKV_UCRIT_DEFAULT);
+        let dl = self.model_val(model, "dl", crate::ekv::EKV_DL_DEFAULT);
+        let dlc = self.model_val(model, "dlc", crate::ekv::EKV_DLC_DEFAULT);
         let ut = self.ast_num(self.v_thermal);
         let mut values = crate::ekv::EkvMosValues::new();
         values.polarity = if pmos {
@@ -2555,6 +2575,15 @@ impl<'a> Parser<'a> {
         values.kf = kf.into_elem();
         values.af = af.into_elem();
         values.ef = ef;
+        values.dibl = dibl.into_elem();
+        values.theta = theta.into_elem();
+        values.lambda_clm = lambda_clm.into_elem();
+        values.v_clm = v_clm.into_elem();
+        values.ntnoi = ntnoi.into_elem();
+        values.n0 = n0.into_elem();
+        values.ucrit = ucrit.into_elem();
+        values.dl = dl.into_elem();
+        values.dlc = dlc.into_elem();
         let device = self
             .net
             .add_ekv_mos_values(d, g, s, b, &values)

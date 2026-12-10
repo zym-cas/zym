@@ -106,6 +106,47 @@ const PINCH_EPS_SQ: f64 = 1e-6;
 /// range (`n_eff < 2` for every valid bias).
 const N_EFF_MAX: f64 = 20.0;
 
+// ---- smooth short-channel extension defaults ------------------------------
+//
+// These are the *bypass* values: with all five at their default the compiled
+// expression graph is bit-identical to the pre-C12d model.
+
+/// `DIBL` default (`V/V`).
+pub const EKV_DIBL_DEFAULT: f64 = 0.0;
+/// `THETA` default (`1/V`).
+pub const EKV_THETA_DEFAULT: f64 = 0.0;
+/// `LAMBDA_CLM` default (dimensionless).
+pub const EKV_LAMBDA_CLM_DEFAULT: f64 = 0.0;
+/// `V_CLM` default (`V`).
+pub const EKV_V_CLM_DEFAULT: f64 = 0.5;
+/// `NTNOI` default (dimensionless).
+pub const EKV_NTNOI_DEFAULT: f64 = 1.0;
+/// Smoothing constant `d^2` of the symbolic `V_CLM` guard (`V^2`).
+const V_CLM_EPS_SQ: f64 = 1e-6;
+
+// ---- EKV 2.6/3.0 core short-channel defaults -----------------------------
+//
+// The *bypass* values: with all four at their default the compiled expression
+// graph is bit-identical to the C12d model.
+
+/// Baseline subthreshold slope `n0` (dimensionless).
+pub const EKV_N0_DEFAULT: f64 = 1.0;
+/// Critical lateral field `U_crit` (`V/m`); `0` disables velocity saturation.
+pub const EKV_UCRIT_DEFAULT: f64 = 0.0;
+/// DC electrical channel-length reduction `dL` (m); `0` disables it.
+pub const EKV_DL_DEFAULT: f64 = 0.0;
+/// Intrinsic-capacitance channel-length reduction `dL_C` (m); `0` disables it.
+pub const EKV_DLC_DEFAULT: f64 = 0.0;
+
+/// Relative smoothing of the normalized charge difference (`1e-5 (q_f + q_r)`).
+const VS_EPS_Q_REL: f64 = 1e-5;
+/// Absolute floor of that smoothing, so deep weak inversion stays finite.
+const VS_EPS_Q_FLOOR: f64 = 1e-30;
+/// `d^2` of the smooth channel-length reduction (`m^2`).
+const DL_EPS_SQ: f64 = 1e-18;
+/// Floor added to a reduced channel length (m), so a divisor never vanishes.
+const L_EFF_FLOOR: f64 = 1e-9;
+
 /// Network polarity of a MOSFET.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MosPolarity {
@@ -290,6 +331,64 @@ pub struct EkvMosParams {
     pub af: ExprId,
     /// Flicker noise frequency exponent.
     pub ef: f64,
+
+    // ---- optional smooth short-channel extensions -----------------------
+    //
+    // Every one of these is compile-time bypassed at its default, so a card
+    // without short-channel data emits the exact pre-C12d expression graph.
+    /// Drain-induced barrier lowering (`V/V`, default `0`). Lowers the
+    /// threshold by `DIBL * |V_ds|` inside the pinch-off voltage only; the
+    /// linear depletion term of `Q_G` keeps the static threshold so weak
+    /// inversion `C_gd` stays exactly zero.
+    pub dibl: ExprId,
+    /// Symmetric vertical-field mobility degradation / velocity saturation
+    /// (`1/V`, default `0`). `f_mob = 1 / (1 + THETA * n_eff * U_T *
+    /// (sp(V_f) + sp(V_r)))`, which is strictly positive and exactly
+    /// `D <-> S` symmetric.
+    pub theta: ExprId,
+    /// Concave logarithmic channel-length modulation amplitude
+    /// (dimensionless, default `0`). Adds
+    /// `LAMBDA_CLM * ln(1 + |V_ds| / sqrt(V_CLM^2 + 1e-6))` on top of the
+    /// linear `LAMBDA` term, giving a strictly positive `g_ds` that flattens
+    /// with drain bias the way `PCLM` does.
+    pub lambda_clm: ExprId,
+    /// Curvature knee for [`Self::lambda_clm`] (`V`, default `0.5`). Only
+    /// consulted when `LAMBDA_CLM != 0`; a positive numeric constant is used
+    /// directly, anything else is guarded as `sqrt(V_CLM^2 + 1e-6)`.
+    pub v_clm: ExprId,
+    /// Short-channel thermal-noise excess multiplier (dimensionless,
+    /// default `1`). Scales `S_id,th = NTNOI * 4 k T (I_S / U_T) q_I`; the
+    /// default reproduces the textbook shot / `8/3 n k T g_m` / `4 k T g_ds0`
+    /// limits bit-for-bit.
+    pub ntnoi: ExprId,
+
+    // ---- EKV 2.6/3.0 core short-channel physics -------------------------
+    //
+    // All four are compile-time bypassed at their default, so a card without
+    // core short-channel data emits the exact C12d expression graph.
+    /// Baseline subthreshold slope (dimensionless, default `1`). Replaces the
+    /// hardcoded `1` of `n_eff = 1 + gamma / (2 sqrt(V_P + PHI))`, decoupling
+    /// the weak-inversion slope from the body-effect factor. Ignored by the
+    /// `gamma == 0` simplified form, which keeps using `n`.
+    pub n0: ExprId,
+    /// Critical lateral field (`V/m`, default `0` = disabled). Selects the
+    /// charge-based EKV 3.0 velocity-saturation current
+    /// `i_vs = dq (q_f + q_r + 1) lscale / (lscale + 2 U_T u_abs)` with
+    /// `u_abs` the smooth `|dq|`, `lscale = sqrt(U_crit^2 + 1) L_eff` and
+    /// `lambda_c = 2 U_T / lscale`. The charge clamp is the single-level
+    /// rational `rho_q = lscale / (lscale + 2 U_T u_abs)` (Batch C12f-fix
+    /// removed the nested radical that made its Hessian explode), and the same
+    /// `u_sat` gates channel-length modulation above the velocity-saturated
+    /// `V_dsat`.
+    pub ucrit: ExprId,
+    /// DC electrical channel-length reduction (m, default `0` = disabled):
+    /// `L_eff = smooth_pos(L - dL, 1e-18) + 1e-9`, used by `beta` and the
+    /// velocity-saturation `lambda_c`.
+    pub dl: ExprId,
+    /// Intrinsic-capacitance channel-length reduction (m, default `0` =
+    /// disabled): `L_eff,C` replaces `L` in `C_ox W L` (Ward-Dutton charges and
+    /// the flicker normalizer). Extrinsic `CGSO * W` / `CGDO * W` never see it.
+    pub dlc: ExprId,
 }
 
 impl EkvMosParams {
@@ -324,6 +423,18 @@ impl EkvMosParams {
             kf: zero,
             af: ExprId::ONE,
             ef: 1.0,
+            // Short-channel extensions off. `v_clm` is irrelevant while
+            // `lambda_clm == 0`; the value-level default (0.5 V) lives in
+            // `EkvMosValues::new`, which has no arena requirement.
+            dibl: zero,
+            theta: zero,
+            lambda_clm: zero,
+            v_clm: ExprId::ONE,
+            ntnoi: ExprId::ONE,
+            n0: ExprId::ONE,
+            ucrit: zero,
+            dl: zero,
+            dlc: zero,
         }
     }
 }
@@ -360,6 +471,26 @@ pub struct EkvMosValues {
     pub kf: ElemValue,
     pub af: ElemValue,
     pub ef: f64,
+    /// Drain-induced barrier lowering (`V/V`, default `0`).
+    pub dibl: ElemValue,
+    /// Symmetric mobility degradation / velocity saturation (`1/V`, default `0`).
+    pub theta: ElemValue,
+    /// Concave logarithmic channel-length modulation amplitude (default `0`).
+    pub lambda_clm: ElemValue,
+    /// CLM curvature knee (`V`, default `0.5`).
+    pub v_clm: ElemValue,
+    /// Short-channel thermal-noise excess multiplier (default `1`).
+    pub ntnoi: ElemValue,
+
+    // ---- EKV 2.6/3.0 core short-channel physics -------------------------
+    /// Baseline subthreshold slope (default `1`).
+    pub n0: ElemValue,
+    /// Critical lateral field (`V/m`, default `0` = off).
+    pub ucrit: ElemValue,
+    /// DC channel-length reduction (m, default `0` = off).
+    pub dl: ElemValue,
+    /// Intrinsic-capacitance channel-length reduction (m, default `0` = off).
+    pub dlc: ElemValue,
 }
 
 impl Default for EkvMosValues {
@@ -398,6 +529,15 @@ impl EkvMosValues {
             kf: ElemValue::Numeric(0.0),
             af: ElemValue::Numeric(1.0),
             ef: 1.0,
+            dibl: ElemValue::Numeric(EKV_DIBL_DEFAULT),
+            theta: ElemValue::Numeric(EKV_THETA_DEFAULT),
+            lambda_clm: ElemValue::Numeric(EKV_LAMBDA_CLM_DEFAULT),
+            v_clm: ElemValue::Numeric(EKV_V_CLM_DEFAULT),
+            ntnoi: ElemValue::Numeric(EKV_NTNOI_DEFAULT),
+            n0: ElemValue::Numeric(EKV_N0_DEFAULT),
+            ucrit: ElemValue::Numeric(EKV_UCRIT_DEFAULT),
+            dl: ElemValue::Numeric(EKV_DL_DEFAULT),
+            dlc: ElemValue::Numeric(EKV_DLC_DEFAULT),
         }
     }
 
@@ -768,6 +908,15 @@ impl NonlinearNetlist {
             kf: intern!(kf),
             af: intern!(af),
             ef: values.ef,
+            dibl: intern!(dibl),
+            theta: intern!(theta),
+            lambda_clm: intern!(lambda_clm),
+            v_clm: intern!(v_clm),
+            ntnoi: intern!(ntnoi),
+            n0: intern!(n0),
+            ucrit: intern!(ucrit),
+            dl: intern!(dl),
+            dlc: intern!(dlc),
         })
     }
 
@@ -824,10 +973,31 @@ impl NonlinearNetlist {
         let two_ut = self.mul(self.const_id(2.0), p.ut);
 
         // ---- geometry, process and mismatch -----------------------------
-        let wl = self.div(p.w, p.l);
+        // Electrical channel lengths. `DL`/`DLC` are compile-time bypassed:
+        // at their default the model uses `L` directly, so the expression
+        // graph is bit-identical to C12d.
+        let l_eff = if self.const_expr(p.dl) == Some(0.0) {
+            p.l
+        } else {
+            self.add(
+                self.smooth_pos_expr(self.sub(p.l, p.dl), DL_EPS_SQ),
+                self.const_id(L_EFF_FLOOR),
+            )
+        };
+        let l_eff_c = if self.const_expr(p.dlc) == Some(0.0) {
+            p.l
+        } else {
+            self.add(
+                self.smooth_pos_expr(self.sub(p.l, p.dlc), DL_EPS_SQ),
+                self.const_id(L_EFF_FLOOR),
+            )
+        };
+        let wl = self.div(p.w, l_eff);
         let beta = self.mul(self.mul(p.kp, wl), self.add(one, p.dbeta));
         let vt0 = self.add(p.vto, p.dvt);
-        let cox_total = self.mul(self.mul(p.cox, p.w), p.l);
+        // Intrinsic gate capacitance uses the *capacitance* length; the
+        // extrinsic overlaps below stay `CGSO * W` / `CGDO * W`.
+        let cox_total = self.mul(self.mul(p.cox, p.w), l_eff_c);
 
         // ---- pinch-off voltage and effective slope factor -----------------
         // `gamma == 0` is a compile-time decision: the fast simplified form
@@ -839,12 +1009,34 @@ impl NonlinearNetlist {
         let vdb = self.port_expr(2);
         let svgb = self.sub(self.mul(sgn, vgb), vt0);
         let vds = self.sub(vdb, vsb);
+        // `sqrt(V_ds^2 + d^2) - d >= 0`: strictly even in `V_ds`, zero with
+        // zero derivative at `V_ds = 0`. Shared by DIBL, both CLM terms and
+        // (unchanged) the linear CLM knee, so hoisting it costs nothing.
+        let vds_abs = self.sub(
+            self.smooth_abs_expr(vds, VDS_KNEE_SQ),
+            self.const_id(VDS_KNEE_SQ.sqrt()),
+        );
+        // `VT,eff = VT,stat - DIBL * |V_ds|`. Only the pinch-off sees it; the
+        // linear depletion term of `Q_G` keeps `svgb` (the static threshold),
+        // which is what keeps weak-inversion `C_gd` exactly zero while
+        // `q_I / q_D / q_S` inherit the DIBL response and `Q_G + Q_D + Q_S +
+        // Q_B == 0` still holds structurally.
+        //
+        // Sign: `VT,eff = VT,stat - DIBL * |V_ds|` lowers the threshold as the
+        // drain rises, so `sgn*V_gb - VT,eff = svgb + DIBL * |V_ds|`. Getting
+        // this backwards makes sub-threshold current *fall* with drain bias and
+        // drives `g_ds` negative — the `g_ds > 0` invariant test catches it.
+        let svgb_pinch = if self.const_expr(p.dibl) == Some(0.0) {
+            svgb
+        } else {
+            self.add(svgb, self.mul(p.dibl, vds_abs))
+        };
         let (vpinch, n_eff) = if gamma_is_zero {
-            (self.div(svgb, p.n), p.n)
+            (self.div(svgb_pinch, p.n), p.n)
         } else {
             let phi_pos = self.smooth_abs_expr(p.phi, 0.0);
             let vg_prime = self.add(
-                svgb,
+                svgb_pinch,
                 self.add(p.phi, self.mul(p.gamma, self.sqrt_expr(phi_pos))),
             );
             let vg_pos = self.smooth_pos_expr(vg_prime, PINCH_EPS_SQ);
@@ -856,11 +1048,22 @@ impl NonlinearNetlist {
             );
             let vp = self.sub(self.sub(vg_prime, p.phi), body);
             let vp_phi = self.add(vp, p.phi);
-            let denom = self.sqrt_expr(self.mul(
-                self.const_id(0.5),
-                self.add(vp_phi, self.smooth_pos_expr(vp_phi, PINCH_EPS_SQ)),
-            ));
-            let raw = self.add(one, self.div(self.mul(self.const_id(0.5), p.gamma), denom));
+            // `sqrt(max(V_P + PHI, 0))`. `smooth_pos_expr(x, eps^2)` already *is*
+            // `0.5 * (x + sqrt(x^2 + eps^2))`, i.e. the smooth positive part, so
+            // writing `0.5 * (x + smooth_pos(x))` applies the formula twice: for
+            // `V_P + PHI < 0` it evaluates to `0.5 * x`, which is negative, and
+            // the square root goes imaginary. `V_P + PHI` is negative for any
+            // device biased below threshold, i.e. in every switching transient,
+            // so that mix-up turns the whole waveform into NaN.
+            let denom = self.sqrt_expr(self.smooth_pos_expr(vp_phi, PINCH_EPS_SQ));
+            // `n_eff = n0 + gamma / (2 sqrt(V_P + PHI))`. `n0` defaults to the
+            // literal one, so the pre-C12f expression graph is unchanged.
+            let n0 = if self.const_expr(p.n0) == Some(1.0) {
+                one
+            } else {
+                p.n0
+            };
+            let raw = self.add(n0, self.div(self.mul(self.const_id(0.5), p.gamma), denom));
             (vp, self.smooth_min(raw, self.const_id(N_EFF_MAX), 1e-3))
         };
 
@@ -873,28 +1076,187 @@ impl NonlinearNetlist {
         let spr = exact_softplus(self.arena(), vr);
         let ifwd = self.mul(spf, spf);
         let irev = self.mul(spr, spr);
-        let clm = self.add(
-            one,
-            self.mul(
-                p.lambda,
-                self.sub(
-                    self.smooth_abs_expr(vds, VDS_KNEE_SQ),
-                    self.const_id(VDS_KNEE_SQ.sqrt()),
-                ),
-            ),
-        );
-        let current = self.mul(self.mul(self.mul(sgn, ispec), self.sub(ifwd, irev)), clm);
+
+        // ---- EKV 2.6/3.0 velocity saturation (charge based) ---------------
+        //
+        // `q_f = sqrt(i_f + 1/4) - 1/2` and `q_r` likewise are the normalized
+        // inversion charges at the source and drain; `x_f`/`x_r` are their
+        // `q + 1/2` forms, reused by the Ward-Dutton charges below.
+        let quarter = self.const_id(0.25);
+        let half = self.const_id(0.5);
+        let xf = self.sqrt_expr(self.add(quarter, ifwd));
+        let xr = self.sqrt_expr(self.add(quarter, irev));
+        let has_ucrit = self.const_expr(p.ucrit) != Some(0.0);
+        // Returns `(i_ds, x_f, x_r, v_dsat, v_clm_input)`.
+        let (i_ds, xf_c, xr_c, vdsat, vds_clm) = if has_ucrit {
+            let qf = self.sub(xf, half);
+            let qr = self.sub(xr, half);
+            // Scale-invariant smooth charge difference: exactly zero at
+            // `V_ds = 0` (sqrt(e^2) - e == 0 in IEEE) and C-infinity in deep
+            // weak inversion, where `q ~ 1e-12`.
+            let dq = self.sub(qf, qr);
+            let eps_q = self.add(
+                self.mul(self.const_id(VS_EPS_Q_REL), self.add(qf, qr)),
+                self.const_id(VS_EPS_Q_FLOOR),
+            );
+            let u_abs = self.sub(
+                self.sqrt_expr(self.add(self.mul(dq, dq), self.mul(eps_q, eps_q))),
+                eps_q,
+            );
+            let q_max = self.mul(half, self.add(self.add(qf, qr), u_abs));
+            // `U_crit,safe = sqrt(U_crit^2 + 1)`: a positive numeric constant
+            // folds to a literal, anything else is guarded symbolically.
+            let u_safe = match self.const_expr(p.ucrit) {
+                Some(c) if c > 0.0 => self.const_id((c * c + 1.0).sqrt()),
+                _ => self.sqrt_expr(self.add(self.mul(p.ucrit, p.ucrit), one)),
+            };
+            // `lambda_c = 2 U_T / lscale` with `lscale = U_crit,safe L_eff`.
+            // Everything below touches it only through the *linear* denominator
+            // `den = lscale + 2 U_T u_abs`:
+            //
+            //   i_vs  = dq (2 q_max + 1 - u_abs) lscale / den
+            //   1 - rho_q = 2 U_T u_abs / den
+            //
+            // i.e. the EKV 3.0 velocity-saturation current with the charge
+            // clamp *flattened*: `rho_q = lscale / den` is a smooth excess with
+            // no radical of its own. The whole block therefore contains exactly
+            // one `sqrt` -- the `u_abs` the charge difference already needs --
+            // instead of a radical inside a radical. That is what keeps
+            // `ucrit`'s symbolic Hessian small enough to compile a 13-variable
+            // op-amp in seconds (Batch C12f-fix: 13 s -> < 1 s per device).
+            let lscale = self.mul(u_safe, l_eff);
+            let den = self.add(lscale, self.mul(two_ut, u_abs));
+            // `2 q_max + 1 - u_abs` is *exactly* `q_f + q_r + 1` (because
+            // `2 q_max = q_f + q_r + u_abs`), so the numerator never needs
+            // `q_max` and `u_abs` only survives in the denominator (and in
+            // `u_sat` below). Fewer distinct large subexpressions in the
+            // numerator is what keeps the second-order Hessian small.
+            //
+            // At `V_ds = 0` (`dq = u_abs = 0`) the current is exactly zero and
+            // its derivative is the un-degraded linear conductance; in forward
+            // saturation (`q_r -> 0`, `dq = u_abs = q_max = q_f`) it reduces to
+            // `q_f / (1 + lambda_c q_f)`, the EKV 3.0 limit. Numerator and
+            // denominator both rise as `V_ds` rises, so `g_ds > 0` everywhere
+            // and the reverse branch is an exact mirror.
+            let i_num = self.mul(self.mul(dq, self.add(self.add(qf, qr), one)), lscale);
+            let i_vs = self.div(i_num, den);
+            // Velocity-saturated Ward-Dutton charges: `rho_q` is the smooth
+            // saturation excess, `1` at `V_ds = 0` (so the charges reduce to
+            // `q_f`/`q_r`) and towards `0` in hard saturation, where the
+            // drain-side inversion charge collapses. The terminal charges are
+            // still built from one consistent `(x_f, x_r)` pair, so
+            // `Q_G + Q_D + Q_S + Q_B == 0` holds structurally rather than by
+            // cancellation.
+            let one_minus_rho = self.div(self.mul(two_ut, u_abs), den);
+            let qf_eff = self.add(
+                qf,
+                self.mul(self.mul(half, self.sub(u_abs, dq)), one_minus_rho),
+            );
+            let qr_eff = self.add(
+                qr,
+                self.mul(self.mul(half, self.add(u_abs, dq)), one_minus_rho),
+            );
+            // Velocity-saturated pinch-off: `2 U_T u_sat + 4 U_T` with
+            // `u_sat = q_max / (1 + lambda_c (1 + q_max))`, one division and no
+            // radical.
+            let num_s = self.mul(q_max, lscale);
+            let den_s = self.add(lscale, self.mul(two_ut, self.add(one, q_max)));
+            let u_sat = self.div(num_s, den_s);
+            let vdsat = self.add(
+                self.mul(two_ut, u_sat),
+                self.mul(self.const_id(2.0), two_ut),
+            );
+            // Channel-length modulation is evaluated on the *excess* over
+            // `V_dsat` only. `v_clm_in(0) == 0` identically (the two smooth
+            // positive parts cancel) and it stays ~0 through the linear region,
+            // so the CLM term no longer has to trade linear-region accuracy
+            // against the saturation slope.
+            let eps_sq = self.mul(two_ut, two_ut);
+            let above = self.smooth_pos_sq(self.sub(vds_abs, vdsat), eps_sq);
+            let below = self.smooth_pos_sq(self.mul(self.const_id(-1.0), vdsat), eps_sq);
+            let v_clm_in = self.sub(above, below);
+            (
+                i_vs,
+                self.add(qf_eff, half),
+                self.add(qr_eff, half),
+                vdsat,
+                v_clm_in,
+            )
+        } else {
+            let vdsat = self.mul(
+                self.mul(two_ut, n_eff),
+                self.sqrt_expr(self.add(ifwd, quarter)),
+            );
+            (self.sub(ifwd, irev), xf, xr, vdsat, vds_abs)
+        };
+
+        // Linear CLM. `lambda == 0` collapses to the constant `1`, exactly as
+        // before C12d.
+        let mut clm = self.add(one, self.mul(p.lambda, vds_clm));
+        // Concave logarithmic CLM on top: `LAMBDA_CLM * ln(1 + |V_ds| / V_CLM)`.
+        // Strictly increasing in `|V_ds|` with a vanishing slope, so it adds a
+        // strictly positive `g_ds` that flattens with drain bias like `PCLM`.
+        if self.const_expr(p.lambda_clm) != Some(0.0) {
+            // `V_CLM_safe`: a positive numeric constant is used directly, as
+            // specified; anything else is guarded so the denominator never
+            // reaches zero.
+            let numeric = self.const_expr(p.v_clm);
+            let ratio = match numeric {
+                Some(c) if c > 0.0 => self.div(vds_clm, p.v_clm),
+                other => {
+                    let (safe, safe_sq) = match other {
+                        Some(c) => (
+                            self.const_id((c * c + V_CLM_EPS_SQ).sqrt()),
+                            self.const_id(c * c + V_CLM_EPS_SQ),
+                        ),
+                        None => (
+                            self.sqrt_expr(
+                                self.add(self.mul(p.v_clm, p.v_clm), self.const_id(V_CLM_EPS_SQ)),
+                            ),
+                            self.add(self.mul(p.v_clm, p.v_clm), self.const_id(V_CLM_EPS_SQ)),
+                        ),
+                    };
+                    // `|V_ds| / V_CLM_safe` rationalised as
+                    // `|V_ds| * V_CLM_safe / (V_CLM^2 + eps)`. The identity is
+                    // exact (the denominator *is* `V_CLM_safe^2`). Canonicity no
+                    // longer needs it -- Batch C12e fixed the `mul` splice that
+                    // rejected a `pow(Mul(..))` factor, and
+                    // `c12d_lambda_clm_vclm_shape_and_direct_division` pins the
+                    // direct form as canonical -- but keeping the square root
+                    // multiplicative leaves one fewer reciprocal in every second
+                    // derivative that the coupled-AC and noise Hessians build.
+                    self.div(self.mul(vds_clm, safe), safe_sq)
+                }
+            };
+            let arg = self.add(one, ratio);
+            clm = self.add(clm, self.mul(p.lambda_clm, self.fun(FunKind::Log, arg)));
+        }
+        // Symmetric mobility degradation / velocity saturation. Reuses the
+        // softplus values already computed for the forward and reverse
+        // inversion levels, so no extra `exp` / `ln` is emitted at all.
+        //
+        // `V_mob = n_eff U_T (sp(V_f) + sp(V_r))` is even in `V_ds`, so
+        // `f_mob` is exactly `D <-> S` symmetric; it tends to `1` in weak
+        // inversion and reduces to `1 / (1 + THETA (V_gs - V_T))` in strong
+        // inversion. Because `V_mob` *decreases* as `V_ds` grows, `f_mob`
+        // increases, which is a strictly positive `g_ds` contribution.
+        let mut current = self.mul(self.mul(self.mul(sgn, ispec), i_ds), clm);
+        if self.const_expr(p.theta) != Some(0.0) {
+            let v_mob = self.mul(self.mul(n_eff, p.ut), self.add(spf, spr));
+            let f_mob = self.div(one, self.add(one, self.mul(p.theta, v_mob)));
+            current = self.mul(current, f_mob);
+        }
         let ports = [(g, b), (s, b), (d, b)];
         let device = self.add_nonlinear_current(d, s, &ports, current);
 
         // ---- normalized inversion charge (shared with the noise law) ------
-        let quarter = self.const_id(0.25);
-        let xf = self.sqrt_expr(self.add(quarter, ifwd));
-        let xr = self.sqrt_expr(self.add(quarter, irev));
-        let sx = self.add(xf, xr);
-        let xf2 = self.mul(xf, xf);
-        let xr2 = self.mul(xr, xr);
-        let xfxr = self.mul(xf, xr);
+        // Uses the velocity-saturated `x_f`/`x_r` when `UCRIT > 0`, so the
+        // normalized charge, the Ward-Dutton polynomials and the thermal-noise
+        // law all see the same charge distribution.
+        let sx = self.add(xf_c, xr_c);
+        let xf2 = self.mul(xf_c, xf_c);
+        let xr2 = self.mul(xr_c, xr_c);
+        let xfxr = self.mul(xf_c, xr_c);
         let q_i = self.sub(
             self.mul(
                 self.const_id(2.0 / 3.0),
@@ -909,10 +1271,10 @@ impl NonlinearNetlist {
         let has_charge = self.const_expr(p.cox) != Some(0.0);
         if has_charge {
             let sx2 = self.mul(sx, sx);
-            let xf3 = self.mul(xf2, xf);
-            let xr3 = self.mul(xr2, xr);
-            let xf2xr = self.mul(xf2, xr);
-            let xfxr2 = self.mul(xfxr, xr);
+            let xf3 = self.mul(xf2, xf_c);
+            let xr3 = self.mul(xr2, xr_c);
+            let xf2xr = self.mul(xf2, xr_c);
+            let xfxr2 = self.mul(xfxr, xr_c);
             let num_d = self.add(
                 self.add(
                     self.add(
@@ -998,6 +1360,14 @@ impl NonlinearNetlist {
             self.mul(self.const_id(4.0 * kt), self.div(ispec, p.ut)),
             q_i,
         );
+        // Short-channel thermal-noise excess. `NTNOI == 1` keeps the exact
+        // textbook expression graph (and therefore the exact shot /
+        // `8/3 n k T g_m` / `4 k T g_ds0` limits).
+        let thermal = if self.const_expr(p.ntnoi) == Some(EKV_NTNOI_DEFAULT) {
+            thermal
+        } else {
+            self.mul(p.ntnoi, thermal)
+        };
         let flicker = if self.const_expr(p.kf) != Some(0.0) {
             let abs_id = self.smooth_abs_expr(current, 1e-30);
             // `COX W L` is the EKV/SPICE flicker normalizer; with the charge
@@ -1012,10 +1382,7 @@ impl NonlinearNetlist {
         self.add_noise_source(d, s, &ports, thermal, flicker, p.ef, &noise_name);
 
         // ---- operating-point metadata -------------------------------------
-        let vdsat = self.mul(
-            self.mul(two_ut, n_eff),
-            self.sqrt_expr(self.add(ifwd, quarter)),
-        );
+        // `vdsat` carries the velocity-saturated pinch-off when `UCRIT > 0`.
         self.push_mos_record(MosDeviceRecord {
             name: format!("m{device}"),
             kind: MosKind::Ekv,

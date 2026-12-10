@@ -1405,7 +1405,7 @@ pub(crate) fn solve_forward_block(
 
 /// W-wide `onoise` / `inoise` / `|H|` output kernel.
 pub(crate) fn noise_output_block(
-    kernel: Kernel,
+    mut kernel: Kernel,
     onoise: &[f64],
     h_re: &[f64],
     h_im: &[f64],
@@ -1413,6 +1413,14 @@ pub(crate) fn noise_output_block(
     out_inoise: &mut [f64],
     out_gain: &mut [f64],
 ) {
+    // A *tail* tile (fewer frequencies left than lanes) cannot use the ISA
+    // kernels: they are `W`-wide, they load and store a whole register per
+    // row, and they reduce over every lane. With `cols < W` the 8-wide
+    // `storeu` writes past the caller's `cols`-wide slice and the dead lanes
+    // are folded in. Demote to the portable path.
+    if kernel.width() != out_onoise.len() {
+        kernel = Kernel::Scalar;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match kernel {
@@ -1429,7 +1437,10 @@ pub(crate) fn noise_output_block(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernel;
-    let w = onoise.len();
+    // The `h`/`onoise` staging arrays are always `W` long (a fixed-size tile
+    // buffer), but the outputs are `cols` long: size the loop from the output
+    // so a partial tile cannot index past its slice.
+    let w = out_onoise.len().min(onoise.len());
     for lane in 0..w {
         let h2 = h_re[lane] * h_re[lane] + h_im[lane] * h_im[lane];
         out_onoise[lane] = onoise[lane];
@@ -1468,6 +1479,13 @@ pub(crate) fn noise_psd_block(
     w_white: &mut [f64],
     w_flicker: &mut [f64],
 ) {
+    // Full tiles only (see `noise_output_block`): the kernel indexes the
+    // planar buffers with the kernel width `W`, so a short tail mis-strides
+    // `invf`/`gen_invf` and folds dead lanes into `w_white`/`w_flicker`.
+    let mut kernel = kernel;
+    if kernel.width() != invf.len() {
+        kernel = Kernel::Scalar;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match kernel {
@@ -1609,7 +1627,7 @@ pub(crate) fn noise_psd_block(
 
 /// Lane-parallel noise contraction, dispatching to the selected ISA kernel.
 pub(crate) fn noise_contract_block(
-    kernel: Kernel,
+    mut kernel: Kernel,
     stamps: &[crate::ac_plan::ElemDerivStamp],
     z_re: &[f64],
     z_im: &[f64],
@@ -1618,6 +1636,13 @@ pub(crate) fn noise_contract_block(
     omega: &[f64],
     out: &mut [f64],
 ) {
+    // Full tiles only (see `noise_output_block`): the kernel strides the
+    // planar buffers by `W` and sums all `W` lanes, so a short tail produced a
+    // wrong contraction -- which surfaced as wrong charge/geometry gradients
+    // (`d inoise / d W`, `d inoise / d C_ox`) on partial frequency tiles.
+    if kernel.width() != omega.len() {
+        kernel = Kernel::Scalar;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match kernel {

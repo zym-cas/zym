@@ -761,6 +761,15 @@ class NonlinearNetlist:
         kf: Any = ...,
         af: Any = ...,
         ef: float = ...,
+        dibl: Any = ...,
+        theta: Any = ...,
+        lambda_clm: Any = ...,
+        v_clm: Any = ...,
+        ntnoi: Any = ...,
+        n0: Any = ...,
+        ucrit: Any = ...,
+        dl: Any = ...,
+        dlc: Any = ...,
         pmos: bool = ...,
         name: str | None = ...,
     ) -> int:
@@ -769,6 +778,14 @@ class NonlinearNetlist:
         Every parameter accepts a float, a per-corner parameter name or a
         ``ZymExpr``, so geometry, process, PVT and Pelgrom mismatch offsets are
         all differentiable.
+
+        ``dibl`` (V/V), ``theta`` (1/V), ``lambda_clm``, ``v_clm`` (V) and
+        ``ntnoi`` are the optional C12d smooth short-channel extensions, and
+        ``n0`` (baseline subthreshold slope), ``ucrit`` (critical lateral
+        field, V/m), ``dl`` / ``dlc`` (DC / capacitance channel-length
+        reductions, m) are the C12f core EKV 2.6/3.0 terms. Their defaults
+        (0, 0, 0, 0.5, 1, 1, 0, 0, 0) are compile-time bypassed, so a card
+        without short-channel data runs exactly the pre-existing model.
         """
         ...
 

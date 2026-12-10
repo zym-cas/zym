@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use zym_core::{ExprId, SimdMode, SymbolId};
-use zym_rules::{diff, free_symbols, simplify_fast, subs};
+use zym_rules::{diff, simplify_fast, subs};
 
 use crate::ac_plan::{AcPlanConfig, ElemDerivStamp, SparseAcPlan};
 use crate::ac_simd::AlignedBuf;
@@ -2232,11 +2232,19 @@ impl HessProgram {
         let mut seen = std::collections::HashSet::new();
         let mut inputs: Vec<HessInput> = Vec::new();
         let mut input_symbols: Vec<SymbolId> = Vec::new();
-        for &expr in &outputs {
-            for sym in free_symbols(arena, expr) {
-                if !seen.insert(sym.0) {
-                    continue;
-                }
+        // One shared node traversal over every partial, not one `free_symbols`
+        // walk per partial: the partials share almost all of their subgraphs,
+        // and O(n^2) full walks dominated the compile (Batch C12f-fix).
+        let mut visited: std::collections::HashSet<ExprId> =
+            std::collections::HashSet::with_capacity(outputs.len() * 64);
+        let mut stack: Vec<ExprId> = outputs.clone();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let node = arena.node(id);
+            if node.op() == zym_core::Op::Sym && seen.insert(node.payload) {
+                let sym = SymbolId(node.payload);
                 if let Some(&unknown) = node_symbols.get(&sym.0) {
                     inputs.push(HessInput::Node(unknown));
                     input_symbols.push(sym);
@@ -2249,6 +2257,9 @@ impl HessProgram {
                         arena.symbols.name(sym)
                     )));
                 }
+            }
+            if !node.is_leaf() {
+                stack.extend_from_slice(arena.children_of(id));
             }
         }
         let program = AdjointProgram::compile(arena, &[], &outputs, &input_symbols, false)?;

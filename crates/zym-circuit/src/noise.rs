@@ -2376,9 +2376,14 @@ impl NoisePlan {
             need(&mut scratch.w_flicker, n_src);
             need(&mut scratch.src_d2, n_src);
             need(&mut scratch.src_inv_fpow, n_src);
-            need(&mut scratch.x_bar, width * n);
+            // The AC tile width and the DC block width can differ (an explicit
+            // `Avx512` request keeps 8 DC lanes even for one corner, while the
+            // AC tile may be cut short), so size the shared buffers for the
+            // larger of the two.
+            let lane_w = width.max(width_dc);
+            need(&mut scratch.x_bar, lane_w * n);
             need(&mut scratch.g_direct, n_params);
-            need(&mut scratch.g_bias, width * n_params);
+            need(&mut scratch.g_bias, lane_w * n_params);
             scratch.lu.ensure(lu_len);
             scratch.inv.ensure(inv_len);
             need(&mut scratch.x_stride, x_len);
@@ -2636,9 +2641,16 @@ impl NoisePlan {
                         let mut stilde = [0.0f64; 8];
                         let mut cc = [0.0f64; 8];
                         let mut gain_lane = [0.0f64; 8];
+                        // Cotangents are corner-major (`[corner * n_freq + k]`);
+                        // this block received a slice starting at its first
+                        // corner, so the corner offset is still required. Read
+                        // without it, every corner consumed corner 0's
+                        // cotangents -- invisible with a uniform cotangent,
+                        // wrong for any per-corner weighting.
+                        let cot_base = corner * n_freq + start;
                         if let Some(cot) = gain_cot {
                             for lane in 0..cols {
-                                gain_lane[lane] = cot[start + lane];
+                                gain_lane[lane] = cot[cot_base + lane];
                             }
                         }
                         crate::ac_simd::noise_psd_block(
@@ -2660,8 +2672,8 @@ impl NoisePlan {
                             &mut scratch.sinvf_lane,
                             &[],
                             &mut [],
-                            &onoise_cot[start..start + cols],
-                            &inoise_cot[start..start + cols],
+                            &onoise_cot[cot_base..cot_base + cols],
+                            &inoise_cot[cot_base..cot_base + cols],
                             &gain_lane[..cols],
                             &mut stilde,
                             &mut cc,
@@ -2787,6 +2799,20 @@ impl NoisePlan {
                                 &mut scratch.v[..n],
                             );
                             trace::add(&trace::FORWARD, t);
+                            // Keep this lane's probe and forward response: the
+                            // shared `scratch.z`/`scratch.v` are overwritten by
+                            // the next lane, and Pass 2 needs them per lane.
+                            // Reusing the survivors silently paired every lane
+                            // with the *last* lane's (z, v). A single-lane tile
+                            // needs no staging (`width == 1` keeps one lane).
+                            if width > 1 {
+                                for j in 0..n {
+                                    scratch.tile_z_re[lane * n + j] = scratch.z[j][0];
+                                    scratch.tile_z_im[lane * n + j] = scratch.z[j][1];
+                                    scratch.tile_w_re[lane * n + j] = scratch.v[j][0];
+                                    scratch.tile_w_im[lane * n + j] = scratch.v[j][1];
+                                }
+                            }
                         }
                     }
                     if full {
@@ -2905,6 +2931,18 @@ impl NoisePlan {
                         for lane in 0..cols {
                             let omega = tile_omega[lane];
                             let t = trace::start(trace);
+                            if width > 1 {
+                                for j in 0..n {
+                                    scratch.z[j] = [
+                                        scratch.tile_z_re[lane * n + j],
+                                        scratch.tile_z_im[lane * n + j],
+                                    ];
+                                    scratch.v[j] = [
+                                        scratch.tile_w_re[lane * n + j],
+                                        scratch.tile_w_im[lane * n + j],
+                                    ];
+                                }
+                            }
                             for z in scratch.z[..n].iter_mut() {
                                 z[0] *= 2.0;
                                 z[1] *= 2.0;
@@ -3112,7 +3150,13 @@ impl NoisePlan {
                         }
                         let value = partials[partial.out as usize * width_dc + corner] * weight;
                         match self.inputs[partial.input as usize] {
-                            NoiseInput::Node(u) => scratch.x_bar[u as usize] += value,
+                            // Per-corner adjoint state: without the corner
+                            // offset every corner's node partial accumulated
+                            // onto corner 0's block, which left the multi-corner
+                            // VJP wrong for every bias parameter while a
+                            // single-corner sweep (the PDK harness) looked
+                            // perfect.
+                            NoiseInput::Node(u) => scratch.x_bar[corner * n + u as usize] += value,
                             NoiseInput::Param(p) => scratch.g_direct[p as usize] += value,
                         }
                     }

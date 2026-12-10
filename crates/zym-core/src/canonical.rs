@@ -1436,64 +1436,100 @@ impl Arena {
                 self.sort_factors(factors);
 
                 with_ids(|merged| {
-                    merged.clear();
-                    let mut i = 0;
-                    while i < factors.len() {
-                        let base = factors[i].base;
-                        let mut sum: i128 = match factors[i].exp {
-                            ExpKind::One => 1,
-                            ExpKind::Int(v) => v,
-                        };
-                        let mut j = i + 1;
-                        while j < factors.len() && self.body_content_eq(factors[j].base, base) {
-                            match factors[j].exp {
-                                ExpKind::One => sum += 1,
-                                ExpKind::Int(v) => sum += v,
-                            }
-                            j += 1;
-                        }
-                        if sum == 1 {
-                            // Factor bases were filtered to exclude numeric
-                            // constants. A non-atomic base (e.g. `(L1*L2)^(1/2)
-                            // * (L1*L2)^(1/2)`) must be flattened: pushing the
-                            // nested `Mul` directly would leave a non-canonical
-                            // factor list.
-                            if self.op(base) == Op::Mul {
-                                merged.extend_from_slice(self.children_of(base));
-                            } else {
-                                merged.push(base);
-                            }
-                        } else if sum != 0 {
-                            let e = self.intern_expr_int(kind, sum);
-                            let factor = self.pow(kind, base, e);
-                            // Merging powers can produce a constant
-                            // (I*I -> -1, x*x^-1 -> 1). Fold it into the
-                            // numeric coefficient instead of emitting a Mul
-                            // with two constant children.
-                            if let Some(c) = self.const_coeff(factor) {
-                                coeff = self.coeff_mul(kind, coeff, c);
-                                if self.coeff_is_zero(kind, coeff) {
-                                    return ExprId::ZERO;
+                    // A merge can *splice* a product base into the factor list:
+                    // `(x*y)^2 -> x^2*y^2` and `(x*y)^1 -> x*y` both push the
+                    // children straight out. Those children arrive after the
+                    // sort/merge pass, so one of them can duplicate (or sort
+                    // before) a factor that was already emitted -- the C12d
+                    // `mul produced a non-canonical node`, and the milder
+                    // `x * (x*y)^2 -> x*x^2*y^2` that merely fails to merge.
+                    // Iterate the whole merge until a pass splices nothing;
+                    // each pass strictly reduces the product nesting, so this
+                    // terminates (and it is all thread-local scratch, so the
+                    // hot path still performs zero heap allocations).
+                    let mut spliced = true;
+                    let mut passes = 0u32;
+                    while spliced {
+                        spliced = false;
+                        merged.clear();
+                        let mut i = 0;
+                        while i < factors.len() {
+                            let base = factors[i].base;
+                            let mut sum: i128 = match factors[i].exp {
+                                ExpKind::One => 1,
+                                ExpKind::Int(v) => v,
+                            };
+                            let mut j = i + 1;
+                            while j < factors.len() && self.body_content_eq(factors[j].base, base) {
+                                match factors[j].exp {
+                                    ExpKind::One => sum += 1,
+                                    ExpKind::Int(v) => sum += v,
                                 }
-                            } else if self.op(factor) == Op::Mul {
-                                // `(x^a)^b` can collapse to a non-atomic base;
-                                // splice its factors (folding any coefficient)
-                                // so the product stays flat and canonical.
-                                for &child in self.children_of(factor) {
-                                    if let Some(c) = self.const_coeff(child) {
-                                        coeff = self.coeff_mul(kind, coeff, c);
-                                        if self.coeff_is_zero(kind, coeff) {
-                                            return ExprId::ZERO;
-                                        }
-                                    } else {
-                                        merged.push(child);
+                                j += 1;
+                            }
+                            if sum == 1 {
+                                // Factor bases were filtered to exclude numeric
+                                // constants. A non-atomic base (e.g. `(L1*L2)^(1/2)
+                                // * (L1*L2)^(1/2)`) must be flattened: pushing the
+                                // nested `Mul` directly would leave a non-canonical
+                                // factor list.
+                                if self.op(base) == Op::Mul {
+                                    merged.extend_from_slice(self.children_of(base));
+                                    spliced = true;
+                                } else {
+                                    merged.push(base);
+                                }
+                            } else if sum != 0 {
+                                let e = self.intern_expr_int(kind, sum);
+                                let factor = self.pow(kind, base, e);
+                                // Merging powers can produce a constant
+                                // (I*I -> -1, x*x^-1 -> 1). Fold it into the
+                                // numeric coefficient instead of emitting a Mul
+                                // with two constant children.
+                                if let Some(c) = self.const_coeff(factor) {
+                                    coeff = self.coeff_mul(kind, coeff, c);
+                                    if self.coeff_is_zero(kind, coeff) {
+                                        return ExprId::ZERO;
                                     }
+                                } else if self.op(factor) == Op::Mul {
+                                    // `(x^a)^b` can collapse to a non-atomic base;
+                                    // splice its factors (folding any coefficient)
+                                    // so the product stays flat and canonical.
+                                    spliced = true;
+                                    for &child in self.children_of(factor) {
+                                        if let Some(c) = self.const_coeff(child) {
+                                            coeff = self.coeff_mul(kind, coeff, c);
+                                            if self.coeff_is_zero(kind, coeff) {
+                                                return ExprId::ZERO;
+                                            }
+                                        } else {
+                                            merged.push(child);
+                                        }
+                                    }
+                                } else {
+                                    // `pow` can *re-key* the factor: `(x^a)^b`
+                                    // collapses onto a new base (`(sqrt(xy))^2`
+                                    // -> `xy`), and that new base may already have
+                                    // been merged from an earlier group. Flag it so
+                                    // the pass runs again and the two collide
+                                    // properly instead of both being emitted.
+                                    if self.factor_key(kind, factor).base != base {
+                                        spliced = true;
+                                    }
+                                    merged.push(factor);
                                 }
-                            } else {
-                                merged.push(factor);
                             }
+                            i = j;
                         }
-                        i = j;
+                        if spliced {
+                            passes += 1;
+                            debug_assert!(passes <= 8, "mul merge did not converge");
+                            factors.clear();
+                            for &id in merged.iter() {
+                                factors.push(self.factor_key(kind, id));
+                            }
+                            self.sort_factors(factors);
+                        }
                     }
                     if let Some(infinity) = folded_infinity {
                         if merged.is_empty() {

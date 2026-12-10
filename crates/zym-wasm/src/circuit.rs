@@ -1039,6 +1039,16 @@ impl ZymNonlinearNetlist {
             set(&mut values.fc, "fc")?;
             set(&mut values.kf, "kf")?;
             set(&mut values.af, "af")?;
+            set(&mut values.dibl, "dibl")?;
+            set(&mut values.theta, "theta")?;
+            set(&mut values.lambda_clm, "lambdaClm")?;
+            set(&mut values.v_clm, "vClm")?;
+            set(&mut values.ntnoi, "ntnoi")?;
+            // EKV 2.6/3.0 core short-channel set (C12f).
+            set(&mut values.n0, "n0")?;
+            set(&mut values.ucrit, "ucrit")?;
+            set(&mut values.dl, "dl")?;
+            set(&mut values.dlc, "dlc")?;
             if let Some(ef) = get("ef").and_then(|v| v.as_f64()) {
                 values.ef = ef;
             }

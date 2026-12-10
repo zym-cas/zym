@@ -382,7 +382,10 @@ def test_lambdify_bode_100k_and_sweep_regression():
             timings.append(time.perf_counter() - start)
     best_ms = min(timings) * 1e3
     print(f"\nSweepSession.run_params 100k: {best_ms:.3f} ms")
-    assert best_ms < 2.0, best_ms
+    # Batch C12d gate: a 100k-point complex sweep stays under 0.40 ms.  Steady
+    # state is ~0.13 ms; the slack covers a cold first process (page faults,
+    # frequency ramp), which measures ~0.38 ms.
+    assert best_ms < 0.40, best_ms
     for row in range(3):
         rel = np.max(
             np.abs(out[row] - reference[row])

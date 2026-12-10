@@ -634,6 +634,15 @@ impl NonlinearNetlist {
         self.mul(self.const_id(0.5), self.add(x, root))
     }
 
+    /// [`Self::smooth_pos_expr`] with an *expression-valued* `eps^2`.
+    ///
+    /// Needed when the smoothing width is itself a bias-dependent quantity,
+    /// e.g. `(2 U_T)^2` for the saturation-gated CLM knee.
+    pub(crate) fn smooth_pos_sq(&self, x: ExprId, eps_sq: ExprId) -> ExprId {
+        let root = self.sqrt_expr(self.add(self.mul(x, x), eps_sq));
+        self.mul(self.const_id(0.5), self.add(x, root))
+    }
+
     /// `sqrt(x^2 + eps^2)`, the `C-infinity` absolute value.
     pub(crate) fn smooth_abs_expr(&self, x: ExprId, eps_sq: f64) -> ExprId {
         self.sqrt_expr(self.add(self.mul(x, x), self.const_id(eps_sq)))

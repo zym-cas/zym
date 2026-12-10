@@ -63,8 +63,12 @@ fn warm_until_zero(mut run: impl FnMut() -> usize) -> usize {
     run()
 }
 
-const PARAMS: [&str; 11] = [
-    "vg", "cl", "w", "l", "kp", "vto", "n", "lam", "dvt", "dbeta", "cox",
+//: Registration order. The last five are the C12d smooth short-channel
+//: extensions and the last four the C12f core EKV 2.6/3.0 terms, so every hot
+//: loop is measured with the whole physics stack *active*.
+const PARAMS: [&str; 20] = [
+    "vg", "cl", "w", "l", "kp", "vto", "n", "lam", "dvt", "dbeta", "cox", "dibl", "theta", "lclm",
+    "vclm", "ntnoi", "n0", "ucrit", "dl", "dlc",
 ];
 
 fn base_values() -> Vec<f64> {
@@ -81,6 +85,15 @@ fn base_values() -> Vec<f64> {
         0.01,
         0.05,
         zym_circuit::ekv::EPS_OX / 1e-7,
+        0.03,
+        0.4,
+        0.15,
+        0.3,
+        3.5,
+        1.25,
+        3e6,
+        25e-9,
+        20e-9,
     ]
 }
 
@@ -111,6 +124,15 @@ fn ekv_stage() -> (NonlinearNetlist, usize) {
     values.cox = ElemValue::Sym(net.param("cox"));
     values.kf = ElemValue::Numeric(1e-26);
     values.ut = ElemValue::Numeric(zym_circuit::ekv::EKV_DEFAULT_UT);
+    values.dibl = ElemValue::Sym(net.param("dibl"));
+    values.theta = ElemValue::Sym(net.param("theta"));
+    values.lambda_clm = ElemValue::Sym(net.param("lclm"));
+    values.v_clm = ElemValue::Sym(net.param("vclm"));
+    values.ntnoi = ElemValue::Sym(net.param("ntnoi"));
+    values.n0 = ElemValue::Sym(net.param("n0"));
+    values.ucrit = ElemValue::Sym(net.param("ucrit"));
+    values.dl = ElemValue::Sym(net.param("dl"));
+    values.dlc = ElemValue::Sym(net.param("dlc"));
     net.add_ekv_mos_values(out, vin, GND, GND, &values)
         .expect("ekv");
     let probe = out.0 as usize - 1;
@@ -359,6 +381,46 @@ fn ekv_hot_loops_allocate_nothing() {
                 })
             });
             assert_eq!(allocations, 0, "noise {mode:?} allocated {allocations}");
+        }
+        // `.noise` VJP: the reverse sweep through the same compiled plan.
+        let mut cot_o = vec![0.0; len];
+        let cot_i = vec![1.0e-3; len];
+        for k in 0..len {
+            cot_o[k] = 1.0e-6 * (k as f64 + 1.0);
+        }
+        let mut vjp_grads = vec![0.0; 8 * PARAMS.len()];
+        for mode in [
+            SimdMode::Off,
+            SimdMode::Avx2,
+            SimdMode::Avx512,
+            SimdMode::Auto,
+        ] {
+            if !mode.is_available() {
+                continue;
+            }
+            let cases = cases_for(mode);
+            let c = corners(cases);
+            let allocations = warm_until_zero(|| {
+                measure(|| {
+                    nplan
+                        .solve_noise_vjp_into(
+                            &c,
+                            cases,
+                            &freqs,
+                            &cot_o,
+                            &cot_i,
+                            None,
+                            &mut onoise,
+                            &mut inoise,
+                            &mut gain,
+                            &mut vjp_grads,
+                            &cfg,
+                            mode,
+                        )
+                        .expect("noise vjp");
+                })
+            });
+            assert_eq!(allocations, 0, "noise vjp {mode:?} allocated {allocations}");
         }
     }
 }

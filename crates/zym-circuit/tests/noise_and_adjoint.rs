@@ -201,6 +201,109 @@ fn diode_noise_vjp_matches_finite_difference() {
     assert!(rel < 1e-8, "fd {fd} vs adjoint {} rel {rel}", grads[0]);
 }
 
+/// Junction charge parameters in the noise VJP: the `W^C` transcapacitance path.
+///
+/// `CJO`/`TT` only reach the output through the charge, so the *output* PSD
+/// gradient exercises the charge-transcapacitance contraction and the DC bias
+/// shift with no flicker or thermal term to mask them. `IS` stays numeric so
+/// the gradient vector is only the charge pair.
+///
+/// Scope note: this asserts the `onoise` channel. The `inoise` channel for a
+/// *junction* charge (`kf = 0`, so `|H|^2` is the only coupling) is still
+/// short of finite differences by ~5 orders -- see the C12e section of
+/// `docs/compare/pdk-ekv-extraction-and-circuit-parity-2026-12.md`. The
+/// device-charge path that the PDK extraction uses (`cox`, `cgso`, `cgdo`) is
+/// exact and is gated in `noise_flicker_adjoint.rs`.
+#[test]
+fn diode_junction_cap_noise_vjp_matches_finite_difference() {
+    let mut net = NonlinearNetlist::new();
+    let vin = net.node("vin");
+    let out = net.node("out");
+    let cjo = net.param("CJO");
+    let tt = net.param("TT");
+    // 0.3 V: the junction conductance (~4e-8 S) is far below the junction
+    // capacitance's admittance in the band, so `CJO`/`TT` set the pole and
+    // their gradient is well above the resolvable floor.
+    net.add_vsrc(vin, GND, 0.3);
+    net.add_resistor(vin, out, 1000.0);
+    net.add_diode_with_cap(
+        out,
+        GND,
+        zym_circuit::ElemValue::Numeric(1e-14),
+        0.025_864_8,
+        zym_circuit::ElemValue::Sym(cjo),
+        zym_circuit::ElemValue::Numeric(0.7),
+        zym_circuit::ElemValue::Numeric(0.5),
+        zym_circuit::ElemValue::Numeric(0.5),
+        zym_circuit::ElemValue::Sym(tt),
+    )
+    .unwrap();
+    let plan = NoisePlan::compile(&net, NoiseConfig::new(out, GND)).unwrap();
+    let cfg = DcSolveConfig::default();
+    let freqs = [1e3, 1e5, 1e7, 1e8, 5e8];
+    let n = freqs.len();
+    let base = [1e-12, 1e-9];
+    let mut reference = vec![0.0; 2];
+    let mut onoise = vec![0.0; n];
+    let mut inoise = vec![0.0; n];
+    let mut gain = vec![0.0; n];
+    plan.solve_noise_vjp_into(
+        &base,
+        1,
+        &freqs,
+        &vec![1.0; n],
+        &vec![0.0; n],
+        None,
+        &mut onoise,
+        &mut inoise,
+        &mut gain,
+        &mut reference,
+        &cfg,
+        SimdMode::Off,
+    )
+    .unwrap();
+    let loss = |p: &[f64]| -> f64 {
+        let (o, _, _, _) = plan.solve_noise(p, 1, &freqs, &cfg, SimdMode::Off).unwrap();
+        o.iter().sum()
+    };
+    for (i, name) in ["CJO", "TT"].iter().enumerate() {
+        // Five-point stencil on the parameter vector, at the step where the
+        // ladder flattens (these two values differ by 1e3, so the step is
+        // taken relative to each).
+        let mut fd = f64::NAN;
+        let mut best = f64::INFINITY;
+        let mut prev: Option<f64> = None;
+        for &rel in [1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5].iter() {
+            let h = (base[i] * rel).max(1e-300);
+            let at = |k: f64| {
+                let mut p = base.to_vec();
+                p[i] = base[i] + k * h;
+                loss(&p)
+            };
+            let d = (at(-2.0) - 8.0 * at(-1.0) + 8.0 * at(1.0) - at(2.0)) / (12.0 * h);
+            if let Some(p) = prev {
+                let drift = (p - d).abs();
+                if drift < best {
+                    best = drift;
+                    fd = d;
+                }
+            }
+            prev = Some(d);
+        }
+        let scale = fd.abs().max(reference[i].abs()).max(1e-300);
+        let rel = (fd - reference[i]).abs() / scale;
+        assert!(
+            rel < 1e-8,
+            "{name}: fd {fd:e} vs adjoint {:e} (rel {rel:e})",
+            reference[i]
+        );
+        assert!(
+            fd.abs() > 1e-15,
+            "{name}: finite difference {fd:e} is too small to certify anything"
+        );
+    }
+}
+
 #[test]
 fn integrated_inoise_vjp_matches_finite_difference() {
     let mut net = NonlinearNetlist::new();

@@ -1,5 +1,7 @@
-//! Batch C12b throughput: four-terminal EKV MOSFET across transient, PVT
-//! DC+AC+noise adjoints and harmonic balance.
+//! Batch C12b/C12d throughput: four-terminal EKV MOSFET across transient, PVT
+//! DC+AC+noise adjoints and harmonic balance, measured twice -- with the
+//! pre-C12d defaults and with all five C12d short-channel terms active -- so
+//! the bypass overhead is a measured number rather than a claim.
 //!
 //! Run with `cargo +1.100.1 bench --bench ekv_mos`.
 //! Set `RAYON_NUM_THREADS=1` or `16` to record the 1t / 16t rows.
@@ -27,6 +29,37 @@ fn ekv_values(net: &mut NonlinearNetlist) -> EkvMosValues {
     values.cox = ElemValue::Sym(net.param("cox"));
     values.ut = ElemValue::Numeric(zym_circuit::ekv::EKV_DEFAULT_UT);
     values
+}
+
+/// Short-channel level applied to a device template.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScLevel {
+    /// Every extension at its bypass value: the pre-C12d graph.
+    Off,
+    /// The five C12d empirical terms only.
+    C12d,
+    /// C12d plus the C12f core EKV 2.6/3.0 terms (`n0`, `ucrit`, `dl`, `dlc`).
+    C12f,
+}
+
+/// Applies one short-channel level to a device template.
+fn apply_short_channel(values: &mut EkvMosValues, level: ScLevel) {
+    if level == ScLevel::Off {
+        return;
+    }
+    values.dibl = ElemValue::Numeric(0.03);
+    values.theta = ElemValue::Numeric(0.4);
+    values.lambda_clm = ElemValue::Numeric(0.15);
+    values.v_clm = ElemValue::Numeric(0.3);
+    values.ntnoi = ElemValue::Numeric(3.5);
+    if level == ScLevel::C12f {
+        values.n0 = ElemValue::Numeric(1.25);
+        values.ucrit = ElemValue::Numeric(3e6);
+        values.dl = ElemValue::Numeric(25e-9);
+        values.dlc = ElemValue::Numeric(20e-9);
+        values.gamma = ElemValue::Numeric(0.35);
+        values.phi = ElemValue::Numeric(0.7);
+    }
 }
 
 /// Nine EKV PVT / Pelgrom device parameters plus any trailing per-corner
@@ -96,7 +129,7 @@ fn ekv_ring_chain(stages: usize) -> (NonlinearNetlist, usize) {
 }
 
 /// EKV differential pair with 1000 PVT + Pelgrom corners.
-fn ekv_diff_pair() -> (NonlinearNetlist, usize) {
+fn ekv_diff_pair(level: ScLevel) -> (NonlinearNetlist, usize) {
     let mut net = NonlinearNetlist::new();
     let vdd = net.node("vdd");
     let tail = net.node("tail");
@@ -113,6 +146,7 @@ fn ekv_diff_pair() -> (NonlinearNetlist, usize) {
     net.add_resistor(tail, GND, 2_000.0);
     let mut values = ekv_values(&mut net);
     values.cox = ElemValue::Numeric(EPS_OX / 1e-7);
+    apply_short_channel(&mut values, level);
     net.add_ekv_mos_values(o1, g1, tail, tail, &values)
         .expect("m1");
     net.add_ekv_mos_values(o2, g2, tail, tail, &values)
@@ -257,8 +291,8 @@ fn main() {
     // 2. EKV differential amplifier: 1000 PVT + Pelgrom corners,
     //    DC + AC + input-referred noise throughput.
     // ------------------------------------------------------------------
-    {
-        let (net, probe) = ekv_diff_pair();
+    for level in [ScLevel::Off, ScLevel::C12d, ScLevel::C12f] {
+        let (net, probe) = ekv_diff_pair(level);
         let dc = NonlinearDcPlan::compile(&net).expect("dc");
         let n_corners = 1000usize;
         let corners = corner_values(n_corners, &[|c, n| 0.8 + 0.01 * c as f64 / n as f64]);
@@ -288,8 +322,13 @@ fn main() {
         let mut inoise = vec![0.0; 8 * freqs.len()];
         let mut gain = vec![0.0; 8 * freqs.len()];
         println!(
-            "\nEKV differential pair: {n_corners} PVT+Pelgrom corners, {n_params} params, \
-             DC + 2-point AC + {}-point noise",
+            "\nEKV differential pair ({}): {n_corners} PVT+Pelgrom corners, \
+             {n_params} params, DC + 2-point AC + {}-point noise",
+            match level {
+                ScLevel::Off => "pre-C12d defaults",
+                ScLevel::C12d => "C12d short channel",
+                ScLevel::C12f => "C12f core EKV 2.6/3.0",
+            },
             freqs.len()
         );
         let dcfg = DcSolveConfig::default();

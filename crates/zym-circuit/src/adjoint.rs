@@ -94,13 +94,28 @@ impl AdjointProgram {
         {
             let known: std::collections::HashSet<u32> =
                 input_symbols.iter().map(|sym| sym.0).collect();
-            for expr in &outputs {
-                for sym in zym_rules::free_symbols(arena, *expr) {
-                    if !known.contains(&sym.0) {
-                        return Err(CircuitError::Shape(
-                            "adjoint partial references an input outside the fused layout".into(),
-                        ));
-                    }
+            // One *shared* traversal over every output. The Hessian programme
+            // owns O(n^2) partials and each partial is a large expression, so
+            // calling `free_symbols` once per output re-walked the same
+            // subgraphs once per partial and dominated the whole compile (Batch
+            // C12f-fix: 20 s -> sub-second on a 13-parameter, 5-device op-amp).
+            // The check is equivalent: a symbol outside the fused layout is
+            // outside it in some output, and one walk sees every node once.
+            let mut visited: std::collections::HashSet<ExprId> =
+                std::collections::HashSet::with_capacity(outputs.len() * 64);
+            let mut stack: Vec<ExprId> = outputs.clone();
+            while let Some(id) = stack.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let node = arena.node(id);
+                if node.op() == zym_core::Op::Sym && !known.contains(&node.payload) {
+                    return Err(CircuitError::Shape(
+                        "adjoint partial references an input outside the fused layout".into(),
+                    ));
+                }
+                if !node.is_leaf() {
+                    stack.extend_from_slice(arena.children_of(id));
                 }
             }
         }

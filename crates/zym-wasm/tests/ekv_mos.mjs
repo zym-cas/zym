@@ -217,6 +217,171 @@ section("symbolic geometry keeps the extractor differentiable");
   close(b.cgs / a.cgs, 2, 1e-9, "cgs doubles with W");
 }
 
+// ---------------------------------------------------------------------------
+// Batch C12d: smooth short-channel extensions (`dibl`, `theta`, `lambdaClm`,
+// `vClm`, `ntnoi`). Everything here also runs in the `circuit-lite` bundle.
+// ---------------------------------------------------------------------------
+
+/** One EKV device with the drain and gate held by parameter'd ideal sources. */
+function scDevice(opts) {
+  const ctx = new zym.ZymContext();
+  const net = new zym.ZymNonlinearNetlist(ctx);
+  const d = net.node("d");
+  const g = net.node("g");
+  net.addParam("vg0");
+  net.addParam("vd0");
+  net.addVsrc(g, 0, "vg0");
+  net.addVsrc(d, 0, "vd0");
+  net.addEkvMos(
+    d,
+    g,
+    0,
+    0,
+    Object.assign({ w: W, l: L, kp: KP, vto: VTO, n: N, ut: UT }, opts),
+  );
+  const plan = net.compileDcPlan();
+  return {
+    net,
+    plan,
+    op(vg, vd) {
+      const params = new Float64Array([vg, vd]);
+      return plan.extractMosOp(plan.solveSingle(params, "off"), params)[0];
+    },
+  };
+}
+
+section("short-channel defaults are a byte-exact no-op");
+{
+  const plain = scDevice({});
+  const explicit = scDevice({ dibl: 0, theta: 0, lambdaClm: 0, vClm: 0.5, ntnoi: 1 });
+  for (const [vg, vd] of [
+    [0.4, 0.2],
+    [0.9, 0.9],
+    [1.6, 1.6],
+  ]) {
+    const a = plain.op(vg, vd);
+    const b = explicit.op(vg, vd);
+    check(
+      a.id === b.id,
+      `defaults change i_d at vg=${vg} vd=${vd}: ${a.id} vs ${b.id}`,
+    );
+    check(a.gds === b.gds, `defaults change g_ds at vg=${vg} vd=${vd}`);
+  }
+}
+
+section("dibl raises saturated current with drain bias");
+{
+  const off = scDevice({});
+  const on = scDevice({ dibl: 0.03 });
+  // Same gate bias, two drain biases: with DIBL the current must *rise*.
+  const rise = (d) => d.op(0.7, 1.6).id / d.op(0.7, 0.6).id;
+  const plain = rise(off);
+  const dibled = rise(on);
+  check(
+    dibled > plain,
+    `DIBL did not steepen the output family: ${dibled} vs ${plain}`,
+  );
+  // The weak-inversion point is where DIBL bites hardest.
+  const weak = on.op(0.3, 1.6).id / off.op(0.3, 1.6).id;
+  check(weak > 1.5, `DIBL barely moved sub-threshold current: ratio ${weak}`);
+  check(on.op(0.7, 0.6).gds > 0, "g_ds stays positive with DIBL on");
+}
+
+section("theta is a monotone mobility degradation");
+{
+  const off = scDevice({});
+  const on = scDevice({ theta: 0.4 });
+  const strongOff = off.op(1.6, 1.0).id;
+  const strongOn = on.op(1.6, 1.0).id;
+  check(
+    strongOn < strongOff,
+    `THETA did not degrade strong-inversion current: ${strongOn} vs ${strongOff}`,
+  );
+  // Weak inversion is essentially untouched (f_mob -> 1).  At vg=0.25 the
+  // current is ~1 nA, so the DC solve's own tolerance (~3e-13 A) is far larger
+  // than the model's ~8e-6 mobility shift: gate the *ratio*, not the value.
+  const relWeak = Math.abs(on.op(0.25, 1.0).id / off.op(0.25, 1.0).id - 1);
+  const relStrong = Math.abs(strongOn / strongOff - 1);
+  check(relWeak < 1e-2, `THETA moved weak-inversion current by ${relWeak}`);
+  check(
+    relStrong > 10 * relWeak,
+    `THETA is not inversion-dependent: strong ${relStrong} vs weak ${relWeak}`,
+  );
+  check(on.op(1.6, 1.0).gds > 0, "g_ds stays positive with THETA on");
+}
+
+section("lambdaClm adds a concave output-conductance slope");
+{
+  const off = scDevice({});
+  const on = scDevice({ lambdaClm: 0.15, vClm: 0.3 });
+  const slope = (d) => (d.op(0.9, 1.2).id - d.op(0.9, 0.4).id) / 0.8;
+  check(
+    slope(on) > slope(off),
+    `LAMBDA_CLM did not increase dI/dV_DS: ${slope(on)} vs ${slope(off)}`,
+  );
+  check(on.op(0.9, 1.2).gds > off.op(0.9, 1.2).gds, "g_ds grew with LAMBDA_CLM");
+  // `vClm` is dormant until `lambdaClm` is non-zero.
+  const kneeA = scDevice({ vClm: 0.1 });
+  const kneeB = scDevice({ vClm: 2.0 });
+  check(
+    kneeA.op(0.9, 1.2).id === kneeB.op(0.9, 1.2).id,
+    "vClm must be inert while lambdaClm is zero",
+  );
+  // ... and live once it is.
+  const liveA = scDevice({ lambdaClm: 0.15, vClm: 0.1 });
+  const liveB = scDevice({ lambdaClm: 0.15, vClm: 2.0 });
+  check(
+    liveA.op(0.9, 1.2).id !== liveB.op(0.9, 1.2).id,
+    "vClm did not change the CLM shape",
+  );
+}
+
+section("ntnoi scales the thermal noise PSD");
+{
+  const noiseAt = (ntnoi) => {
+    const ctx = new zym.ZymContext();
+    const net = new zym.ZymNonlinearNetlist(ctx);
+    const d = net.node("d");
+    const g = net.node("g");
+    const rail = net.node("rail");
+    net.addParam("vg0");
+    net.addParam("vd0");
+    net.addParam("rl");
+    net.addVsrc(g, 0, "vg0");
+    net.addVsrc(rail, 0, "vd0");
+    net.addResistor(d, rail, "rl");
+    net.addEkvMos(d, g, 0, 0, {
+      w: W,
+      l: L,
+      kp: KP,
+      vto: VTO,
+      n: N,
+      ut: UT,
+      cox: COX,
+      ntnoi,
+      name: "M1",
+    });
+    const plan = net.compileNoisePlan(d, 0, 0, 300.15);
+    const corners = new Float64Array([0.9, 1.8, 1e4]);
+    const freqs = new Float64Array([1e8]);
+    return plan.solveNoise(corners, 1, freqs, "off")[0][0];
+  };
+  // `solveNoise` returns `[onoise_psd, inoise_psd, |H|]` with the PSDs in
+  // V^2/Hz, so the values add in power directly.  The load resistor carries
+  // its own thermal noise, which `ntnoi` must not scale; `ntnoi = 0` therefore
+  // isolates the device term exactly.
+  const p0 = noiseAt(0);
+  const p1 = noiseAt(1);
+  const p35 = noiseAt(3.5);
+  const mos = p1 - p0;
+  check(p1 > 0, "reference thermal noise is positive");
+  check(
+    mos > 0.5 * p1,
+    `the device should dominate the output PSD, but only ${mos / p1} of it is`,
+  );
+  close((p35 - p0) / mos, 3.5, 1e-6, "NTNOI scales only the MOS thermal PSD");
+}
+
 section("summary");
 console.log(`\n${checks - failures}/${checks} checks passed`);
 if (failures > 0) {

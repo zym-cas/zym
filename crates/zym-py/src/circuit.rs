@@ -1280,6 +1280,16 @@ impl PyNonlinearNetlist {
     /// Every parameter accepts a number, a per-corner parameter name or a
     /// `ZymExpr`, so geometry, process, PVT and Pelgrom mismatch offsets all
     /// take part in the compiled Jacobian and in every adjoint.
+    ///
+    /// The last nine are the optional short-channel extensions. C12d added
+    /// `dibl` (`V/V`, default 0), `theta` (`1/V`, default 0), `lambda_clm`
+    /// (default 0), `v_clm` (`V`, default 0.5) and `ntnoi` (default 1); C12f
+    /// added the core EKV 2.6/3.0 set: `n0` (baseline subthreshold slope,
+    /// default 1), `ucrit` (critical lateral field, `V/m`, default 0 =
+    /// disabled), `dl` (DC channel-length reduction, `m`, default 0) and `dlc`
+    /// (intrinsic-capacitance channel-length reduction, `m`, default 0). All
+    /// of them are compile-time bypassed at those defaults, so omitting them
+    /// emits the exact same expression graph as before.
     #[pyo3(signature = (
         d, g, s, b,
         w=None, l=None, kp=None, vto=None,
@@ -1303,6 +1313,15 @@ impl PyNonlinearNetlist {
         kf=None,
         af=None,
         ef=1.0,
+        dibl=None,
+        theta=None,
+        lambda_clm=None,
+        v_clm=None,
+        ntnoi=None,
+        n0=None,
+        ucrit=None,
+        dl=None,
+        dlc=None,
         pmos=false,
         name=None,
     ))]
@@ -1336,6 +1355,15 @@ impl PyNonlinearNetlist {
         kf: Option<&Bound<'_, PyAny>>,
         af: Option<&Bound<'_, PyAny>>,
         ef: f64,
+        dibl: Option<&Bound<'_, PyAny>>,
+        theta: Option<&Bound<'_, PyAny>>,
+        lambda_clm: Option<&Bound<'_, PyAny>>,
+        v_clm: Option<&Bound<'_, PyAny>>,
+        ntnoi: Option<&Bound<'_, PyAny>>,
+        n0: Option<&Bound<'_, PyAny>>,
+        ucrit: Option<&Bound<'_, PyAny>>,
+        dl: Option<&Bound<'_, PyAny>>,
+        dlc: Option<&Bound<'_, PyAny>>,
         pmos: bool,
         name: Option<&str>,
     ) -> PyResult<usize> {
@@ -1374,6 +1402,15 @@ impl PyNonlinearNetlist {
         assign!(fc: fc);
         assign!(kf: kf);
         assign!(af: af);
+        assign!(dibl: dibl);
+        assign!(theta: theta);
+        assign!(lambda_clm: lambda_clm);
+        assign!(v_clm: v_clm);
+        assign!(ntnoi: ntnoi);
+        assign!(n0: n0);
+        assign!(ucrit: ucrit);
+        assign!(dl: dl);
+        assign!(dlc: dlc);
         values.ef = ef;
         let device = self
             .net

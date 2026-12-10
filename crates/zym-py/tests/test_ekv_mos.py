@@ -243,5 +243,56 @@ M2 o2 g2 0 0 EKN W=50u L=1u
     assert 0.0 < sigma_vos < 0.5
 
 
+def test_c12f_core_short_channel_terms_are_exposed():
+    """`n0`, `ucrit`, `dl`, `dlc` survive the Python binding round trip."""
+    import numpy as np
+    import zym
+
+    def build(**extra):
+        net = zym.NonlinearNetlist()
+        d = net.node("d")
+        g = net.node("g")
+        net.add_vsrc(d, 0, 1.8)
+        net.add_vsrc(g, 0, 0.8)
+        net.add_ekv_mos(
+            d, g, 0, 0,
+            w=20e-6, l=1e-6, kp=1e-4, vto=0.5, n=1.3, cox=3.45e-3,
+            gamma=0.35, phi=0.7, **extra,
+        )
+        plan = net.compile_dc_plan()
+        return float(plan.extract_mos_op(plan.solve_single([]), [])[0]["gds"])
+
+    base = build()
+    # Defaults are a no-op: `n0 = 1`, `ucrit = dl = 0`.
+    assert build(n0=1.0, ucrit=0.0, dl=0.0) == base
+    # Velocity saturation lowers the saturation current through g_ds.
+    assert build(ucrit=3e6) != base
+    # `dl` shortens the electrical channel, raising the current.
+    assert build(dl=25e-9) != base
+    # `n0` shifts the slope factor in the body-effect form.
+    assert build(n0=1.25) != base
+    # And the bias really is a finite number in every case.
+    for kw in ({"ucrit": 3e6}, {"dl": 25e-9}, {"n0": 1.25}, {"dlc": 5e-9}):
+        assert np.isfinite(build(**kw))
+
+
+def test_c12f_parameters_parse_from_a_level44_card():
+    """The `.model` parser accepts `N0`, `UCRIT`, `DL` and `DLC`."""
+    import zym
+
+    deck = """C12f core EKV card
+Vdd vdd 0 1.8
+Vg g 0 0.9
+M1 vdd g 0 0 EKN W=20u L=1u
+.model EKN NMOS(LEVEL=44 VTO=0.5 KP=1e-4 COX=3.45e-3 GAMMA=0.35
++ PHI=0.7 N0=1.25 UCRIT=3e6 DL=25n DLC=20n)
+.end
+"""
+    circuit = zym.parse_spice(deck, temp_k=300.15)
+    plan = circuit.compile_dc_plan()
+    op = plan.extract_mos_op(plan.solve_single([]), [])
+    assert len(op) == 1 and op[0]["gds"] > 0.0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])
