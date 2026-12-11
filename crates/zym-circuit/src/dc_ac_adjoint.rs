@@ -2778,7 +2778,7 @@ pub(crate) fn template_instancing_enabled() -> bool {
 fn v_at(x_star: &[f64], n: usize, case: usize, node: NodeId) -> f64 {
     match node {
         GND => 0.0,
-        _ => x_star[case * n + node.0 as usize],
+        _ => x_star[case * n + (node.0 as usize - 1)],
     }
 }
 
@@ -3103,8 +3103,8 @@ impl TemplatedHess {
         // Precompute the per-shape instance lists (ascending, deduplicated) so
         // `eval_block` never allocates.
         let mut shape_instances: Vec<Vec<u32>> = vec![Vec::new(); programs.len()];
-        for (idx, inst) in set.instances.iter().enumerate() {
-            shape_instances[inst.template as usize].push(idx as u32);
+        for inst in &set.instances {
+            shape_instances[inst.template as usize].push(inst.device as u32);
         }
         for v in shape_instances.iter_mut() {
             v.sort_unstable();

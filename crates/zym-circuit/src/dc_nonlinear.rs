@@ -4787,22 +4787,14 @@ impl NonlinearDcPlan {
             }
             if let Some(ctx) = ptc {
                 if ctx.g > 0.0 {
-                    // The pivots that go singular at a cold CMOS start sit on
-                    // *off-diagonal* fill positions, so adding `g` only to the
-                    // node diagonals leaves them at zero. Anchor the whole
-                    // voltage row instead: every slot whose MNA row is a node.
+                    // `safe_pivot_order` guarantees every static pivot is
+                    // either a linear stamp or a voltage-node diagonal, so
+                    // adding `g` to `diag_slots` matches `g * (x - x_prev)`
+                    // in the residual exactly (`J_ptc = J + g * I_v`).
                     for &slot in &self.diag_slots {
                         let base = slot * w;
                         for lane in 0..w {
                             lin_base[base + lane] += ctx.g;
-                        }
-                    }
-                    for &(row, _col, slot) in &self.linear_entries {
-                        if (row as usize) < self.n_nodes {
-                            let base = slot as usize * w;
-                            for lane in 0..w {
-                                lin_base[base + lane] += ctx.g;
-                            }
                         }
                     }
                 }
@@ -5117,11 +5109,11 @@ impl NonlinearDcPlan {
                 )?;
                 total_ptc += outcome.iters[0];
                 with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..self.n]));
-                if outcome.converged & 1 != 0 {
+                if outcome.converged & 1 != 0 && x.iter().all(|v| v.is_finite()) {
                     last_ptc_res = outcome.residuals[0];
                     anchor.copy_from_slice(x);
                     let iters = outcome.iters[0];
-                    if last_ptc_res < 1e-5 || g <= 1e-11 {
+                    if g <= 1e-6 {
                         let polish = self.newton_block(
                             RealKernel::Scalar,
                             1,
@@ -5140,11 +5132,15 @@ impl NonlinearDcPlan {
                             x.copy_from_slice(&wk.x.as_mut_slice()[..self.n])
                         });
                         if polish.converged & 1 != 0
+                            && x.iter().all(|v| v.is_finite())
                             && polish.residuals[0] <= config.abs_tol_i.max(1e-11)
                         {
                             let res = polish.residuals[0];
                             return Ok((total_ptc, res, true));
                         }
+                        // Restore the converged PTC anchor so a failed/NaN
+                        // polish never corrupts the next PTC step.
+                        x.copy_from_slice(&anchor);
                     }
                     // Shrink the pseudo-conductance by a fixed factor. The
                     // earlier "shrink faster when Newton was quick" rule
