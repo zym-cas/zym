@@ -1019,8 +1019,35 @@ class NonlinearDcPlan:
     @property
     def num_devices(self) -> int: ...
     def solve_single(
-        self, params: Any = ..., mode: str = ..., gmin: float = ...
-    ) -> Any: ...
+        self,
+        params: Any = ...,
+        mode: str = ...,
+        gmin: float = ...,
+        init: Any = ...,
+    ) -> Any:
+        """Solve one operating point.
+
+        ``init`` is an optional warm start of ``unknowns()`` voltages; the
+        continuation fallback is unchanged. ``None`` (the default) reproduces
+        the previous behaviour exactly.
+        """
+        ...
+
+    def solve_single_checked(
+        self,
+        params: Any = ...,
+        tol: float | None = ...,
+        gmin: float | None = ...,
+        init: Any = ...,
+        mode: str = ...,
+    ) -> tuple[Any, bool, int, float]:
+        """Solve one operating point and report convergence.
+
+        Returns ``(solution, converged, iterations, residual)``. Check
+        ``converged`` before taking any gradient: an unconverged Newton iterate
+        still produces plausible voltages, but every derivative at it is wrong.
+        """
+        ...
     @property
     def num_mos_devices(self) -> int: ...
     def extract_mos_op(self, dc_solution: Any, params: Any) -> list[dict]:
@@ -1042,7 +1069,12 @@ class NonlinearDcPlan:
     def mos_op_flat(self, dc_solution: Any, params: Any) -> Any: ...
     def mos_op_names(self) -> list[str]: ...
     def solve_batch_into(
-        self, corners: Any, n_cases: int, out: Any, mode: str = ...
+        self,
+        corners: Any,
+        n_cases: int,
+        out: Any,
+        mode: str = ...,
+        init: Any = ...,
     ) -> int: ...
     def solve_batch(
         self, corners: Any, n_cases: int, mode: str = ...

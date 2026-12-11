@@ -211,6 +211,8 @@ enum NoiseInput {
 struct CompiledSource {
     p_unk: Option<u32>,
     n_unk: Option<u32>,
+    /// Nonlinear device this source mirrors, when it belongs to one.
+    device: Option<usize>,
     ef: f64,
     /// The flicker expression simplified to literal zero (no `1/f` term).
     flicker_zero: bool,
@@ -233,6 +235,59 @@ struct MutualEntry {
     deriv: ValueDeriv,
 }
 
+/// Where a templated noise-PSD partial lands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NoisePartialTarget {
+    /// `dPSD/dv_j`: the body is written in port voltages, so a port row feeds
+    /// both nodes of the instance's control pair.
+    Port { j: u8 },
+    /// `dPSD/dslot * dslot/dparam`: the chain rule through the instance's
+    /// [`crate::device_template::ParamBinding`].
+    Param { param: u32, scale: f64 },
+}
+
+/// One templated noise-PSD partial output.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TemplatedNoiseRow {
+    /// Shape index.
+    pub shape: u32,
+    /// Output index inside that shape's programme.
+    pub local: u32,
+    /// Index into the plan's flat partial buffer.
+    pub out: u32,
+    /// Instance (device index).
+    pub inst: u32,
+    /// Index into [`NoisePlan::sources`].
+    pub source: u32,
+    /// 0 = white, 1 = flicker.
+    pub kind: u8,
+    /// Where the value goes.
+    pub target: NoisePartialTarget,
+}
+
+/// Per-shape noise-PSD partial programmes (Batch C12h).
+///
+/// `NoisePlan` differentiates every source PSD wrt every free input, which is
+/// `O(#devices * #params)` expressions and overflows `zym_jit`'s 16-bit SSA
+/// space past ~150 devices. With one slot-symbolic body per *equation shape*
+/// the differentiated tree appears once per shape, so the programme stays flat
+/// in transistor count while each lane still carries its own card values.
+#[derive(Clone)]
+pub(crate) struct TemplatedNoisePartials {
+    /// One programme per shape, in `(source, kind, port/slot)` row order.
+    pub programs: Vec<crate::adjoint::AdjointProgram>,
+    /// `[shape]` instance (device) indices, ascending.
+    pub shape_instances: Vec<Vec<u32>>,
+    /// `[device]` port node pairs `[(g,b),(s,b),(d,b)]`.
+    pub ports: Vec<[[NodeId; 2]; 3]>,
+    /// `[device]` card bindings in `ekv_slot` order.
+    pub slots: Vec<Vec<crate::device_template::ParamBinding>>,
+    /// Every output produced.
+    pub rows: Vec<TemplatedNoiseRow>,
+    /// Total outputs across all shapes.
+    pub n_outs: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SourcePartial {
     source: u32,
@@ -241,6 +296,15 @@ struct SourcePartial {
     /// Index into the noise plan's input layout.
     input: u32,
     out: u32,
+}
+
+/// Scratch for [`NoisePlan::eval_templated_noise_into`].
+#[derive(Default)]
+struct TplNoiseScratch {
+    vars: Vec<f64>,
+    outs: Vec<f64>,
+    var_ptrs: Vec<*const f64>,
+    out_ptrs: Vec<*mut f64>,
 }
 
 struct NoiseScratch {
@@ -301,6 +365,11 @@ struct NoiseScratch {
     src_out_ptrs: Vec<*mut f64>,
     src_part_block: Vec<f64>,
     src_part_ptrs: Vec<*mut f64>,
+    /// Flat `[real * tpl.n_outs]` buffer of templated PSD partials.
+    tpl_part_block: Vec<f64>,
+    /// Scratch for the templated programmes; kept here so the hot loop never
+    /// allocates.
+    tpl_noise_scratch: TplNoiseScratch,
     values_block: Vec<f64>,
     ac_outs_block: Vec<f64>,
     ac_exprs_block: Vec<f64>,
@@ -379,6 +448,8 @@ impl Default for NoiseScratch {
             src_out_ptrs: Vec::new(),
             src_part_block: Vec::new(),
             src_part_ptrs: Vec::new(),
+            tpl_part_block: Vec::new(),
+            tpl_noise_scratch: TplNoiseScratch::default(),
             values_block: Vec::new(),
             ac_outs_block: Vec::new(),
             ac_exprs_block: Vec::new(),
@@ -455,6 +526,8 @@ pub struct NoisePlan {
     mutual_entries: Vec<MutualEntry>,
     source_partial_program: Option<zym_jit::FlatProgram>,
     source_partials: Vec<SourcePartial>,
+    /// Slot-symbolic PSD partials, one programme per equation shape.
+    templated_noise: Option<TemplatedNoisePartials>,
     n_params: usize,
     param_names: Vec<String>,
     cache: Mutex<NoiseCache>,
@@ -536,7 +609,7 @@ impl NoisePlan {
         } else {
             DEFAULT_TEMP_K
         };
-        let (sources, program, inputs, source_partial_program, source_partials) =
+        let (sources, program, inputs, source_partial_program, source_partials, templated_partials) =
             compile_sources(netlist, temp)?;
 
         // PSD buckets: white-only, standard 1/f, general 1/f^Ef. The order is
@@ -564,7 +637,35 @@ impl NoisePlan {
         let param_names = dc.param_names().to_vec();
         let (value_derivs, expr_partial_program, expr_partial_map) =
             compile_value_derivs(&dc, &template, netlist)?;
-        let hess = HessProgram::compile(netlist, &dc)?;
+        // Equation-signature templating, exactly as the coupled DC→AC plan does
+        // it: the inline Hessian carries one second-derivative tree per device
+        // and overflows `zym_jit`'s 16-bit SSA space from ~16 devices, while the
+        // templated path carries one tree per equation *shape*.
+        // Same policy as the coupled DC→AC plan: keep the inline second-order
+        // programme while it fits the 16-bit SSA space, because that is the
+        // verified route for the parameter gradient, and fall back to the
+        // templated one only above the device count where it cannot fit.
+        const INLINE_HESS_MAX_DEVICES: usize = 24;
+        let n_dev = netlist.devices().len();
+        let hess = if crate::dc_ac_adjoint::template_instancing_enabled()
+            && n_dev >= crate::dc_ac_adjoint::TEMPLATE_MIN_DEVICES
+            && n_dev <= INLINE_HESS_MAX_DEVICES
+        {
+            match HessProgram::compile(netlist, &dc) {
+                Ok(inline) => inline,
+                Err(_) => {
+                    let tpl = crate::dc_ac_adjoint::TemplatedHess::compile(netlist, &dc)?;
+                    crate::dc_ac_adjoint::HessProgram::compile_empty(netlist)?.with_templated(tpl)
+                }
+            }
+        } else if crate::dc_ac_adjoint::template_instancing_enabled()
+            && n_dev > INLINE_HESS_MAX_DEVICES
+        {
+            let tpl = crate::dc_ac_adjoint::TemplatedHess::compile(netlist, &dc)?;
+            crate::dc_ac_adjoint::HessProgram::compile_empty(netlist)?.with_templated(tpl)
+        } else {
+            HessProgram::compile(netlist, &dc)?
+        };
         let mut stamps = Vec::new();
         let mut targets = Vec::new();
         let mut chains = vec![Chain::None; netlist.net().elements().len()];
@@ -693,6 +794,7 @@ impl NoisePlan {
             mutual_entries,
             source_partial_program,
             source_partials,
+            templated_noise: templated_partials,
             n_params: param_names.len(),
             param_names,
             cache: Mutex::new(NoiseCache::default()),
@@ -1069,6 +1171,7 @@ impl NoisePlan {
         n: usize,
         real: usize,
         width: usize,
+        simd: zym_core::SimdMode,
     ) -> Result<(), CircuitError> {
         let n_in = self.inputs.len();
         let n_out = self.sources.len() * 2;
@@ -1125,7 +1228,153 @@ impl NoisePlan {
         scratch.src_out_ptrs = out_ptrs;
         scratch.src_part_block = part_out;
         scratch.src_part_ptrs = part_ptrs;
+
+        // Templated PSD partials run per shape and write into their own flat
+        // buffer, so the two paths never fight over output indices.
+        if let Some(tpl) = &self.templated_noise {
+            let mut tpl_out = std::mem::take(&mut scratch.tpl_part_block);
+            let mut tpl_scratch = std::mem::take(&mut scratch.tpl_noise_scratch);
+            let res = Self::eval_templated_noise_into(
+                tpl,
+                &self.dc.net(),
+                params,
+                self.n_params,
+                n,
+                real,
+                width,
+                simd,
+                &scratch.x[..n * real],
+                &mut tpl_scratch,
+                &mut tpl_out,
+            );
+            scratch.tpl_noise_scratch = tpl_scratch;
+            debug_assert!(tpl_out.len() >= width * tpl.n_outs);
+            res?;
+            scratch.tpl_part_block = tpl_out;
+        }
         Ok(())
+    }
+
+    /// Evaluates every templated PSD partial and writes them case-major into
+    /// `out` (`real * tpl.n_outs`).
+    ///
+    /// Two nested packings:
+    /// * **outer** — corners, because a corner changes the DC bias and the card
+    ///   values together;
+    /// * **inner** — instances of one equation shape, so a single SIMD pass
+    ///   serves `w` *flavor-diverse* transistors (different `VTO`, `W`, `DVT`,
+    ///   mismatch) of the same signature. That is the single-corner instance
+    ///   packing of §1.4: with one corner the lanes still carry eight different
+    ///   devices, and the `n % W` remainder replays the last instance so no lane
+    ///   reads uninitialised memory.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_templated_noise_into(
+        tpl: &TemplatedNoisePartials,
+        unknowns: &crate::netlist::Netlist,
+        params: &[f64],
+        n_params: usize,
+        n: usize,
+        real: usize,
+        stride: usize,
+        simd: zym_core::SimdMode,
+        dc: &[f64],
+        scratch: &mut TplNoiseScratch,
+        out: &mut Vec<f64>,
+    ) -> Result<(), CircuitError> {
+        use crate::device_template::ekv_slot;
+        let n_in = 3 + ekv_slot::COUNT;
+        // `stride` is the caller's block width, which can exceed `real` in the
+        // tail block. Writing with `real` would leave the tail rows at the
+        // wrong offsets and silently drop the last corners.
+        if out.len() < stride * tpl.n_outs {
+            out.resize(stride * tpl.n_outs, 0.0);
+        }
+        let kernel = crate::dc_nonlinear::dc_kernel(simd);
+        let w = kernel.width().max(1);
+        if scratch.vars.len() < n_in * w {
+            scratch.vars.resize(n_in * w, 0.0);
+        }
+        scratch.var_ptrs.clear();
+        for i in 0..n_in {
+            scratch
+                .var_ptrs
+                .push(unsafe { scratch.vars.as_ptr().add(i * w) });
+        }
+        let mut result = Ok(());
+        'corner: for corner in 0..real {
+            let case = &dc[corner * n..(corner + 1) * n];
+            let params_case = &params[corner * n_params..(corner + 1) * n_params];
+            for (shape, program) in tpl.programs.iter().enumerate() {
+                let n_out = program.output_count();
+                if n_out == 0 {
+                    continue;
+                }
+                let insts = &tpl.shape_instances[shape];
+                if insts.is_empty() {
+                    continue;
+                }
+                if scratch.outs.len() < n_out * w {
+                    scratch.outs.resize(n_out * w, 0.0);
+                }
+                scratch.out_ptrs.clear();
+                for k in 0..n_out {
+                    scratch
+                        .out_ptrs
+                        .push(unsafe { scratch.outs.as_mut_ptr().add(k * w) });
+                }
+                for lane0 in (0..insts.len()).step_by(w) {
+                    for lane in 0..w {
+                        // Scalar tail: replay the last instance; its results are
+                        // computed but never scattered.
+                        let inst = *insts
+                            .get(lane0 + lane)
+                            .unwrap_or_else(|| insts.last().unwrap());
+                        let ports = tpl.ports[inst as usize];
+                        let v = |pair: [NodeId; 2]| -> f64 {
+                            let at = |node: NodeId| match unknowns.node_unknown(node) {
+                                Some(u) => case[u],
+                                None => 0.0,
+                            };
+                            at(pair[0]) - at(pair[1])
+                        };
+                        scratch.vars[lane] = v(ports[0]);
+                        scratch.vars[w + lane] = v(ports[1]);
+                        scratch.vars[2 * w + lane] = v(ports[2]);
+                        // Per-lane card values: every instance of the shape
+                        // resolves its own bindings, which is what makes one
+                        // compiled body serve the whole flavor set exactly.
+                        let bindings = &tpl.slots[inst as usize];
+                        for k in 0..ekv_slot::COUNT {
+                            scratch.vars[(3 + k) * w + lane] = match bindings.get(k) {
+                                Some(b) => b.resolve(params_case),
+                                None => 0.0,
+                            };
+                        }
+                    }
+                    if let Err(e) =
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)
+                    {
+                        result = Err(e);
+                        break 'corner;
+                    }
+                    for lane in 0..w {
+                        let Some(&inst) = insts.get(lane0 + lane) else {
+                            continue;
+                        };
+                        for row in &tpl.rows {
+                            if row.shape != shape as u32 || row.inst != inst {
+                                continue;
+                            }
+                            let src = row.local as usize * w + lane;
+                            if src < scratch.outs.len() {
+                                out[corner + row.out as usize * stride] = scratch.outs[src];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// Lockstep forward `.noise` sweep.
@@ -1462,7 +1711,7 @@ impl NoisePlan {
                 simd,
             )?;
             trace::add(&trace::DC, t);
-            self.fill_sources_block(scratch, corners, n, n_corners, dc_w)?;
+            self.fill_sources_block(scratch, corners, n, n_corners, dc_w, simd)?;
             self.template.linearize_values_block_into(
                 &scratch.x[..n_corners * n],
                 corners,
@@ -1788,6 +2037,7 @@ fn compile_sources(
         Vec<NoiseInput>,
         Option<zym_jit::FlatProgram>,
         Vec<SourcePartial>,
+        Option<TemplatedNoisePartials>,
     ),
     CircuitError,
 > {
@@ -1836,6 +2086,7 @@ fn compile_sources(
         sources.push(CompiledSource {
             p_unk: out_p,
             n_unk: out_n,
+            device: None,
             ef: 1.0,
             flicker_zero: true,
             name: format!("r{index}"),
@@ -1860,6 +2111,7 @@ fn compile_sources(
         sources.push(CompiledSource {
             p_unk: netlist.net().node_unknown(spec.out_p).map(|u| u as u32),
             n_unk: netlist.net().node_unknown(spec.out_n).map(|u| u as u32),
+            device: spec.device,
             ef: spec.ef,
             flicker_zero: flicker == ExprId::ZERO,
             name: spec.name.clone(),
@@ -1916,7 +2168,48 @@ fn compile_sources(
     for (i, sym) in input_symbols.iter().enumerate() {
         sym_input.insert(sym.0, i as u32);
     }
+    // Templated PSD partials: one slot-symbolic body per equation shape, so the
+    // differentiated tree appears O(#shapes) times instead of
+    // O(#devices * #params). Devices it covers are skipped below.
+    // `sources` is not `netlist.noise_sources()`: every thermal resistor is
+    // pushed first, so a spec index is offset by the resistor count. Build the
+    // device -> plan-source map from the pushed vector itself.
+    let mut source_of_device: Vec<Option<u32>> = vec![None; netlist.devices().len()];
+    for (index, source) in sources.iter().enumerate() {
+        if let Some(dev) = source.device {
+            if let Some(slot) = source_of_device.get_mut(dev) {
+                *slot = Some(index as u32);
+            }
+        }
+    }
+    let templated_partials =
+        if crate::dc_ac_adjoint::template_instancing_enabled() && !source_of_device.is_empty() {
+            crate::device_template::build_templated_noise_partials(netlist, &source_of_device)
+        } else {
+            None
+        };
+    let mut templated_devices: Vec<bool> = vec![false; netlist.devices().len()];
+    if let Some(t) = &templated_partials {
+        for row in &t.rows {
+            if let Some(slot) = templated_devices.get_mut(row.inst as usize) {
+                *slot = true;
+            }
+        }
+    }
+    if std::env::var("ZYM_NZT").is_ok() {
+        eprintln!(
+            "[nzt] templated={:?} rows={:?}",
+            templated_devices,
+            templated_partials.as_ref().map(|t| t.rows.len())
+        );
+    }
+
     for (s, source) in sources.iter().enumerate() {
+        // Skip EKV channel sources: the templated programme owns them.
+        if templated_partials.is_some() && source.device.map(|d| templated_devices[d]) == Some(true)
+        {
+            continue;
+        }
         for (kind, expr) in [(0u8, outputs[s * 2]), (1u8, outputs[s * 2 + 1])] {
             if expr == ExprId::ZERO {
                 continue;
@@ -1942,7 +2235,6 @@ fn compile_sources(
                 partial_outputs.push(deriv);
             }
         }
-        let _ = source;
     }
     let source_partial_program = if partial_outputs.is_empty() {
         None
@@ -1962,6 +2254,7 @@ fn compile_sources(
         inputs,
         source_partial_program,
         source_partials,
+        templated_partials,
     ))
 }
 
@@ -2446,8 +2739,23 @@ impl NoisePlan {
                     scratch.cache_f_inv_im.resize(ilen, 0.0);
                 }
             }
-            if let Some(program) = &self.source_partial_program {
-                need(&mut scratch.src_part_scratch, program.scratch_len());
+            // `src_part_scratch` is shared by the noise-source and
+            // element-expression partial programmes. Either may be absent (all
+            // EKV sources templated, or no symbolic element values), so size it
+            // from the largest present one.
+            let src_part_scratch_len = self
+                .source_partial_program
+                .as_ref()
+                .map(|p| p.scratch_len())
+                .unwrap_or(0)
+                .max(
+                    self.expr_partial_program
+                        .as_ref()
+                        .map(|p| p.program().scratch_len())
+                        .unwrap_or(0),
+                );
+            if src_part_scratch_len > 0 {
+                need(&mut scratch.src_part_scratch, src_part_scratch_len);
             }
             let n_expr_partials = self.expr_partial_map.len();
             need(&mut scratch.expr_out, n_expr_partials);
@@ -2490,7 +2798,7 @@ impl NoisePlan {
                 hess_kernel,
                 &mut scratch.hess[..hess_len],
             )?;
-            self.fill_sources_block(scratch, block_params, n, n_corners, width_dc)?;
+            self.fill_sources_block(scratch, block_params, n, n_corners, width_dc, simd)?;
             self.template.linearize_values_block_into(
                 &scratch.x[..n_corners * n],
                 block_params,
@@ -3127,13 +3435,16 @@ impl NoisePlan {
                         }
                         crate::dc_ac_adjoint::HessTarget::MixedCurrent { device, j, param } => {
                             let base = self.device_port_base[device as usize] as usize;
+                            // `value` is `d²I/(dv_j dslot)`; the entry's `scale`
+                            // is `dslot/dparam` (1 for `Global`, `scale` for
+                            // `Affine`, and the row is absent for `Const`).
                             scratch.g_direct[param as usize] +=
-                                scratch.w_g[base + j as usize] * value;
+                                scratch.w_g[base + j as usize] * value * entry.scale;
                         }
                         crate::dc_ac_adjoint::HessTarget::MixedCharge { charge, j, param } => {
                             let base = self.charge_port_base[charge as usize] as usize;
                             scratch.g_direct[param as usize] +=
-                                scratch.w_c[base + j as usize] * value;
+                                scratch.w_c[base + j as usize] * value * entry.scale;
                         }
                     }
                 }
@@ -3158,6 +3469,42 @@ impl NoisePlan {
                             // perfect.
                             NoiseInput::Node(u) => scratch.x_bar[corner * n + u as usize] += value,
                             NoiseInput::Param(p) => scratch.g_direct[p as usize] += value,
+                        }
+                    }
+                }
+                // Templated PSD partials: same contraction, but the rows come
+                // from one shape body per equation signature. Placed here, after
+                // the PSD weights are known.
+                if let Some(tpl) = &self.templated_noise {
+                    let tpl_parts = &scratch.tpl_part_block;
+                    debug_assert_eq!(tpl_parts.len() % n_corners, 0, "tpl partial stride");
+                    for row in &tpl.rows {
+                        let weight = if row.kind == 0 {
+                            scratch.w_white[row.source as usize]
+                        } else {
+                            scratch.w_flicker[row.source as usize]
+                        };
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let idx = corner + row.out as usize * width_dc;
+                        let Some(&raw) = tpl_parts.get(idx) else {
+                            continue;
+                        };
+                        let value = raw * weight;
+                        match row.target {
+                            NoisePartialTarget::Port { j } => {
+                                let [cp, cn] = tpl.ports[row.inst as usize][j as usize];
+                                if let Some(u) = self.dc.net().node_unknown(cp) {
+                                    scratch.x_bar[corner * n + u] += value;
+                                }
+                                if let Some(u) = self.dc.net().node_unknown(cn) {
+                                    scratch.x_bar[corner * n + u] -= value;
+                                }
+                            }
+                            NoisePartialTarget::Param { param, scale } => {
+                                scratch.g_direct[param as usize] += value * scale;
+                            }
                         }
                     }
                 }

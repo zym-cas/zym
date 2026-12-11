@@ -34,6 +34,7 @@ mod charge_kernels;
 pub mod dc_ac_adjoint;
 pub mod dc_nonlinear;
 mod dc_simd;
+pub mod device_template;
 pub mod ekv;
 mod freq_contract;
 pub mod hb;

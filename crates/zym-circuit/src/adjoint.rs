@@ -61,6 +61,25 @@ pub(crate) struct AdjointProgram {
 }
 
 impl AdjointProgram {
+    /// An empty programme: no inputs, no outputs, no native kernels.
+    pub(crate) fn empty() -> Self {
+        Self {
+            program: FlatProgram::default(),
+            n_outs: 0,
+            n_base: 0,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            native_avx2: None,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            native_avx512: None,
+        }
+    }
+
     /// Compiles `outputs` against the exact same input layout as the forward
     /// fused programme. Returns an empty programme when every partial was
     /// structurally zero.
@@ -295,6 +314,14 @@ pub(crate) fn linear_param_derivs(linear: &[LinearStamp]) -> Vec<LinearParamDeri
                 col: stamp.col,
                 sign: stamp.sign,
                 inverse,
+                other: u32::MAX,
+            }),
+            LinValue::Scaled { coefficient, index } => out.push(LinearParamDeriv {
+                param: index,
+                row: stamp.row,
+                col: stamp.col,
+                sign: stamp.sign * coefficient,
+                inverse: false,
                 other: u32::MAX,
             }),
             LinValue::Pair { a, b, inverse } => {
@@ -573,6 +600,7 @@ pub(crate) fn linear_branch_plans(linear: &[LinearStamp], n: usize) -> Vec<Linea
                 inverse,
                 other: u32::MAX,
             }],
+            LinValue::Scaled { .. } => vec![],
             LinValue::Pair { a, b, inverse } => vec![
                 ParamDeriv {
                     param: a,

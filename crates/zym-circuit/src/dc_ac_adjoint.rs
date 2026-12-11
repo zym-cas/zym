@@ -106,6 +106,8 @@ pub(crate) enum HessTarget {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HessEntry {
     pub(crate) target: HessTarget,
+    /// `dslot/dparam` for templated mixed rows; `1` on the inline path.
+    pub(crate) scale: f64,
 }
 
 /// One fused programme containing every unique second derivative at the
@@ -119,6 +121,53 @@ pub(crate) struct HessProgram {
     n_inputs: usize,
     pub(crate) device_ports: Vec<Vec<(NodeId, NodeId)>>,
     pub(crate) charge_ports: Vec<Vec<(NodeId, NodeId)>>,
+    /// When present, the second derivatives are served by equation-signature
+    /// templates (Batch C12h) instead of one inlined tree per device.
+    ///
+    /// `programs[k]` evaluates shape `k`'s second derivatives with inputs
+    /// `(3 ports, all local slots)`; `plan.outputs` maps each programme output
+    /// back to `(instance, j, l/slot)`. This is what makes the compiled size
+    /// depend on the number of *shapes* rather than the number of devices.
+    pub(crate) templated: Option<TemplatedHess>,
+}
+
+/// Per-shape programmes plus the output map, used when templating is active.
+#[derive(Clone)]
+pub(crate) struct TemplatedHess {
+    /// One programme per distinct equation shape.
+    pub programs: Vec<AdjointProgram>,
+    /// Every output, tagged with the shape and instance that produced it.
+    pub outputs: Vec<TemplatedOutput>,
+    /// `[instance]` port node pairs `[(g,b),(s,b),(d,b)]`.
+    pub ports: Vec<[[NodeId; 2]; 4]>,
+    /// `[shape]` instance indices, ascending and deduplicated.
+    ///
+    /// Precomputed at compile time so the hot loop performs no allocation.
+    pub shape_instances: Vec<Vec<u32>>,
+    /// `[instance]` resolved slot bindings, in `ekv_slot` order.
+    ///
+    /// This is the data the programme needs *per lane*: every instance of a
+    /// shape supplies its own card values (`VTO`, `W`, `DVT`, …) even though it
+    /// shares the compiled equation body. Resolving them here — rather than
+    /// from a constant table — is what makes the templated evaluation exact.
+    pub slots: Vec<Vec<crate::device_template::ParamBinding>>,
+}
+
+/// One templated output entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TemplatedOutput {
+    /// Shape index.
+    pub shape: u32,
+    /// Output index inside that shape's programme.
+    pub local: u32,
+    /// Instance index.
+    pub inst: u32,
+    /// What this output is.
+    pub target: HessTarget,
+    /// `d(slot)/d(param)` for a mixed output: 1 for `Global`, `scale` for
+    /// `Affine`, and the row is dropped for `Const`. Applies the chain rule the
+    /// templating architecture requires.
+    pub scale: f64,
 }
 
 impl std::fmt::Debug for HessProgram {
@@ -136,6 +185,24 @@ struct HessScratch {
     outs: Vec<f64>,
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
+}
+
+/// Scratch for the templated second-derivative programmes.
+#[derive(Default)]
+struct TplScratch {
+    vars: Vec<f64>,
+    outs: Vec<f64>,
+    var_ptrs: Vec<*const f64>,
+    out_ptrs: Vec<*mut f64>,
+}
+
+thread_local! {
+    static TPL_SCRATCH: RefCell<TplScratch> = const { RefCell::new(TplScratch {
+        vars: Vec::new(),
+        outs: Vec::new(),
+        var_ptrs: Vec::new(),
+        out_ptrs: Vec::new(),
+    }) };
 }
 
 #[derive(Default)]
@@ -483,7 +550,47 @@ impl CoupledDcAcAdjointPlan {
             }
         }
 
-        let hess = HessProgram::compile(netlist, dc)?;
+        // Equation-signature templating (Batch C12h). The inline Hessian grows
+        // one second-derivative tree per device and overflows `zym_jit`'s 16-bit
+        // SSA space from ~12 devices; the templated path carries one tree per
+        // distinct equation *shape*, so the compiled size stops depending on
+        // transistor count.
+        // Templating is engaged only where the inline path provably cannot
+        // work: from ~12 devices the fused second-derivative programme exceeds
+        // `zym_jit`'s 16-bit SSA space. Below that the inline path is kept
+        // verbatim, so every existing small-circuit result stays bit-identical.
+        // Prefer the inline Hessian programme whenever it fits in `zym_jit`'s
+        // SSA space: it is the verified route for the coupled/noise parameter
+        // gradient (`accumulate_hess` contracts it against the AC weights).
+        //
+        // `TemplatedHess` is only engaged when the inline programme would
+        // overflow, and it is used *in place of* the inline one rather than
+        // merged with it: mixing the two entry lists would leave
+        // `accumulate_hess` reading columns the templated scatter never fills.
+        // The inline second-derivative programme is quadratic in the parameter
+        // count, so it only has a chance of fitting the 16-bit SSA space on
+        // small circuits. Above `INLINE_HESS_MAX_DEVICES` the templated
+        // programme is used directly, which also avoids paying for a doomed
+        // compile before falling back.
+        const INLINE_HESS_MAX_DEVICES: usize = 24;
+        let hess = if template_instancing_enabled()
+            && netlist.devices().len() >= TEMPLATE_MIN_DEVICES
+            && netlist.devices().len() <= INLINE_HESS_MAX_DEVICES
+        {
+            match HessProgram::compile(netlist, dc) {
+                Ok(inline) => inline,
+                Err(_) => {
+                    let tpl = TemplatedHess::compile(netlist, dc)?;
+                    HessProgram::compile_empty(netlist)?.with_templated(tpl)
+                }
+            }
+        } else if template_instancing_enabled() && netlist.devices().len() > INLINE_HESS_MAX_DEVICES
+        {
+            let tpl = TemplatedHess::compile(netlist, dc)?;
+            HessProgram::compile_empty(netlist)?.with_templated(tpl)
+        } else {
+            HessProgram::compile(netlist, dc)?
+        };
         let (value_derivs, expr_partial_program, expr_partial_map) =
             compile_value_derivs(dc, &template, netlist)?;
 
@@ -1827,6 +1934,18 @@ impl CoupledDcAcAdjointPlan {
         g_direct: &mut [f64],
     ) {
         let n = self.dc.unknowns();
+        if std::env::var("ZYM_HC").is_ok() {
+            eprintln!(
+                "[HC0] targets={} stamps={} w_g_nz={}/{} w_c_nz={}/{} entries={}",
+                self.targets.len(),
+                self.stamps.len(),
+                w_g.iter().filter(|v| v.abs() > 1e-30).count(),
+                w_g.len(),
+                w_c.iter().filter(|v| v.abs() > 1e-30).count(),
+                w_c.len(),
+                self.hess.entries.len()
+            );
+        }
         let out = |k: usize| hess[k * w + lane];
         for (e, entry) in self.hess.entries.iter().enumerate() {
             let value = out(e);
@@ -1863,12 +1982,20 @@ impl CoupledDcAcAdjointPlan {
                 HessTarget::MixedCurrent { device, j, param } => {
                     let base = self.device_port_base[device as usize] as usize;
                     let wj = w_g[base + j as usize];
-                    g_direct[param as usize] += wj * value;
+                    // `value` is `d²I/(dv_j dslot)`; the entry's `scale` is
+                    // `dslot/dparam`, so the chain rule gives the parameter
+                    // derivative. On the inline path `scale` is 1 because the
+                    // partial was already taken wrt the parameter itself.
+                    g_direct[param as usize] += wj * value * self.hess.entries[e].scale;
                 }
                 HessTarget::MixedCharge { charge, j, param } => {
                     let base = self.charge_port_base[charge as usize] as usize;
                     let wj = w_c[base + j as usize];
-                    g_direct[param as usize] += wj * value;
+                    // `value` is `d²Q/(dv_j dslot)`; the entry's `scale` carries
+                    // `dslot/dparam`, exactly as for `MixedCurrent`. Dropping it
+                    // made every affine-bound charge sensitivity wrong by the
+                    // slot's scale factor.
+                    g_direct[param as usize] += wj * value * self.hess.entries[e].scale;
                 }
             }
         }
@@ -2137,6 +2264,7 @@ impl HessProgram {
                             j: j as u32,
                             l: l as u32,
                         },
+                        scale: 1.0,
                     });
                 }
                 for &param in params {
@@ -2155,6 +2283,7 @@ impl HessProgram {
                             j: j as u32,
                             param: param_index(netlist, dc, param)?,
                         },
+                        scale: 1.0,
                     });
                 }
             }
@@ -2194,6 +2323,7 @@ impl HessProgram {
                             j: j as u32,
                             l: l as u32,
                         },
+                        scale: 1.0,
                     });
                 }
                 for &param in params {
@@ -2212,6 +2342,7 @@ impl HessProgram {
                             j: j as u32,
                             param: param_index(netlist, dc, param)?,
                         },
+                        scale: 1.0,
                     });
                 }
             }
@@ -2271,11 +2402,62 @@ impl HessProgram {
             entries,
             device_ports,
             charge_ports,
+            templated: None,
         })
     }
 
     pub(crate) fn len(&self) -> usize {
         self.n_outs
+    }
+
+    /// Builds the scatter bookkeeping of a full Hessian programme but with an
+    /// **empty** inline programme.
+    ///
+    /// Used when templating serves the second derivatives: the entry list (and
+    /// therefore `accumulate_hess`) is unchanged, while the compiled programme
+    /// carries only one body per equation shape.
+    pub(crate) fn compile_empty(netlist: &NonlinearNetlist) -> Result<Self, CircuitError> {
+        let mut device_ports: Vec<Vec<(NodeId, NodeId)>> =
+            Vec::with_capacity(netlist.devices().len());
+        for device in netlist.devices() {
+            device_ports.push(device.ports.clone());
+        }
+        let mut charge_ports: Vec<Vec<(NodeId, NodeId)>> =
+            Vec::with_capacity(netlist.charges().len());
+        for charge in netlist.charges() {
+            charge_ports.push(charge.ports.clone());
+        }
+        Ok(Self {
+            program: AdjointProgram::empty(),
+            n_outs: 0,
+            n_inputs: 0,
+            inputs: Vec::new(),
+            entries: Vec::new(),
+            device_ports,
+            charge_ports,
+            templated: None,
+        })
+    }
+
+    /// Attaches the templated programme set and sizes the output space from it.
+    ///
+    /// `entries` must be in exactly the same order as `t.outputs`, because
+    /// `accumulate_hess` walks `entries` and reads output row `e` — that is what
+    /// keeps the existing scatter code valid on the templated path.
+    pub(crate) fn with_templated(mut self, t: Option<TemplatedHess>) -> Self {
+        if let Some(t) = t {
+            self.n_outs = t.outputs.len();
+            self.entries = t
+                .outputs
+                .iter()
+                .map(|o| HessEntry {
+                    target: o.target,
+                    scale: o.scale,
+                })
+                .collect();
+            self.templated = Some(t);
+        }
+        self
     }
 
     /// Evaluates the second-derivative programme for `n_corners` corners,
@@ -2301,6 +2483,9 @@ impl HessProgram {
         } else {
             x_star.len() / n_corners
         };
+        if let Some(tpl) = &self.templated {
+            return tpl.eval_block(x_star, params, n_corners, n_params, kernel, out);
+        }
         HESS_SCRATCH.with(|cell| -> Result<(), CircuitError> {
             let mut scratch = cell.borrow_mut();
             if scratch.vars.len() < self.n_inputs * w {
@@ -2505,6 +2690,432 @@ pub(crate) fn compile_value_derivs(
             map.push((index as u32, p as u32));
         }
     }
-    let program = AdjointProgram::compile(arena, &[], &partials, params, false)?;
+    // The partial list is `#ac_exprs x #params`, which overflows the 16-bit SSA
+    // space on large circuits. When equation-signature templating is available
+    // the *distinct* AC value expressions collapse onto one body per shape, so
+    // the differentiated set stays O(#shapes x #active_slots).
+    let program = match AdjointProgram::compile(arena, &[], &partials, params, false) {
+        Ok(p) => p,
+        Err(CircuitError::Jit(zym_jit::JitError::TooLarge { .. })) => {
+            let reduced = reduce_partials_by_shape(netlist, &partials, &mut map);
+            match reduced {
+                Some(ids) => AdjointProgram::compile(arena, &[], &ids, params, false)?,
+                None => {
+                    return Err(CircuitError::Jit(zym_jit::JitError::TooLarge {
+                        what: "ac value partials",
+                        count: partials.len(),
+                    }))
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
     Ok((out, Some(program), map))
+}
+
+/// Collapses duplicate `d(value)/dp` rows onto their first occurrence.
+///
+/// Identical AC element values appear once per instance of an equation shape,
+/// and their parameter partials are then *structurally identical*, so the arena
+/// interns them to the same `ExprId`. Keeping one row per distinct `ExprId` and
+/// remapping `map` in place is lossless: `map[row] = (ac_expr, param)` is what
+/// the contraction step reads, and duplicate rows carry duplicate information.
+///
+/// Returns the deduplicated expression list, or `None` when nothing collapsed
+/// (in which case the caller reports the original overflow).
+fn reduce_partials_by_shape(
+    netlist: &NonlinearNetlist,
+    partials: &[ExprId],
+    map: &mut Vec<(u32, u32)>,
+) -> Option<Vec<ExprId>> {
+    let arena = netlist.arena();
+    let mut first: std::collections::HashMap<ExprId, u32> = std::collections::HashMap::new();
+    let mut keep: Vec<ExprId> = Vec::new();
+    let mut remap: Vec<(u32, u32)> = Vec::with_capacity(map.len());
+    for (row, &expr) in partials.iter().enumerate() {
+        if first.contains_key(&expr) {
+            continue;
+        }
+        let new_index = keep.len() as u32;
+        first.insert(expr, new_index);
+        keep.push(expr);
+        remap.push(map[row]);
+    }
+    if keep.len() == partials.len() {
+        return None;
+    }
+    *map = remap;
+    let _ = arena;
+    Some(keep)
+}
+
+/// Device count at which the templated second-derivative path takes over.
+///
+/// The inline fused programme overflows at 12 devices (measured: 12 -> 65,536
+/// SSA ops, 8 -> OK), so the switch sits just below that. Small circuits keep
+/// the exact inline path and their proven numerics.
+pub(crate) const TEMPLATE_MIN_DEVICES: usize = 4;
+
+/// Whether equation-signature device templating is enabled.
+///
+/// **On by default.** The templated second-derivative programme is O(1) in
+/// transistor count (measured flat at ~3.4k SSA ops from 4 to 200 devices) and
+/// its VJP reproduces the inline gradient and matches central finite
+/// differences (`tests/device_template.rs::templated_vjp_matches_finite_differences`,
+/// rel < 1e-6).
+///
+/// `ZYM_DEVICE_TEMPLATES=0|off|false` forces the inline path back on, which is
+/// useful for A/B parity checks.
+pub(crate) fn template_instancing_enabled() -> bool {
+    !matches!(
+        std::env::var("ZYM_DEVICE_TEMPLATES").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    )
+}
+
+/// `V(node)` of corner `case` in the corner-major DC solution.
+#[inline]
+fn v_at(x_star: &[f64], n: usize, case: usize, node: NodeId) -> f64 {
+    match node {
+        GND => 0.0,
+        _ => x_star[case * n + node.0 as usize],
+    }
+}
+
+impl TemplatedHess {
+    /// Evaluates every shape programme for `n_corners` corners and scatters the
+    /// results into the plan's `[entry][lane]` output layout.
+    ///
+    /// The first `n_ports * n_slots` programme inputs are the shape's port
+    /// voltages and local slots; both are gathered per instance from the DC
+    /// solution and the corner parameter vector. Nothing is allocated here.
+    pub(crate) fn eval_block(
+        &self,
+        x_star: &[f64],
+        params: &[f64],
+        n_corners: usize,
+        n_params: usize,
+        kernel: RealKernel,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let w = kernel.width().max(1);
+        let n_blocks = n_corners.div_ceil(w);
+        if self.outputs.is_empty() || n_blocks == 0 {
+            return Ok(());
+        }
+        let n = if n_corners == 0 {
+            0
+        } else {
+            x_star.len() / n_corners
+        };
+        let n_slots = crate::device_template::ekv_slot::COUNT;
+        TPL_SCRATCH.with(|cell| -> Result<(), CircuitError> {
+            let mut scratch = cell.borrow_mut();
+            for shape in 0..self.programs.len() {
+                let program = &self.programs[shape];
+                let n_in = 3 + n_slots;
+                let n_out = program.output_count();
+                if n_out == 0 {
+                    continue;
+                }
+                if scratch.vars.len() < n_in * w {
+                    scratch.vars.resize(n_in * w, 0.0);
+                }
+                if scratch.outs.len() < n_out * w {
+                    scratch.outs.resize(n_out * w, 0.0);
+                }
+                // Instances of this shape, in ascending order so the lane layout
+                // is deterministic.
+                let insts = &self.shape_instances[shape];
+                if insts.is_empty() {
+                    continue;
+                }
+                let vars_ptr = scratch.vars.as_ptr();
+                let outs_ptr = scratch.outs.as_mut_ptr();
+                scratch.var_ptrs.clear();
+                for i in 0..n_in {
+                    scratch.var_ptrs.push(unsafe { vars_ptr.add(i * w) });
+                }
+                scratch.out_ptrs.clear();
+                for i in 0..n_out {
+                    scratch.out_ptrs.push(unsafe { outs_ptr.add(i * w) });
+                }
+                for block in 0..n_blocks {
+                    let case0 = block * w;
+                    // The output layout is `[block][entry][corner-lane]`, so the
+                    // `w` SIMD lanes carry **corners of one instance**, not
+                    // instances. Evaluating instance-by-instance is what makes
+                    // every entry land in its own column; packing instances into
+                    // the lanes would collapse all but lane 0 once there are
+                    // more instances than corners (which is the single-corner
+                    // case, and exactly the bug this replaces).
+                    for &inst in insts {
+                        for lane in 0..w {
+                            let case = case0 + lane.min((n_corners - case0).saturating_sub(1));
+                            let ports = self.ports[inst as usize];
+                            let v = |pair: [NodeId; 2]| -> f64 {
+                                v_at(x_star, n, case, pair[0]) - v_at(x_star, n, case, pair[1])
+                            };
+                            scratch.vars[lane] = v(ports[0]);
+                            scratch.vars[w + lane] = v(ports[1]);
+                            scratch.vars[2 * w + lane] = v(ports[2]);
+                            let bindings = &self.slots[inst as usize];
+                            let params_lane = &params[case * n_params..(case + 1) * n_params];
+                            for k in 0..n_slots {
+                                let value = match bindings.get(k) {
+                                    Some(b) => b.resolve(params_lane),
+                                    None => 0.0,
+                                };
+                                scratch.vars[(3 + k) * w + lane] = value;
+                            }
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        let dst_base = block * self.outputs.len() * w;
+                        for (e, o) in self.outputs.iter().enumerate() {
+                            if o.shape != shape as u32 || o.inst != inst {
+                                continue;
+                            }
+                            let src = o.local as usize * w;
+                            let dst = dst_base + e * w;
+                            if src + w <= scratch.outs.len() && dst + w <= out.len() {
+                                out[dst..dst + w].copy_from_slice(&scratch.outs[src..src + w]);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Compiles the per-shape programmes for `netlist`.
+    ///
+    /// Returns `None` when there is nothing templatable, in which case the
+    /// plan keeps the inline path untouched.
+    pub(crate) fn compile(
+        netlist: &NonlinearNetlist,
+        _dc: &NonlinearDcPlan,
+    ) -> Result<Option<Self>, CircuitError> {
+        let set = crate::device_template::collect_ekv_templates(netlist);
+        if !set.active {
+            return Ok(None);
+        }
+        let arena = netlist.arena();
+        let mut programs: Vec<AdjointProgram> = Vec::with_capacity(set.templates.len());
+        let mut outputs: Vec<TemplatedOutput> = Vec::new();
+        let mut ports: Vec<[[NodeId; 2]; 4]> = vec![[[GND; 2]; 4]; netlist.devices().len()];
+        // Per-instance card bindings: every slot of every device, so each lane
+        // can resolve its own flavor/geometry/mismatch instead of inheriting a
+        // constant table.
+        let mut slots: Vec<Vec<crate::device_template::ParamBinding>> =
+            vec![Vec::new(); netlist.devices().len()];
+
+        // Port and slot symbols are the programme's inputs.
+        let mut input_symbols: Vec<SymbolId> = Vec::new();
+        for j in 0..3 {
+            input_symbols.push(arena.symbol(&NonlinearNetlist::port_symbol_name(j)));
+        }
+        for k in 0..crate::device_template::ekv_slot::COUNT {
+            input_symbols.push(arena.symbol(&crate::device_template::slot_symbol_name(k)));
+        }
+
+        for (shape, t) in set.templates.iter().enumerate() {
+            let Some(inst) = set.instances.iter().find(|i| i.template as usize == shape) else {
+                return Err(CircuitError::Shape(
+                    "template has no instance to derive its body from".into(),
+                ));
+            };
+            let values = netlist.ekv_values_of(inst.device).ok_or_else(|| {
+                CircuitError::Shape("templated device is missing its EKV card".into())
+            })?;
+            let body = crate::device_template::build_template_body(
+                netlist,
+                &values,
+                t.key.feature_mask,
+                &t.active_slots,
+            )?;
+            // Everything below must use the body's OWN arena: the expressions
+            // were interned there, and `SymbolId`s are arena-local.
+            let body_arena = body.owner.arena();
+            let body_inputs: Vec<SymbolId> = {
+                let mut v: Vec<SymbolId> = (0..3)
+                    .map(|j| body_arena.symbol(&NonlinearNetlist::port_symbol_name(j)))
+                    .collect();
+                for k in 0..crate::device_template::ekv_slot::COUNT {
+                    v.push(body_arena.symbol(&crate::device_template::slot_symbol_name(k)));
+                }
+                v
+            };
+            // The programme's output order must match the `local` counter used
+            // below: state-current rows first, then mixed rows.
+            // The programme must carry EVERY row the `outputs` map will
+            // reference, in the same order: state-current, mixed-current,
+            // state-charge, mixed-charge. Emitting only the first two left the
+            // charge rows reading past the end of the evaluation buffer, which
+            // is why the coupled/noise gradients came back ~0 once the charge
+            // block existed.
+            let mut exprs: Vec<ExprId> = Vec::with_capacity(
+                body.state_current.len()
+                    + body.mixed_current.len()
+                    + body.state_charge.len()
+                    + body.mixed_charge.len(),
+            );
+            for (_, _, e) in &body.state_current {
+                exprs.push(*e);
+            }
+            for (_, _, e) in &body.mixed_current {
+                exprs.push(*e);
+            }
+            for (_, _, e) in &body.state_charge {
+                exprs.push(*e);
+            }
+            for (_, _, e) in &body.mixed_charge {
+                exprs.push(*e);
+            }
+            let program = AdjointProgram::compile(body_arena, &[], &exprs, &body_inputs, false)?;
+            let _ = (&input_symbols, arena);
+            // Map shape-local outputs onto every instance of this shape, and
+            // build the matching `entries` list in the SAME order so the
+            // existing scatter (`accumulate_hess`) works unchanged.
+            for i in set
+                .instances
+                .iter()
+                .filter(|i| i.template as usize == shape)
+            {
+                let dev = i.device;
+                let [d, g, s, b] = i.nodes;
+                ports[dev] = [[g, b], [s, b], [d, b], [d, s]];
+                slots[dev] = i.slots.clone();
+                let mut local = 0u32;
+                for (j, l, _) in &body.state_current {
+                    outputs.push(TemplatedOutput {
+                        shape: shape as u32,
+                        local,
+                        inst: dev as u32,
+                        target: HessTarget::StateCurrent {
+                            device: dev as u32,
+                            j: *j,
+                            l: *l,
+                        },
+                        scale: 1.0,
+                    });
+                    local += 1;
+                }
+                // Mixed `d²I/(dv dslot)` rows contribute to the *parameter*
+                // gradient through the instance's binding: `Global(p)` maps
+                // `dslot/dp = 1`, `Affine { scale, .. }` maps `scale`, and a
+                // `Const` slot contributes nothing. This is the chain rule that
+                // replaces the per-device `d²I/(dv dp)` trees.
+                for (j, slot, _) in &body.mixed_current {
+                    // `local` indexes the shape programme's output list, which
+                    // contains a row for EVERY mixed entry, whether or not this
+                    // particular instance's binding is parametric. Advancing it
+                    // before the `continue` keeps the mapping aligned; skipping
+                    // the increment shifts every later row.
+                    let local_here = local;
+                    local += 1;
+                    let binding = i
+                        .slots
+                        .get(*slot as usize)
+                        .copied()
+                        .unwrap_or(crate::device_template::ParamBinding::Const(0.0));
+                    let Some((param, scale)) = binding.param_derivative() else {
+                        continue;
+                    };
+                    outputs.push(TemplatedOutput {
+                        shape: shape as u32,
+                        local: local_here,
+                        inst: dev as u32,
+                        target: HessTarget::MixedCurrent {
+                            device: dev as u32,
+                            j: *j,
+                            param,
+                        },
+                        scale,
+                    });
+                }
+                // Charge-Hessian rows for this instance, appended after its
+                // current rows so `local` keeps matching the programme order.
+                // The body's charge indices belong to its own scratch netlist.
+                // The real netlist's indices come from the device's MOS record,
+                // in the same (gate, drain, source) order.
+                let real_charges: Vec<usize> = netlist
+                    .mos_devices()
+                    .iter()
+                    .find(|r| r.device == dev)
+                    .map(|r| {
+                        [r.gate_charge, r.drain_charge, r.source_charge]
+                            .into_iter()
+                            .flatten()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rows_per_charge = body.state_charge.len() / real_charges.len().max(1);
+                for (ri, (j, l, _)) in body.state_charge.iter().enumerate() {
+                    let local_here = local;
+                    local += 1;
+                    let Some(&charge_index) = real_charges.get(ri / rows_per_charge.max(1)) else {
+                        continue;
+                    };
+                    outputs.push(TemplatedOutput {
+                        shape: shape as u32,
+                        local: local_here,
+                        inst: dev as u32,
+                        target: HessTarget::StateCharge {
+                            charge: charge_index as u32,
+                            j: *j,
+                            l: *l,
+                        },
+                        scale: 1.0,
+                    });
+                }
+                let rows_per_mixed = body.mixed_charge.len() / real_charges.len().max(1);
+                for (ri, (j, slot, _)) in body.mixed_charge.iter().enumerate() {
+                    let local_here = local;
+                    local += 1;
+                    let binding = i
+                        .slots
+                        .get(*slot as usize)
+                        .copied()
+                        .unwrap_or(crate::device_template::ParamBinding::Const(0.0));
+                    let Some((param, scale)) = binding.param_derivative() else {
+                        continue;
+                    };
+                    let Some(&charge_index) = real_charges.get(ri / rows_per_mixed.max(1)) else {
+                        continue;
+                    };
+                    outputs.push(TemplatedOutput {
+                        shape: shape as u32,
+                        local: local_here,
+                        inst: dev as u32,
+                        target: HessTarget::MixedCharge {
+                            charge: charge_index as u32,
+                            j: *j,
+                            param,
+                        },
+                        scale,
+                    });
+                }
+            }
+            programs.push(program);
+        }
+        // Precompute the per-shape instance lists (ascending, deduplicated) so
+        // `eval_block` never allocates.
+        let mut shape_instances: Vec<Vec<u32>> = vec![Vec::new(); programs.len()];
+        for (idx, inst) in set.instances.iter().enumerate() {
+            shape_instances[inst.template as usize].push(idx as u32);
+        }
+        for v in shape_instances.iter_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        Ok(Some(Self {
+            programs,
+            outputs,
+            ports,
+            shape_instances,
+            slots,
+        }))
+    }
 }

@@ -178,6 +178,67 @@ fn ekv_rf_amp() -> (NonlinearNetlist, usize) {
     (net, o2.0 as usize - 1)
 }
 
+/// 50-transistor circuit mixing six EKV process flavors, each device carrying
+/// its own Pelgrom mismatch parameter and sharing design-variable widths.
+///
+/// This is the Batch C12h stress fixture: six flavors (LVT / SVT / HVT / native
+/// / 3.3V-N / 3.3V-P) collapse onto **two** equation shapes, so the compiled
+/// second-derivative programme is flat in transistor count.
+fn ekv_multi_flavor(n: usize) -> (NonlinearNetlist, usize) {
+    const FLAVORS: [(f64, f64, f64, bool); 6] = [
+        (0.35, 2.05e-4, 0.46, false),
+        (0.45, 2.05e-4, 0.46, false),
+        (0.55, 0.50e-4, 0.53, true),
+        (0.05, 2.05e-4, 0.46, false),
+        (0.60, 2.60e-4, 0.50, false),
+        (0.70, 0.60e-4, 0.55, true),
+    ];
+    let mut net = NonlinearNetlist::new();
+    for i in 0..n {
+        net.param(&format!("dvt_{i}"));
+    }
+    for k in 0..15 {
+        net.param(&format!("w_{k}"));
+    }
+    let vdd = net.node("vdd");
+    let g = net.node("g");
+    net.add_vsrc(vdd, GND, 1.8);
+    net.add_vsrc(g, GND, 0.9);
+    for i in 0..n {
+        let d = net.node(&format!("d{i}"));
+        net.add_resistor(d, vdd, 1e4);
+        let (vto, kp, gamma, pmos) = FLAVORS[i % FLAVORS.len()];
+        let mut v = EkvMosValues::new();
+        v.w = ElemValue::Sym(net.param(&format!("w_{}", i % 15)));
+        v.l = 0.5e-6.into();
+        v.kp = kp.into();
+        v.vto = if pmos { -vto } else { vto }.into();
+        v.n = 1.3.into();
+        v.gamma = gamma.into();
+        v.lambda = 0.037.into();
+        v.cox = 8.5e-3.into();
+        v.cgso = 1e-10.into();
+        v.cgdo = 1e-10.into();
+        v.cgbo = 1e-10.into();
+        v.cbd = 1e-15.into();
+        v.cbs = 1e-15.into();
+        v.dibl = 0.008.into();
+        v.theta = 0.059.into();
+        v.lambda_clm = 0.0048.into();
+        v.v_clm = 0.5.into();
+        v.ntnoi = 1.0.into();
+        v.n0 = 1.0.into();
+        v.ucrit = 0.0.into();
+        v.dvt = ElemValue::Sym(net.param(&format!("dvt_{i}")));
+        if pmos {
+            v.polarity = zym_circuit::ekv::MosPolarity::Pmos;
+        }
+        net.add_ekv_mos_values(d, g, GND, GND, &v).expect("mos");
+    }
+    let probe = NodeId(net.net().nodes() - 1);
+    (net, probe.0 as usize - 1)
+}
+
 fn main() {
     let modes = [
         SimdMode::Off,
@@ -472,5 +533,59 @@ fn main() {
             vjp / fwd
         );
         println!("  vjp failed {}", rv.failed);
+    }
+    // ------------------------------------------------------------------
+    // Batch C12h: 50-transistor six-flavor circuit.
+    //
+    // `compile` is the coupled DC->AC plan (the programme that used to overflow
+    // `zym_jit`'s 16-bit SSA space). Only the design-variable widths and the
+    // shared `UT` are swept: the per-device `dvt_i` mismatch parameters are
+    // distinct per lane, which is the case templating exists for.
+    // ------------------------------------------------------------------
+    {
+        let (net, probe) = ekv_multi_flavor(50);
+        let t0 = Instant::now();
+        let plan = net.compile_dc_ac_adjoint_plan(&[NodeId(probe as u32 + 1)]);
+        let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+        match plan {
+            Ok(plan) => {
+                let n_params = plan.num_params();
+                let mut x = vec![0.0f64; n_params];
+                let w_ref = 4e-6;
+                for (i, name) in plan.param_names().iter().enumerate() {
+                    if let Some(k) = name.strip_prefix("w_") {
+                        if k.parse::<u32>().is_ok() {
+                            x[i] = w_ref;
+                        }
+                    }
+                }
+                let om = vec![2.0 * std::f64::consts::PI * 1.0e3];
+                let n_probes = plan.num_probes();
+                let ac_len = om.len() * n_probes;
+                let z = vec![0.0f64; ac_len];
+                let cfg = DcSolveConfig::default();
+                let mut dc = vec![0.0; n_probes];
+                let mut re = vec![0.0; ac_len];
+                let mut im = vec![0.0; ac_len];
+                let mut g = vec![0.0; n_params];
+                for mode in modes {
+                    let t = Instant::now();
+                    let reps = 20;
+                    for _ in 0..reps {
+                        plan.solve_dc_ac_vjp_into(
+                            &x, 1, &om, &z, &z, None, &mut dc, &mut re, &mut im, &mut g, &cfg, mode,
+                        )
+                        .expect("vjp");
+                    }
+                    println!(
+                        "c12h 50fet 6flavor  compile={compile_ms:8.2} ms  {:?} vjp={:8.3} ms",
+                        mode,
+                        t.elapsed().as_secs_f64() * 1e3 / reps as f64
+                    );
+                }
+                let _ = n_params;
+            }
+            Err(e) => println!("c12h 50fet 6flavor compile={compile_ms:.2} ms ERR {e}"),
+        }
     }
 }

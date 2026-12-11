@@ -931,7 +931,11 @@ impl NonlinearNetlist {
         values: &EkvMosValues,
     ) -> Result<usize, CircuitError> {
         let params = self.ekv_params(values)?;
-        self.add_ekv_mos(d, g, s, b, &params)
+        let device = self.add_ekv_mos(d, g, s, b, &params)?;
+        // Retain the value-level card so the device-template collector can
+        // build an equation signature and per-slot bindings later.
+        self.ekv_values.push((device, values.clone()));
+        Ok(device)
     }
 
     /// Registered MOSFETs in insertion order.
@@ -1379,7 +1383,12 @@ impl NonlinearNetlist {
             zero
         };
         let noise_name = format!("m{device}");
-        self.add_noise_source(d, s, &ports, thermal, flicker, p.ef, &noise_name);
+        let noise_index = self.add_noise_source(d, s, &ports, thermal, flicker, p.ef, &noise_name);
+        // Tag the source with its device so the template engine can serve its
+        // PSD partials from one shape body instead of one tree per device.
+        if let Some(spec) = self.noise_sources_mut().get_mut(noise_index) {
+            spec.device = Some(device);
+        }
 
         // ---- operating-point metadata -------------------------------------
         // `vdsat` carries the velocity-saturated pinch-off when `UCRIT > 0`.
@@ -1408,4 +1417,154 @@ impl NonlinearNetlist {
         });
         Ok(device)
     }
+}
+
+// ----------------------------------------------------------------------
+// Equation-signature templates (Batch C12h)
+// ----------------------------------------------------------------------
+
+impl NonlinearNetlist {
+    /// Builds one EKV device whose every model/geometry/mismatch parameter is a
+    /// *placeholder symbol*, so the resulting AST depends only on the equation
+    /// shape and not on any card value.
+    ///
+    /// The device is added to `self` (a scratch netlist owned by the template
+    /// compiler) with terminals `(d, g, s, b)` supplied by the caller. Slot `k`
+    /// of [`crate::device_template::ekv_slot`] is interned as the symbol
+    /// `__zym_tpl_s<k>`; the resulting `current` expression and charge list are
+    /// returned so the caller can move them into the real netlist's arena.
+    /// The intrinsic channel charges `(gate, drain, source)` of the template
+    /// device, in the order `MosDeviceRecord` registers them.
+    ///
+    /// `NoisePlan` contracts the *charge* transcapacitance of every intrinsic
+    /// terminal, so all three must be differentiated — only differentiating the
+    /// gate charge silently drops two thirds of the charge-Hessian term.
+    pub(crate) fn intrinsic_charges_of(&self) -> Vec<(usize, ExprId)> {
+        let Some(record) = self.mos_devices.last() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for idx in [
+            record.gate_charge,
+            record.drain_charge,
+            record.source_charge,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(charge) = self.charges().get(idx) {
+                out.push((idx, charge.charge));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn add_ekv_mos_template(
+        &mut self,
+        d: NodeId,
+        g: NodeId,
+        s: NodeId,
+        b: NodeId,
+        polarity: MosPolarity,
+        features: u32,
+    ) -> Result<EkvTemplateBody, CircuitError> {
+        use crate::device_template::{ekv_slot as S, feature, slot_symbol};
+        let sym = |k: usize| ElemValue::Sym(slot_symbol(self.arena(), k));
+        let zero = ElemValue::Numeric(0.0);
+        let one = ElemValue::Numeric(1.0);
+
+        // Feature-bypass decisions come from the KEY, never from a card value:
+        // every instance sharing this template has the same bypass shape, so
+        // the default AST (and therefore the C12d/C12f fast paths) still holds.
+        let has = |f: u32| features & f != 0;
+        let mut values = EkvMosValues::new();
+        values.polarity = polarity;
+        values.w = sym(S::W);
+        values.l = sym(S::L);
+        values.kp = sym(S::KP);
+        values.vto = sym(S::VTO);
+        values.n = sym(S::N);
+        values.lambda = sym(S::LAMBDA);
+        values.ut = sym(S::UT);
+        values.gamma = if has(feature::HAS_BODY) {
+            sym(S::GAMMA)
+        } else {
+            zero.clone()
+        };
+        values.phi = sym(S::PHI);
+        values.dvt = sym(S::DVT);
+        values.dbeta = sym(S::DBETA);
+        values.cox = if has(feature::HAS_CHARGE) {
+            sym(S::COX)
+        } else {
+            zero.clone()
+        };
+        values.cgso = sym(S::CGSO);
+        values.cgdo = sym(S::CGDO);
+        values.cgbo = sym(S::CGBO);
+        values.cbd = sym(S::CBD);
+        values.cbs = sym(S::CBS);
+        values.pb = sym(S::PB);
+        values.mj = sym(S::MJ);
+        values.fc = sym(S::FC);
+        values.kf = if has(feature::HAS_FLICKER) {
+            sym(S::KF)
+        } else {
+            zero.clone()
+        };
+        values.af = sym(S::AF);
+        values.ef = 1.0;
+        values.dibl = if has(feature::HAS_DIBL) {
+            sym(S::DIBL)
+        } else {
+            zero.clone()
+        };
+        values.theta = if has(feature::HAS_THETA) {
+            sym(S::THETA)
+        } else {
+            zero.clone()
+        };
+        values.lambda_clm = if has(feature::HAS_CLM) {
+            sym(S::LAMBDA_CLM)
+        } else {
+            zero.clone()
+        };
+        values.v_clm = sym(S::V_CLM);
+        values.ntnoi = if has(feature::HAS_NTNOI) {
+            sym(S::NTNOI)
+        } else {
+            one.clone()
+        };
+        values.n0 = if has(feature::HAS_N0) {
+            sym(S::N0)
+        } else {
+            one
+        };
+        values.ucrit = if has(feature::HAS_UCRIT) {
+            sym(S::UCRIT)
+        } else {
+            zero.clone()
+        };
+        values.dl = if has(feature::HAS_DL) {
+            sym(S::DL)
+        } else {
+            zero.clone()
+        };
+        values.dlc = if has(feature::HAS_DLC) {
+            sym(S::DLC)
+        } else {
+            zero
+        };
+
+        let device = self.add_ekv_mos_values(d, g, s, b, &values)?;
+        let current = self.devices()[device].current;
+        let _ = device;
+        Ok(EkvTemplateBody { current })
+    }
+}
+
+/// One templated EKV device, as built inside the scratch netlist.
+pub(crate) struct EkvTemplateBody {
+    /// The slot-parameterized channel-current expression.
+    pub current: ExprId,
 }

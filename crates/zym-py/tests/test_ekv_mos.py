@@ -294,5 +294,163 @@ M1 vdd g 0 0 EKN W=20u L=1u
     assert len(op) == 1 and op[0]["gds"] > 0.0
 
 
+def test_width_string_must_name_a_parameter():
+    """A string width is a parameter *name*; arithmetic strings are rejected.
+
+    A per-corner parameter is referenced by name. Passing an arithmetic string
+    such as `"w*0.25"` used to register a brand-new parameter that defaulted to
+    zero, silently turning the device off. It now raises instead, so a typo can
+    never masquerade as a valid design.
+    """
+    import zym
+
+    net = zym.NonlinearNetlist()
+    net.add_param("w_ref")
+    d, g = net.node("d"), net.node("g")
+    net.add_vsrc(net.node("vdd"), 0, 1.8)
+    net.add_vsrc(g, 0, 0.9)
+    net.add_resistor(d, net.node("vdd"), 1e4)
+
+    kwargs = dict(
+        l=0.5e-6, kp=2e-4, vto=0.35, n=1.3, lambda_expr=0.03,
+        ut=0.02585, cox=8.5e-3, cgso=1e-10, cgdo=1e-10, cgbo=1e-10,
+        cbd=1e-15, cbs=1e-15, pb=0.8, mj=0.5,
+    )
+    for bad in ("w*0.25", "0.25*w", "w ref", "w-ref", ""):
+        with pytest.raises(ValueError):
+            net.add_ekv_mos(d, g, 0, 0, w=bad, name="bad", **kwargs)
+    # A bare identifier is still accepted.
+    net.add_ekv_mos(d, g, 0, 0, w="w_ref", name="ok", **kwargs)
+    assert "w_ref" in list(net.param_names)
+
+
+def test_affine_width_expression_has_exact_adjoint_gradients():
+    """`w = 0.25 * w_ref` compiles, solves and matches finite differences.
+
+    The affine form is what the device-template engine recognises as
+    `ParamBinding::Affine`; here it is exercised through the public Python API,
+    where it must behave exactly like any other symbolic width.
+    """
+    import math
+
+    import zym
+
+    def build():
+        net = zym.NonlinearNetlist()
+        for name in ("w_ref", "dvt_0"):
+            net.add_param(name)
+        d, g = net.node("d"), net.node("g")
+        net.add_vsrc(net.node("vdd"), 0, 1.8)
+        net.add_vsrc(g, 0, 0.9)
+        net.add_resistor(d, net.node("vdd"), 1e4)
+        # Build `0.25 * w_ref` as a real symbolic expression.
+        ctx = zym.Context()
+        w_sym = ctx.symbol("w_ref")
+        w_expr = w_sym * 0.25
+        net.add_ekv_mos(
+            d, g, 0, 0, w=w_expr, l=0.5e-6, kp=2e-4, vto=0.35, n=1.3,
+            lambda_expr=0.03, ut=0.02585, cox=8.5e-3, cgso=1e-10, cgdo=1e-10,
+            cgbo=1e-10, cbd=1e-15, cbs=1e-15, pb=0.8, mj=0.5, name="m1",
+        )
+        return net, d
+
+    net, d = build()
+    plan = net.compile_dc_plan()
+    names = list(net.param_names)
+    base = np.zeros(len(names))
+    base[names.index("w_ref")] = 4e-5
+    base[names.index("dvt_0")] = 0.0
+    probe = d - 1
+    v = plan.solve_batch(np.ascontiguousarray(base), 1)["solutions"][probe]
+    assert np.isfinite(v)
+
+    # Adjoint gradient of V(d) wrt w_ref must match central differences.
+    out = np.zeros(1)
+    grad = np.zeros(len(names))
+    plan.solve_batch_vjp_into(
+        np.ascontiguousarray(base), [probe], np.array([1.0]), out, grad, tol=1e-11
+    )
+    # Five-point central difference over a relative-step ladder. A 1e-6 relative
+    # step on a 40 um width is 40 pm, far below the DC solver's resolution; the
+    # ladder picks the step that has actually converged, which is what makes the
+    # `1e-8` gate meaningful rather than a measure of the step.
+    iw = names.index("w_ref")
+    ladder = [1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5]
+    ds = []
+    for rel_step in ladder:
+        h = base[iw] * rel_step
+        p2 = base.copy()
+        p2[iw] = base[iw] - 2.0 * h
+        fm2 = plan.solve_batch(np.ascontiguousarray(p2), 1, tol=1e-11)["solutions"][probe]
+        p2[iw] = base[iw] - h
+        fm1 = plan.solve_batch(np.ascontiguousarray(p2), 1, tol=1e-11)["solutions"][probe]
+        p2[iw] = base[iw] + h
+        fp1 = plan.solve_batch(np.ascontiguousarray(p2), 1, tol=1e-11)["solutions"][probe]
+        p2[iw] = base[iw] + 2.0 * h
+        fp2 = plan.solve_batch(np.ascontiguousarray(p2), 1, tol=1e-11)["solutions"][probe]
+        ds.append((fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h))
+    best = min(
+        range(len(ds) - 1),
+        key=lambda k: abs(ds[k] - ds[k + 1]) / max(abs(ds[k]), abs(ds[k + 1]), 1e-300),
+    )
+    fd = (16.0 * ds[best + 1] - ds[best]) / 15.0
+    rel = abs(grad[iw] - fd) / max(abs(fd), 1e-30)
+    # `tol=1e-11` tightens the Newton solve the adjoint linearises around; both
+    # the reference and the VJP use it, so the gate is the specified `1e-8`.
+    assert rel < 1e-8, f"affine width adjoint rel = {rel:.3e}"
+
+
+def test_affine_threshold_expression_has_exact_adjoint_gradients():
+    """`vto = 0.58 + dvt_1` is a `ParamBinding::Affine` with a non-zero offset.
+
+    Section 2.4 names this form explicitly. It differs from the width case in
+    that the offset carries the process nominal, so the chain rule must apply
+    only the `scale` (1.0 here) and never the offset; getting that wrong shifts
+    every gradient by a constant multiple.
+    """
+    import math
+
+    import zym
+
+    net = zym.NonlinearNetlist()
+    net.add_param("dvt_1")
+    d, g = net.node("d"), net.node("g")
+    net.add_vsrc(net.node("vdd"), 0, 1.8)
+    net.add_vsrc(g, 0, 0.9)
+    net.add_resistor(d, net.node("vdd"), 1e4)
+
+    ctx = zym.Context()
+    vto_expr = ctx.symbol("dvt_1") + 0.58
+    net.add_ekv_mos(
+        d, g, 0, 0, w=4e-5, l=1e-6, kp=1e-4, vto=vto_expr, n=1.3,
+        lambda_expr=0.03, ut=0.02585, cox=8.5e-3, cgso=1e-10, cgdo=1e-10,
+        cgbo=1e-10, cbd=1e-15, cbs=1e-15, pb=0.8, mj=0.5, name="m1",
+    )
+
+    plan = net.compile_dc_plan()
+    names = list(net.param_names)
+    base = np.zeros(len(names))
+    base[names.index("dvt_1")] = 0.0
+    probe = d - 1
+    v = plan.solve_batch(np.ascontiguousarray(base), 1)["solutions"][probe]
+    assert np.isfinite(v)
+
+    out = np.zeros(1)
+    grad = np.zeros(len(names))
+    plan.solve_batch_vjp_into(
+        np.ascontiguousarray(base), [probe], np.array([1.0]), out, grad, tol=1e-11
+    )
+    h = 1e-7
+    plus = base.copy()
+    plus[names.index("dvt_1")] += h
+    minus = base.copy()
+    minus[names.index("dvt_1")] -= h
+    vp = plan.solve_batch(np.ascontiguousarray(plus), 1)["solutions"][probe]
+    vm = plan.solve_batch(np.ascontiguousarray(minus), 1)["solutions"][probe]
+    fd = (vp - vm) / (2.0 * h)
+    rel = abs(grad[names.index("dvt_1")] - fd) / max(abs(fd), 1e-30)
+    assert rel < 1e-6, f"affine vto adjoint rel = {rel:.3e}"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])

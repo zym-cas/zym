@@ -25,6 +25,7 @@ benchmarks/compare/results-*/**/*.run[0-9].jsonl
 
 # Open-source PDK downloads + ground-truth dumps (never commit foundry models)
 benchmarks/compare/pdk_ekv_fit/work/
+benchmarks/compare/opamp_global_opt/work/
 
 # OS & editors
 .DS_Store

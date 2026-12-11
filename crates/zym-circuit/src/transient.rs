@@ -829,6 +829,17 @@ struct StepBufs {
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
     adj_out_ptrs: Vec<*mut f64>,
+    /// Pointer table for the device-row forward programme (which is narrower
+    /// than `n_outs` when the charge block is split out).
+    fwd_dev_ptrs: Vec<*mut f64>,
+    /// Pointer table for the split-out charge programme.
+    fwd_q_ptrs: Vec<*mut f64>,
+    /// Staging buffer for the inline forward remainder's dense scatter.
+    fwd_inline_scratch: Vec<f64>,
+    /// Pointer table for the `reverse_base` half of the reverse block.
+    rev_base_ptrs: Vec<*mut f64>,
+    /// Pointer table for the parameter-partial half.
+    rev_part_ptrs: Vec<*mut f64>,
 }
 
 impl StepBufs {
@@ -977,6 +988,9 @@ impl Default for TransientWorkerScratch {
 }
 
 thread_local! {
+    /// Scratch for the shape-templated forward rows.
+    static TPL_FWD_EVAL: std::cell::RefCell<crate::device_template::ForwardEvalScratch> =
+        const { std::cell::RefCell::new(crate::device_template::ForwardEvalScratch::new()) };
     static TRAN_WORKER: RefCell<TransientWorkerScratch> = RefCell::new(TransientWorkerScratch::default());
 }
 
@@ -1030,7 +1044,36 @@ pub struct NonlinearTransientPlan {
     n_params: usize,
     param_names: Vec<String>,
     param_symbols: Vec<SymbolId>,
+    /// Shape-templated forward rows (Batch C12h §1.5).
+    templated_forward: Option<crate::device_template::TemplatedForward>,
+    /// Dense output index of each inline forward row (empty = identity).
+    fwd_inline_map: Vec<u32>,
+    /// `node -> MNA unknown`, for the shape-body port gather.
+    fwd_node_unknown: Vec<u32>,
+    /// `[dense forward output] -> [reverse programme column]`, for the
+    /// placeholder overwrite. `reverse_base` is *not* the identity prefix of
+    /// `outputs`: the charge partials are appended after the device rows, so a
+    /// contiguous copy would misalign every row past the device block.
+    rev_dense_to_col: Vec<u32>,
+    /// Forward programme over the charge block (`Q` and `dQ/dv_j`). The device
+    /// rows live in `program`; splitting keeps each inside the SSA space.
+    charge_program: FlatProgram,
+    /// Dense output index of `charge_program`'s first row.
+    charge_program_base: u32,
+    /// Reverse programme over `reverse_base` only (the `dI/dv` rows).
+    ///
+    /// Split from [`Self::rev_partial_program`] because the two halves are each
+    /// well inside `zym_jit`'s 16-bit SSA space while their *sum* is not: at 50
+    /// devices they are 416 and 256 outputs, and a single fused programme
+    /// exceeds `65,536` operations.
     adjoint_program: crate::adjoint::AdjointProgram,
+    /// Number of `reverse_base` outputs (the offset of the first partial).
+    rev_base_outs: usize,
+    /// Total reverse output columns: `rev_base_outs + partials`.
+    rev_total_outs: usize,
+    /// Reverse programme over the parameter partials (`dI/dp`, `dQ/dp`), writing
+    /// into the columns after the base outputs.
+    rev_partial_program: crate::adjoint::AdjointProgram,
     n_devices: usize,
     adj_lin_plans: Vec<crate::adjoint::LinearBranchPlan>,
     adj_reac_plans: Vec<crate::adjoint::ReactiveBranchPlan>,
@@ -1140,7 +1183,22 @@ impl NonlinearTransientPlan {
         let mut current_stamps: Vec<CurrentStamp> = Vec::new();
         let mut jac_positions: Vec<(u32, u32, u32, bool)> = Vec::new();
         let mut used_nodes: BTreeSet<u32> = BTreeSet::new();
-        for device in netlist.devices() {
+        // Devices whose `I_d` / `dI/dv_j` rows the shape template supplies. The
+        // helper only marks a device when **every** one of its ports has a body
+        // row, so the inline placeholder can never leave a real row unfilled.
+        // Devices whose rows the shape bodies supply. Switched on together with
+        // `templated_forward` below: a placeholder row only becomes valid once
+        // the body fills it.
+        let skip_inline_devices: Vec<bool> = if crate::dc_ac_adjoint::template_instancing_enabled()
+        {
+            crate::device_template::templated_forward_devices(netlist)
+        } else {
+            vec![false; netlist.devices().len()]
+        };
+        // `(device, Some(port))` for `dI/dv_j`, `(device, None)` for `I_d`.
+        let mut fwd_owner: Vec<(u32, Option<u32>)> =
+            Vec::with_capacity(netlist.devices().len() * 4);
+        for (dev_index, device) in netlist.devices().iter().enumerate() {
             let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(device.ports.len());
             for &(cp, cn) in &device.ports {
                 let expr = if cp == cn {
@@ -1158,10 +1216,15 @@ impl NonlinearTransientPlan {
                 }
                 pairs.push((netlist.port_symbol(pairs.len()), expr));
             }
-            let current =
-                zym_rules::simplify_fast(arena, zym_rules::subs(arena, device.current, &pairs));
+            let templated_this = skip_inline_devices.get(dev_index).copied().unwrap_or(false);
+            let current = if templated_this {
+                ExprId::ZERO
+            } else {
+                zym_rules::simplify_fast(arena, zym_rules::subs(arena, device.current, &pairs))
+            };
             let current_idx = outputs.len() as u32;
             outputs.push(current);
+            fwd_owner.push((dev_index as u32, None));
             let out_p = netlist.net().node_unknown(device.out_p).map(|u| u as u32);
             let out_n = netlist.net().node_unknown(device.out_n).map(|u| u as u32);
             if let Some(row) = out_p {
@@ -1179,11 +1242,16 @@ impl NonlinearTransientPlan {
                 });
             }
             for (j, &(cp, cn)) in device.ports.iter().enumerate() {
-                let raw = zym_rules::diff(arena, device.current, netlist.port_symbol(j));
-                let raw = zym_rules::simplify_fast(arena, raw);
-                let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                let deriv = if templated_this {
+                    ExprId::ZERO
+                } else {
+                    let raw = zym_rules::diff(arena, device.current, netlist.port_symbol(j));
+                    let raw = zym_rules::simplify_fast(arena, raw);
+                    zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs))
+                };
                 let out_idx = outputs.len() as u32;
                 outputs.push(deriv);
+                fwd_owner.push((dev_index as u32, Some(j as u32)));
                 let mut push = |node: Option<u32>, col: NodeId, negate: bool| {
                     if let (Some(row), Some(col_unk)) =
                         (node, netlist.net().node_unknown(col).map(|u| u as u32))
@@ -1236,6 +1304,7 @@ impl NonlinearTransientPlan {
             let q = zym_rules::simplify_fast(arena, zym_rules::subs(arena, charge.charge, &pairs));
             let q_out = outputs.len() as u32;
             outputs.push(q);
+            fwd_owner.push((u32::MAX, None));
             charge_outs.push(q_out);
             let out_p = netlist.net().node_unknown(charge.out_p).map(|u| u as u32);
             let out_n = netlist.net().node_unknown(charge.out_n).map(|u| u as u32);
@@ -1263,6 +1332,7 @@ impl NonlinearTransientPlan {
                 let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
                 let out_idx = outputs.len() as u32;
                 outputs.push(deriv);
+                fwd_owner.push((u32::MAX, None));
                 charge_deriv_outs.push(out_idx);
                 for &(row_node, rs) in &[(charge.out_p, 1.0f64), (charge.out_n, -1.0f64)] {
                     let Some(row) = netlist.net().node_unknown(row_node).map(|u| u as u32) else {
@@ -1293,6 +1363,7 @@ impl NonlinearTransientPlan {
                     }
                     let out_idx = outputs.len() as u32;
                     outputs.push(*expr);
+                    fwd_owner.push((u32::MAX, None));
                     WaveValue::Expr(out_idx)
                 }
                 other => {
@@ -1348,7 +1419,29 @@ impl NonlinearTransientPlan {
                 inputs.push(TInputRef::Node(unknown as u32));
             }
         }
-        for out in &outputs {
+        // Templated devices leave `ExprId::ZERO` placeholders in `outputs`, but
+        // `adjoint::device_partials` differentiates the *card* expression, so
+        // every parameter it references must still be in the fused layout.
+        // Seed the walk from each device current with its port symbols
+        // substituted — walking the raw card would treat the port placeholders
+        // as parameters and inflate the corner layout.
+        let mut layout_roots: Vec<ExprId> = outputs.clone();
+        for device in netlist.devices() {
+            let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(device.ports.len());
+            for &(cp, cn) in &device.ports {
+                let expr = if cp == cn {
+                    ExprId::ZERO
+                } else {
+                    netlist.sub(netlist.node_expr(cp), netlist.node_expr(cn))
+                };
+                pairs.push((netlist.port_symbol(pairs.len()), expr));
+            }
+            layout_roots.push(zym_rules::simplify_fast(
+                arena,
+                zym_rules::subs(arena, device.current, &pairs),
+            ));
+        }
+        for out in &layout_roots {
             for sym in zym_rules::free_symbols(arena, *out) {
                 if seen_syms.contains(&sym.0) {
                     continue;
@@ -1387,20 +1480,108 @@ impl NonlinearTransientPlan {
             }
         }
 
-        let program = if outputs.is_empty() {
-            FlatProgram::default()
+        // Shape-templated forward rows (§1.5): one body per equation shape,
+        // lane-packed over instances, replacing the per-device `I_d` /
+        // `dI/dv_j` trees entirely when every device of the shape is covered.
+        let tpl_fwd = if crate::dc_ac_adjoint::template_instancing_enabled() {
+            crate::device_template::build_templated_forward(netlist, &fwd_owner)
         } else {
+            None
+        };
+        // §1.5: the shape bodies replace each templated device's dense
+        // `I_d` / `dI/dv_j` rows. Those dense slots stay in the layout as
+        // `ExprId::ZERO` placeholders so every downstream index keeps its
+        // meaning; the forward pass fills them from the bodies and the reverse
+        // pass scatters them through `rev_dense_to_col` into the reverse block
+        // before each step's Jacobian rebuild. The reverse loop has to
+        // re-evaluate the forward rows for the *current* history point first —
+        // otherwise every reverse step linearises about the final forward
+        // iterate, which cost a systematic 2.1e-3 VJP error.
+        let templated_forward: Option<crate::device_template::TemplatedForward> = tpl_fwd;
+        let covered: Vec<bool> = match &templated_forward {
+            Some(t) => {
+                let mut c = vec![false; outputs.len()];
+                for &(_, _, _, out) in &t.rows {
+                    if let Some(slot) = c.get_mut(out as usize) {
+                        *slot = true;
+                    }
+                }
+                c
+            }
+            None => vec![false; outputs.len()],
+        };
+        let fwd_inline_map: Vec<u32> = covered
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !**c)
+            .map(|(i, _)| i as u32)
+            .collect();
+        // `node -> fused input column`, not `node -> unknown`: the shape bodies
+        // gather from the fused block, which `fill_program_vars` has already
+        // populated at the point the forward programme runs. Reading `b.x`
+        // instead sees an all-zero state on the first evaluation, before
+        // `prepare_block` seeds it.
+        let fwd_node_unknown: Vec<u32> = {
+            let mut v = vec![u32::MAX; netlist.net().nodes() as usize];
+            for (col, input) in inputs.iter().enumerate() {
+                if let TInputRef::Node(u) = *input {
+                    for node in 0..netlist.net().nodes() {
+                        if netlist.net().node_unknown(NodeId(node)) == Some(u as usize) {
+                            if let Some(slot) = v.get_mut(node as usize) {
+                                *slot = col as u32;
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        };
+
+        // The fused forward programme is split at the charge block: at 50
+        // devices the device rows and the charge rows are each inside
+        // `zym_jit`'s 16-bit SSA space while their sum is not.
+        let charge_split = charge_outs.first().copied().unwrap_or(outputs.len() as u32) as usize;
+        let compile_part = |slice: &[ExprId]| -> Result<FlatProgram, CircuitError> {
+            if slice.is_empty() {
+                return Ok(FlatProgram::default());
+            }
             let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
-            let program = compiler
-                .compile_multi(arena, &outputs, &input_symbols, &[])
+            let p = compiler
+                .compile_multi(arena, slice, &input_symbols, &[])
                 .map_err(CircuitError::Jit)?;
-            if program.n_inputs != inputs.len() || program.n_outputs() != outputs.len() {
+            if p.n_inputs != inputs.len() || p.n_outputs() != slice.len() {
                 return Err(CircuitError::Shape(
                     "fused transient programme input/output mismatch".into(),
                 ));
             }
-            program
+            Ok(p)
         };
+        // The device programme carries only the rows the shape bodies do not,
+        // and `fwd_inline_map` scatters them back into the dense layout.
+        let device_inline: Vec<ExprId> = if templated_forward.is_some() {
+            // Device rows the shape bodies do not serve (a fourth port, or a
+            // non-templatable device); the charge block stays in its own
+            // programme below.
+            fwd_inline_map
+                .iter()
+                .filter(|&&i| (i as usize) < charge_split)
+                .map(|&i| outputs[i as usize])
+                .collect()
+        } else {
+            outputs[..charge_split].to_vec()
+        };
+        let device_inline_map: Vec<u32> = if templated_forward.is_some() {
+            fwd_inline_map
+                .iter()
+                .copied()
+                .filter(|&i| (i as usize) < charge_split)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let program = compile_part(&device_inline)?;
+        let charge_program = compile_part(&outputs[charge_split..])?;
+        let charge_program_base = charge_split as u32;
 
         #[cfg(all(
             target_arch = "x86_64",
@@ -1436,9 +1617,13 @@ impl NonlinearTransientPlan {
         let mut reverse_index: std::collections::HashMap<u32, u32> =
             std::collections::HashMap::new();
         let mut reverse_base: Vec<ExprId> = Vec::new();
+        // `[dense output] -> [reverse column]` for the device rows, so the
+        // placeholder overwrite scatters into the right columns.
+        let mut rev_dense_to_col_seed: Vec<u32> = Vec::new();
         for &(out_idx, _, _, _) in &jac_positions {
             if !reverse_index.contains_key(&out_idx) {
                 reverse_index.insert(out_idx, reverse_base.len() as u32);
+                rev_dense_to_col_seed.push(out_idx);
                 reverse_base.push(outputs[out_idx as usize]);
             }
         }
@@ -1455,6 +1640,9 @@ impl NonlinearTransientPlan {
             let rev = reverse_base.len() as u32;
             charge_rev_index.push(rev);
             charge_out_to_rev.insert(out_idx, rev);
+            // Charge rows also live in `reverse_base`, so the placeholder
+            // overwrite needs their dense index too.
+            rev_dense_to_col_seed.push(out_idx);
             reverse_base.push(outputs[out_idx as usize]);
             let _ = q;
         }
@@ -1514,13 +1702,25 @@ impl NonlinearTransientPlan {
                 out_idx: st.out_idx + adjoint_base,
             });
         }
+        // Two programmes, not one. Each half fits the 16-bit SSA space on its
+        // own; their sum does not at 50 devices (416 + 256 outputs).
         let adjoint_program = crate::adjoint::AdjointProgram::compile(
             arena,
             &reverse_base,
+            &[],
+            &input_symbols,
+            !reverse_base.is_empty(),
+        )
+        .map_err(|e| e)?;
+        let rev_partial_program = crate::adjoint::AdjointProgram::compile(
+            arena,
+            &[],
             &crate::adjoint::untag(&adjoint_outputs),
             &input_symbols,
-            !charge_outs.is_empty(),
-        )?;
+            false,
+        )
+        .map_err(|e| e)?;
+        let rev_base_outs = adjoint_program.output_count();
         let n_devices = netlist.devices().len();
         let adjoint_rhs = crate::adjoint::rhs_param_derivs(&rhs_stamps);
         // ------------------------------------------------------------------
@@ -1717,6 +1917,9 @@ impl NonlinearTransientPlan {
         let mut adjoint_reactive = Vec::new();
         for (index, cap) in caps.iter().enumerate() {
             match cap.value {
+                // `Scaled` is folded into a plain `Param` with the coefficient in
+                // the stamp's `sign` by `compile_linear_stamps`.
+                LinValue::Scaled { .. } => {}
                 LinValue::Param {
                     index: param,
                     inverse,
@@ -1750,6 +1953,7 @@ impl NonlinearTransientPlan {
         }
         for (index, ind) in inductors.iter().enumerate() {
             match ind.value {
+                LinValue::Scaled { .. } => {}
                 LinValue::Param {
                     index: param,
                     inverse,
@@ -1961,6 +2165,12 @@ impl NonlinearTransientPlan {
         let (l_off, l_op) = dc_simd::build_l_groups(&plan);
 
         Ok(Self {
+            templated_forward,
+            fwd_inline_map: device_inline_map,
+            fwd_node_unknown: fwd_node_unknown.clone(),
+            rev_dense_to_col: rev_dense_to_col_seed,
+            charge_program,
+            charge_program_base,
             n,
             n_nodes,
             slots: plan.n_slots,
@@ -1992,6 +2202,9 @@ impl NonlinearTransientPlan {
             param_names,
             param_symbols,
             adjoint_program,
+            rev_base_outs,
+            rev_total_outs: rev_base_outs + rev_partial_program.output_count(),
+            rev_partial_program,
             n_devices,
             adj_lin_plans,
             adj_reac_plans,
@@ -2190,16 +2403,128 @@ impl NonlinearTransientPlan {
                 RealKernel::Scalar => None,
             };
             if let Some(native) = native {
-                // SAFETY: the worker pointer tables point at exactly `w` f64
-                // columns per input/output, and this call owns them.
+                // The native kernel was compiled for `self.program`, which is
+                // narrower than the block once the charge rows are split out.
+                let n = self.program.n_outputs();
+                let block = b.outs.as_mut_slice().as_mut_ptr();
+                b.fwd_dev_ptrs.clear();
+                for k in 0..n {
+                    // SAFETY: `k < n <= n_outs`, the block width.
+                    b.fwd_dev_ptrs.push(unsafe { block.add(k * w) });
+                }
+                // SAFETY: the pointer tables point at exactly `w` f64 columns
+                // per input/output, and this call owns them.
+                let dev_ptrs = std::mem::take(&mut b.fwd_dev_ptrs);
                 unsafe {
-                    native.run_real(&b.var_ptrs, &b.out_ptrs, std::ptr::null(), 1);
+                    native.run_real(&b.var_ptrs, &dev_ptrs, std::ptr::null(), 1);
+                }
+                b.fwd_dev_ptrs = dev_ptrs;
+                // The charge block still has to run.
+                if self.charge_program.n_outputs() > 0 {
+                    let m = self.charge_program.n_outputs();
+                    b.fwd_q_ptrs.clear();
+                    for k in 0..m {
+                        let off = (self.charge_program_base as usize + k) * w;
+                        b.fwd_q_ptrs.push(unsafe { block.add(off) });
+                    }
+                    let q_ptrs = std::mem::take(&mut b.fwd_q_ptrs);
+                    let r = zym_jit::eval_multi_real_ptrs_into(
+                        &self.charge_program,
+                        &b.var_ptrs,
+                        &[],
+                        &q_ptrs,
+                        w,
+                    );
+                    b.fwd_q_ptrs = q_ptrs;
+                    r.map_err(CircuitError::Jit)?;
+                }
+                if self.templated_forward.is_some() {
+                    self.eval_templated_forward(w, b)?;
                 }
                 return Ok(());
             }
         }
-        zym_jit::eval_multi_real_ptrs_into(&self.program, &b.var_ptrs, &[], &b.out_ptrs, w)
-            .map_err(CircuitError::Jit)
+        if self.program.n_outputs() > 0 {
+            // `b.out_ptrs` spans all `n_outs` columns; the device programme only
+            // writes its own leading ones.
+            let n = self.program.n_outputs();
+            let block = b.outs.as_mut_slice().as_mut_ptr();
+            b.fwd_dev_ptrs.clear();
+            for k in 0..n {
+                // SAFETY: `k < n <= n_outs`, the block width.
+                b.fwd_dev_ptrs.push(unsafe { block.add(k * w) });
+            }
+            let ptrs = std::mem::take(&mut b.fwd_dev_ptrs);
+            let r = zym_jit::eval_multi_real_ptrs_into(&self.program, &b.var_ptrs, &[], &ptrs, w);
+            b.fwd_dev_ptrs = ptrs;
+            r.map_err(CircuitError::Jit)?;
+            // Scatter the inline remainder back into its dense slots.
+            if !self.fwd_inline_map.is_empty() {
+                let src = b.outs.as_mut_slice();
+                let n = self.program.n_outputs();
+                let mut moved = std::mem::take(&mut b.fwd_inline_scratch);
+                if moved.len() < n * w {
+                    moved.resize(n * w, 0.0);
+                }
+                moved[..n * w].copy_from_slice(&src[..n * w]);
+                for (k, &slot) in self.fwd_inline_map.iter().enumerate() {
+                    let d = slot as usize * w;
+                    if d + w <= src.len() {
+                        src[d..d + w].copy_from_slice(&moved[k * w..k * w + w]);
+                    }
+                }
+                b.fwd_inline_scratch = moved;
+            }
+        }
+        if self.charge_program.n_outputs() > 0 {
+            // The charge block occupies the columns after `charge_program_base`,
+            // so this programme needs a pointer table offset into `b.outs`.
+            let n = self.charge_program.n_outputs();
+            let block = b.outs.as_mut_slice().as_mut_ptr();
+            b.fwd_q_ptrs.clear();
+            for k in 0..n {
+                let off = (self.charge_program_base as usize + k) * w;
+                // SAFETY: `charge_program_base + n == n_outs`, the block width.
+                b.fwd_q_ptrs.push(unsafe { block.add(off) });
+            }
+            let ptrs = std::mem::take(&mut b.fwd_q_ptrs);
+            let r = zym_jit::eval_multi_real_ptrs_into(
+                &self.charge_program,
+                &b.var_ptrs,
+                &[],
+                &ptrs,
+                w,
+            );
+            b.fwd_q_ptrs = ptrs;
+            r.map_err(CircuitError::Jit)?;
+        }
+        if self.templated_forward.is_some() {
+            self.eval_templated_forward(w, b)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates the shape bodies and scatter their rows into `b.outs`.
+    fn eval_templated_forward(&self, w: usize, b: &mut StepBufs) -> Result<(), CircuitError> {
+        let Some(tpl) = &self.templated_forward else {
+            return Ok(());
+        };
+        let x = b.vars.as_slice();
+        let params = b.params_pad.as_slice();
+        let dst = b.outs.as_mut_slice();
+        TPL_FWD_EVAL.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            crate::device_template::eval_forward_rows(
+                tpl,
+                &self.fwd_node_unknown,
+                x,
+                params,
+                self.n_params,
+                w,
+                &mut scratch,
+                dst,
+            )
+        })
     }
 
     fn fill_program_vars(&self, w: usize, b: &mut StepBufs) {
@@ -2248,17 +2573,69 @@ impl NonlinearTransientPlan {
         w: usize,
         b: &mut StepBufs,
     ) -> Result<(), CircuitError> {
-        if self.adjoint_program.output_count() == 0 {
+        if self.rev_total_outs == 0 {
             return Ok(());
         }
         self.fill_program_vars(w, b);
-        self.adjoint_program
-            .run_real(kernel, &b.var_ptrs, &b.adj_out_ptrs, w)
+        if self.adjoint_program.output_count() > 0 {
+            // `b.adj_out_ptrs` spans the whole reverse block; this programme
+            // only writes its own leading columns.
+            let n = self.adjoint_program.output_count();
+            let block = b.adj_outs.as_mut_slice().as_mut_ptr();
+            b.rev_base_ptrs.clear();
+            for k in 0..n {
+                // SAFETY: `k < n <= rev_total_outs`, the block width.
+                b.rev_base_ptrs.push(unsafe { block.add(k * w) });
+            }
+            let ptrs = std::mem::take(&mut b.rev_base_ptrs);
+            let r = self.adjoint_program.run_real(kernel, &b.var_ptrs, &ptrs, w);
+            b.rev_base_ptrs = ptrs;
+            r?;
+            // With shape templating the `reverse_base` source expressions are
+            // placeholders. The live `dI/dv_j` values exist only in the forward
+            // block, so overwrite the reverse programme's leading columns with
+            // them before the Jacobian rebuild reads them.
+            if self.templated_forward.is_some() {
+                // `reverse_base` is not a positional prefix of `outputs`: the
+                // charge partials are appended after the device rows, so a
+                // contiguous copy misaligns every row past the device block.
+                // Scatter through the recorded map instead.
+                let outs = b.outs.as_slice();
+                let adj = b.adj_outs.as_mut_slice();
+                for (col, &dense) in self.rev_dense_to_col.iter().enumerate() {
+                    let src = dense as usize * w;
+                    let dst = col * w;
+                    if src + w <= outs.len() && dst + w <= adj.len() {
+                        adj[dst..dst + w].copy_from_slice(&outs[src..src + w]);
+                    }
+                }
+            }
+        }
+        if self.rev_partial_program.output_count() > 0 {
+            // The partials occupy the columns after `rev_base_outs`, so give the
+            // programme a pointer table offset into the same block.
+            let n = self.rev_partial_program.output_count();
+            let block = b.adj_outs.as_mut_slice().as_mut_ptr();
+            b.rev_part_ptrs.clear();
+            for k in 0..n {
+                let off = (self.rev_base_outs + k) * w;
+                // SAFETY: `rev_base_outs + n == rev_total_outs`, the block width.
+                b.rev_part_ptrs.push(unsafe { block.add(off) });
+            }
+            let ptrs = std::mem::take(&mut b.rev_part_ptrs);
+            let r = self
+                .rev_partial_program
+                .run_real(kernel, &b.var_ptrs, &ptrs, w);
+            b.rev_part_ptrs = ptrs;
+            r?;
+        }
+        Ok(())
     }
 
     fn resolve(&self, value: LinValue, lane_params: &[f64]) -> f64 {
         match value {
             LinValue::Static(v) => v,
+            LinValue::Scaled { coefficient, index } => coefficient * lane_params[index as usize],
             LinValue::Param { index, inverse } => {
                 let v = lane_params[index as usize];
                 if inverse {
@@ -3402,7 +3779,7 @@ impl NonlinearTransientPlan {
         with_worker(|tw| {
             let TransientWorkerScratch { block, scalar, adj } = tw;
             self.ensure_bufs(w, block);
-            block.ensure_adjoint(self.adjoint_program.output_count(), w);
+            block.ensure_adjoint(self.rev_total_outs, w);
             self.fill_static(params, real, w, scales, config.gmin, block);
             adj.hist.ensure((n_steps + 1) * n * w);
             adj.lam_cur.ensure((n + 1) * w);
@@ -3770,8 +4147,17 @@ impl NonlinearTransientPlan {
                         trace_add(&TRACE_STAMP_NS, t);
                     }
                     let t_prog = trace.then(std::time::Instant::now);
-                    let combined = self.adjoint_program.output_count() > 0;
+                    let combined = self.rev_total_outs > 0;
                     if combined {
+                        // The shape-templated rows are re-evaluated from the
+                        // *current* step's history, so `b.outs` must be
+                        // refreshed before the placeholder overwrite reads it;
+                        // otherwise every reverse step linearises about the
+                        // final forward iterate and the VJP is systematically
+                        // low (~2e-3).
+                        if self.templated_forward.is_some() {
+                            self.eval_program_x(kernel, w, block)?;
+                        }
                         self.eval_adjoint_x(kernel, w, block)?;
                     } else {
                         self.eval_program_x(kernel, w, block)?;
@@ -3783,6 +4169,24 @@ impl NonlinearTransientPlan {
                     {
                         let vals = block.vals.as_mut_slice();
                         if combined {
+                            // The reverse programme's leading columns are the
+                            // `reverse_base` rows, which are placeholders when a
+                            // device is shape-templated. Overwrite them with the
+                            // live forward values, exactly as
+                            // `NonlinearDcPlan::eval_adjoint_x` does.
+                            if self.templated_forward.is_some() {
+                                // Scatter through the dense->reverse-column map;
+                                // a positional copy misaligns the charge rows.
+                                let outs = block.outs.as_slice();
+                                let adj = block.adj_outs.as_mut_slice();
+                                for (col, &dense) in self.rev_dense_to_col.iter().enumerate() {
+                                    let src = dense as usize * w;
+                                    let dst = col * w;
+                                    if src + w <= outs.len() && dst + w <= adj.len() {
+                                        adj[dst..dst + w].copy_from_slice(&outs[src..src + w]);
+                                    }
+                                }
+                            }
                             let adj = block.adj_outs.as_mut_slice();
                             dc_simd::stamp_jacobian(
                                 kernel,
@@ -4041,8 +4445,17 @@ impl NonlinearTransientPlan {
                     }
                     self.fill_static(params, real, w, scales, config.gmin, block);
                     block.t = [0.0; 8];
-                    let combined = self.adjoint_program.output_count() > 0;
+                    let combined = self.rev_total_outs > 0;
                     if combined {
+                        // The shape-templated rows are re-evaluated from the
+                        // *current* step's history, so `b.outs` must be
+                        // refreshed before the placeholder overwrite reads it;
+                        // otherwise every reverse step linearises about the
+                        // final forward iterate and the VJP is systematically
+                        // low (~2e-3).
+                        if self.templated_forward.is_some() {
+                            self.eval_program_x(kernel, w, block)?;
+                        }
                         self.eval_adjoint_x(kernel, w, block)?;
                     } else {
                         self.eval_program_x(kernel, w, block)?;
@@ -4298,6 +4711,7 @@ impl NonlinearTransientPlan {
             };
             match value {
                 LinValue::Static(_) => {}
+                LinValue::Scaled { .. } => {}
                 LinValue::Param { index, inverse } => one(ParamDeriv {
                     param: index,
                     inverse,

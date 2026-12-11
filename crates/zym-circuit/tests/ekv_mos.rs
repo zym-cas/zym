@@ -1419,17 +1419,36 @@ fn fd5_estimate_scaled(
         let fp2 = f(&p);
         ds.push((fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * step));
     }
-    let mut best = (f64::INFINITY, 0usize);
-    for k in 0..ds.len() - 1 {
-        let drift = (ds[k] - ds[k + 1]).abs();
-        if drift < best.0 {
-            best = (drift, k);
-        }
-    }
+    // A genuine plateau needs the estimate to be *bracketed*: the drift must
+    // fall and then rise again around the chosen step. When the minimum sits
+    // at the ladder's coarse end and the sequence diverges monotonically from
+    // there, the "drift" is just the first finite-difference step and carries
+    // no information about the truncation error — reporting it as the floor
+    // would let a reference that has not converged certify a tight gate.
+    let drifts: Vec<f64> = (0..ds.len() - 1)
+        .map(|k| (ds[k] - ds[k + 1]).abs())
+        .collect();
+    let argmin = drifts
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .map(|(k, _)| k)
+        .unwrap_or(0);
+    let bracketed = argmin > 0 && argmin + 1 < drifts.len();
+    let floor = if bracketed {
+        drifts[argmin]
+    } else {
+        // No plateau: use the spread of the whole ladder as the uncertainty, so
+        // the caller's `4 * floor <= 1e-8 * scale` test reports the parameter as
+        // unresolvable rather than silently passing it.
+        let hi = ds.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let lo = ds.iter().cloned().fold(f64::INFINITY, f64::min);
+        (hi - lo).abs().max(drifts[argmin])
+    };
     FdEstimate {
-        value: ds[best.1],
-        floor: best.0,
-        step: ladder[best.1],
+        value: ds[argmin],
+        floor,
+        step: ladder[argmin],
     }
 }
 

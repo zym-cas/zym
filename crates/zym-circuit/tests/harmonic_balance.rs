@@ -1683,7 +1683,12 @@ fn shape_errors_are_reported_instead_of_panicking() {
     assert!(direct.sparse_plan().is_some());
     assert!(direct.preconditioner_plan().is_none());
     assert!(direct.slots() > 0);
-    assert!(direct.program().n_outputs() >= direct.output_count());
+    // The fused programme is split at the charge boundary, so the two halves'
+    // outputs sum to the dense row count.
+    assert_eq!(
+        direct.program().n_outputs() + direct.charge_program().n_outputs(),
+        direct.output_count()
+    );
     assert!(direct.device_count() >= 1);
     assert_eq!(direct.waveform_count(), 1);
     assert!(direct.nonlinear_block_count() >= 1);

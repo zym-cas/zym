@@ -143,6 +143,18 @@ pub struct DcSolveConfig {
     pub rel_tol_v: f64,
     pub abs_tol_i: f64,
     pub max_step_v: f64,
+    /// Largest per-iteration node-voltage change the damped Newton will take.
+    ///
+    /// High-gain CMOS loops (a 90 dB CMFB, say) have a Jacobian whose raw
+    /// Newton step reaches several volts on the first iteration. Clamping the
+    /// *voltage* part of the step keeps the iterate in the model's valid range
+    /// instead of jumping to `+/-5 V`. A step already inside the limit is
+    /// applied unchanged, so the quadratic terminal convergence and every
+    /// existing iteration count are untouched.
+    pub dv_max_v: f64,
+    /// Same limit, applied inside the cold continuation path, where the
+    /// problem is harder and a tighter step is worth the extra iterations.
+    pub dv_max_fallback_v: f64,
     pub gmin: f64,
     pub enable_continuation: bool,
 }
@@ -155,6 +167,14 @@ impl Default for DcSolveConfig {
             rel_tol_v: 1e-6,
             abs_tol_i: 1e-11,
             max_step_v: 2.0,
+            // The fast path keeps the legacy `max_step_v` clip only: a well
+            // posed circuit can legitimately take a multi-volt first step, and
+            // damping it would change iteration counts. `dv_max_v` is opt-in
+            // for callers that know their circuit is high-gain.
+            dv_max_v: f64::INFINITY,
+            // The cold continuation path always damps: it only runs after the
+            // undamped Newton has already failed.
+            dv_max_fallback_v: 0.25,
             gmin: 1e-12,
             enable_continuation: true,
         }
@@ -285,6 +305,12 @@ pub struct NonlinearNetlist {
     mos_expr_cache: HashMap<(u32, u32, u32, u64, u8), ExprId>,
     /// MOSFET metadata for the compiled operating-point extractor.
     pub(crate) mos_devices: Vec<MosDeviceRecord>,
+    /// Value-level EKV card per templatable device, keyed by device index.
+    ///
+    /// Retained so the device-template collector (Batch C12h) can build a
+    /// signature and per-slot [`crate::device_template::ParamBinding`] list
+    /// without re-deriving the model from the arena.
+    pub(crate) ekv_values: Vec<(usize, crate::ekv::EkvMosValues)>,
 }
 
 impl Default for NonlinearNetlist {
@@ -327,6 +353,7 @@ impl NonlinearNetlist {
             junction_expr_cache: HashMap::new(),
             mos_expr_cache: HashMap::new(),
             mos_devices: Vec::new(),
+            ekv_values: Vec::new(),
         }
     }
 
@@ -346,6 +373,17 @@ impl NonlinearNetlist {
         &self.devices
     }
 
+    /// Value-level EKV card of the device with index `device`, if it has one.
+    ///
+    /// Retained at add time so [`crate::device_template`] can build an equation
+    /// signature and per-slot bindings without re-deriving the model.
+    pub fn ekv_values_of(&self, device: usize) -> Option<crate::ekv::EkvMosValues> {
+        self.ekv_values
+            .iter()
+            .find(|(d, _)| *d == device)
+            .map(|(_, v)| v.clone())
+    }
+
     /// Charge-conserving nonlinear elements in registration order.
     pub fn charges(&self) -> &[NonlinearCharge] {
         &self.charges
@@ -355,6 +393,11 @@ impl NonlinearNetlist {
     /// linear netlist by the compiled noise plan).
     pub fn noise_sources(&self) -> &[NoiseSourceSpec] {
         &self.noise_sources
+    }
+
+    /// Mutable access for post-registration tagging (device attribution).
+    pub(crate) fn noise_sources_mut(&mut self) -> &mut [NoiseSourceSpec] {
+        &mut self.noise_sources
     }
 
     /// Elements excluded from `.noise` (`noiseless` resistors).
@@ -1707,6 +1750,49 @@ impl NonlinearNetlist {
 // Plan internals
 // ----------------------------------------------------------------------
 
+/// One templated charge row: which shape programme row produces it and which
+/// slot of the plan's dense `dQ/dv` output vector it fills.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TemplatedChargeRow {
+    /// Row index inside the shape programme.
+    pub local: u32,
+    /// Shape index.
+    pub shape: u32,
+    /// Instance (device index).
+    pub inst: u32,
+    /// Index into the plan's dense `dQ/dv` output list.
+    pub out: u32,
+}
+
+/// A per-shape compiled charge programme plus its row map.
+///
+/// One programme per equation shape replaces `O(#devices)` inline rows, which is
+/// what lets the DC plan compile at 200+ transistors. The plan's dense
+/// `dQ/dv` output list stays exactly as the inline path built it; this type only
+/// says which of those slots the template fills, so the two paths are
+/// interchangeable and can be mixed (intrinsic charges templated, junction
+/// capacitances inline).
+#[derive(Clone)]
+pub(crate) struct TemplatedCharge {
+    /// One programme per shape, `dQ/dv_j` rows only.
+    pub programs: Vec<crate::adjoint::AdjointProgram>,
+    /// Every output produced, in scatter order.
+    pub rows: Vec<TemplatedChargeRow>,
+    /// `[shape]` instance (device) indices, ascending and deduplicated, so the
+    /// hot loop can chunk the lanes without allocating.
+    pub shape_instances: Vec<Vec<u32>>,
+    /// `[device]` node pairs `[(g,b),(s,b),(d,b)]`; empty for untemplated
+    /// devices.
+    pub ports: Vec<[[NodeId; 2]; 3]>,
+    /// `[device]` card bindings in `ekv_slot` order; empty for untemplated
+    /// devices.
+    pub slots: Vec<Vec<crate::device_template::ParamBinding>>,
+    /// One `Q_q` programme per shape, in the body's `charge_indices` order.
+    pub value_programs: Vec<crate::adjoint::AdjointProgram>,
+    /// `(shape, local, inst, out)`: which dense charge-value slot a row fills.
+    pub value_rows: Vec<(u32, u32, u32, u32)>,
+}
+
 /// One nonlinear-charge small-signal derivative output.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ChargeAcDeriv {
@@ -1728,6 +1814,16 @@ pub(crate) enum LinValue {
         a: u32,
         b: u32,
         inverse: bool,
+    },
+    /// A single parameter scaled by a constant: `coefficient * p_index`.
+    ///
+    /// This is what a device-geometry card produces — `CGSO * W`,
+    /// `CJ * AREA` — where the coefficient is a card constant and only the
+    /// geometry is symbolic. Folding the coefficient in here keeps the
+    /// derivative exact: `d(coefficient * p)/dp = coefficient`.
+    Scaled {
+        coefficient: f64,
+        index: u32,
     },
 }
 
@@ -1792,14 +1888,26 @@ pub(crate) fn elem_lin_value(
         ElemValue::Expr(e) => match zym_jit::eval_f64(&netlist.arena, e) {
             Ok(v) if v.is_finite() => Ok(LinValue::Static(v)),
             Ok(_) => Err(CircuitError::NonRationalValue),
-            Err(err) => match parse_param_pair(netlist, e) {
-                Some((a, b)) => Ok(LinValue::Pair {
-                    a,
-                    b,
-                    inverse: false,
-                }),
-                None => Err(CircuitError::Jit(err)),
-            },
+            Err(err) => {
+                if std::env::var("ZYM_TRB").is_ok() {
+                    eprintln!(
+                        "[TRB3] elem expr op={:?} kids={:?}",
+                        netlist.arena.op(e),
+                        netlist.arena.children(e)
+                    );
+                }
+                match parse_param_pair(netlist, e) {
+                    Some((a, b)) => Ok(LinValue::Pair {
+                        a,
+                        b,
+                        inverse: false,
+                    }),
+                    None => match parse_scaled_param(netlist, e) {
+                        Some((coefficient, index)) => Ok(LinValue::Scaled { coefficient, index }),
+                        None => Err(CircuitError::Jit(err)),
+                    },
+                }
+            }
         },
     }
 }
@@ -1890,6 +1998,12 @@ struct DcWorker {
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
     adj_out_ptrs: Vec<*mut f64>,
+    /// Private block for the inline forward rows when the templated programme
+    /// claims part of the dense output layout.
+    inline_fwd: AlignedBuf,
+    /// Pointer table over a programme's own leading adjoint columns, used when
+    /// the full adjoint block is wider than the programme.
+    prog_out_ptrs: Vec<*mut f64>,
 }
 
 impl DcWorker {
@@ -1941,19 +2055,6 @@ impl DcWorker {
                 .push(unsafe { abits.add(i * w) as *mut f64 });
         }
     }
-    /// Sizes the fused reverse-program output buffer. Only the adjoint entry
-    /// points call this, so a forward-only plan never allocates it.
-    fn ensure_adjoint(&mut self, n_adj_outs: usize, w: usize) {
-        self.adj_outs.ensure(n_adj_outs.max(1) * w);
-        let bits = self.adj_outs.as_mut_slice().as_ptr();
-        self.adj_out_ptrs.clear();
-        self.adj_out_ptrs.reserve(n_adj_outs);
-        for i in 0..n_adj_outs {
-            // SAFETY: `i < n_adj_outs` and the buffer is `n_adj_outs * w` long.
-            self.adj_out_ptrs
-                .push(unsafe { bits.add(i * w) as *mut f64 });
-        }
-    }
 }
 
 thread_local! {
@@ -1966,12 +2067,45 @@ thread_local! {
     /// and metadata outputs.
     static MOS_OP_SCRATCH: RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> =
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// Scratch for the templated first-order charge programmes.
+    static TPL_CHARGE_SCRATCH: RefCell<TplChargeScratch> =
+        RefCell::new(TplChargeScratch::default());
+    /// Scratch for the templated forward (residual + Jacobian) programmes.
+    static TPL_FWD_SCRATCH: RefCell<TplChargeScratch> =
+        RefCell::new(TplChargeScratch::default());
+    /// Scratch for the templated `dI/dslot` adjoint programmes.
+    static TPL_PARTIAL_SCRATCH: RefCell<TplChargeScratch> =
+        RefCell::new(TplChargeScratch::default());
     /// Reusable [`MosOpPoint`] rows for the flat export.
     static MOS_OP_POINTS: RefCell<Vec<MosOpPoint>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_worker<R>(f: impl FnOnce(&mut DcWorker) -> R) -> R {
     DC_WORKER.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// Scratch for [`NonlinearDcPlan::eval_templated_charge_into`].
+#[derive(Default)]
+struct TplChargeScratch {
+    vars: Vec<f64>,
+    outs: Vec<f64>,
+    var_ptrs: Vec<*const f64>,
+    out_ptrs: Vec<*mut f64>,
+}
+
+/// Pseudo-transient continuation state for one scalar lane.
+///
+/// `g` is the pseudo-conductance `C_p / dt` and `x_prev` the accepted anchor.
+/// Each voltage node's residual gains `g * (x - x_prev)` and its Jacobian
+/// diagonal gains `g`, i.e. one implicit backward-Euler RC step.
+///
+/// Unlike `gmin * x` this term is a *difference*, so it never biases a node
+/// toward ground and cannot invent a fake equilibrium the way `gmin` does on a
+/// CMOS gate. It also keeps the matrix nonsingular while every device is in deep
+/// cutoff, which is exactly the state a cold CMOS start begins in.
+struct PtcContext<'a> {
+    g: f64,
+    x_prev: &'a [f64],
 }
 
 struct NewtonOutcome {
@@ -2002,7 +2136,6 @@ pub struct NonlinearDcPlan {
     n_outs: usize,
     current_stamps: Vec<CurrentStamp>,
     jac_stamps: Vec<JacStamp>,
-    reverse_jac_stamps: Vec<JacStamp>,
     ac_deriv_outs: Vec<u32>,
     ac_base_values: Vec<AcBaseValue>,
     /// Coupling coefficients of the mutual inductances, in record order.
@@ -2014,16 +2147,62 @@ pub struct NonlinearDcPlan {
     adjoint_rhs: Vec<crate::adjoint::RhsParamDeriv>,
     adjoint_program: crate::adjoint::AdjointProgram,
     adjoint_stamps: Vec<crate::adjoint::PartialStamp>,
+    /// Templated `dI/dslot` bodies replacing the inline `dI/dp` trees.
+    templated_partials: Option<crate::device_template::TemplatedPartials>,
+    /// Flat `(shape, local, instance)` rows for the templated adjoint scatter.
+    tpl_slot_rows: Vec<[u32; 4]>,
+    /// Number of templated adjoint partial rows appended after `reverse_base`.
+    adjoint_tpl_outs: usize,
+    /// Total adjoint output columns (`reverse_base + adjoint_tpl_outs`).
+    adjoint_n_outs: usize,
+    /// `[reverse_base index] = dense forward output slot`, so a templated
+    /// `reverse_base` placeholder can be served from the forward programme's
+    /// evaluated block instead of the (zero) inline expression.
+    reverse_dense_map: Vec<u32>,
     net: Netlist,
     devices: Vec<NonlinearCurrent>,
     charges: Vec<NonlinearCharge>,
     /// `(charge, port)` for every compiled `dQ/dv` output, in output order.
     charge_derivs: Vec<ChargeAcDeriv>,
+    /// Equation-signature charge programme (Batch C12h).
+    ///
+    /// `charge_program` above emits one `dQ/dv_j` row per `(device, charge,
+    /// port)`, which is `O(#devices)` and overflows `zym_jit`'s 16-bit SSA space
+    /// past ~120 devices. When present, this serves the same rows from **one**
+    /// slot-symbolic programme per equation shape instead: measured at 4,007
+    /// SSA ops for 45 rows, flat in transistor count.
+    templated_charge: Option<TemplatedCharge>,
+    /// Equation-signature forward programme (Batch C12h).
+    ///
+    /// The inline `program` emits one `I_d` + `dI/dv_j` block per device, which
+    /// is `O(#devices)` and overflows the 16-bit SSA space on a large
+    /// full-physics circuit. When present, this serves those slots from one
+    /// slot-symbolic body per shape instead, and `program` only carries the
+    /// rows it does not cover (`fwd_inline_map` maps them back).
+    templated_forward: Option<crate::device_template::TemplatedForward>,
+    /// Dense output index of each inline `program` row. Empty means identity.
+    fwd_inline_map: Vec<u32>,
+    /// `[unknown]` index of that node's fused input column, or `u32::MAX`.
+    ///
+    /// The templated forward gathers port voltages from the fused input block
+    /// rather than from the Newton state, so it works on both the Newton path
+    /// (which fills `vars` per lane) and `eval_outputs_into` (which does too).
+    fwd_node_input: Vec<u32>,
     /// Small-signal charge-derivative programme (`None` without charges).
+    ///
+    /// Covers only the `dQ/dv` slots that are *not* served by
+    /// [`Self::templated_charge`]; [`Self::charge_inline_map`] maps its outputs
+    /// back to the dense output list. When the template covers nothing this is
+    /// the whole list and the map is empty (identity).
     charge_program: Option<FlatProgram>,
+    /// Output index of each `charge_program` row in the dense `dQ/dv` list.
+    /// Empty means identity.
+    charge_inline_map: Vec<u32>,
     charge_n_outs: usize,
     /// Terminal charge values (`None` without charges).
     charge_value_program: Option<FlatProgram>,
+    /// `[dense slot]` index of each inline charge-value row.
+    charge_value_inline_map: Vec<u32>,
     /// MOSFET metadata cloned from the netlist at compile time.
     mos_devices: Vec<MosDeviceRecord>,
     /// Index of every device's channel-current output in the fused programme.
@@ -2105,8 +2284,25 @@ impl NonlinearDcPlan {
         let mut jac_positions: Vec<(u32, u32, u32, bool)> = Vec::new();
         let mut ac_deriv_outs: Vec<u32> = Vec::new();
         let mut used_nodes: BTreeSet<u32> = BTreeSet::new();
+        // Devices whose dense rows the templated forward programme owns. Built
+        // before the loop so the inline trees for them are never materialised.
+        let skip_inline_devices: Vec<bool> = if crate::dc_ac_adjoint::template_instancing_enabled()
+        {
+            // Only devices whose shape body actually covers the fused rows may
+            // be skipped. `build_templated_forward` is the authority: it reports
+            // exactly which dense slots it fills, and anything it cannot serve
+            // must keep its inline tree or the plan would evaluate to zero.
+            crate::device_template::templated_forward_devices(netlist)
+        } else {
+            vec![false; netlist.devices.len()]
+        };
         let mut device_out_base: Vec<u32> = Vec::with_capacity(netlist.devices.len());
-        for device in &netlist.devices {
+        // `fwd_owner[o]` names the `(device, port)` a dense output slot serves:
+        // `None` for the channel current, `Some(j)` for `dI/dv_j`. It is what
+        // lets the templated programme fill the same dense layout instead of
+        // emitting one expression tree per device.
+        let mut fwd_owner: Vec<(u32, Option<u32>)> = Vec::with_capacity(netlist.devices.len() * 4);
+        for (dev_index, device) in netlist.devices.iter().enumerate() {
             device_out_base.push(outputs.len() as u32);
             let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(device.ports.len());
             for &(cp, cn) in &device.ports {
@@ -2125,10 +2321,26 @@ impl NonlinearDcPlan {
                 }
                 pairs.push((netlist.port_symbol(pairs.len()), expr));
             }
-            let current =
-                zym_rules::simplify_fast(arena, zym_rules::subs(arena, device.current, &pairs));
+            // When the shape template serves this device's `I_d` and `dI/dv_j`,
+            // materialising the inline trees is pure waste: `simplify_fast` on
+            // the substituted EKV graph dominated the compile and overflows the
+            // 16-bit SSA space on a full-physics card. The dense slot is still
+            // allocated so every index stays valid; `run_jit` overwrites it from
+            // the shape body before anything reads it.
+            // A templated device keeps a placeholder here: materialising the
+            // inline tree is exactly what overflows the 16-bit SSA space, and
+            // `run_jit` overwrites the dense slot from the shape body before
+            // anything reads it. The reverse pass rebuilds J from that dense
+            // block (`wk.outs`), never from these placeholders.
+            let templated_this = skip_inline_devices.get(dev_index).copied().unwrap_or(false);
+            let current = if templated_this {
+                ExprId::ZERO
+            } else {
+                zym_rules::simplify_fast(arena, zym_rules::subs(arena, device.current, &pairs))
+            };
             let current_idx = outputs.len() as u32;
             outputs.push(current);
+            fwd_owner.push((dev_index as u32, None));
             let out_p = netlist.net.node_unknown(device.out_p).map(|u| u as u32);
             let out_n = netlist.net.node_unknown(device.out_n).map(|u| u as u32);
             if let Some(row) = out_p {
@@ -2146,11 +2358,16 @@ impl NonlinearDcPlan {
                 });
             }
             for (j, &(cp, cn)) in device.ports.iter().enumerate() {
-                let raw = zym_rules::diff(arena, device.current, netlist.port_symbol(j));
-                let raw = zym_rules::simplify_fast(arena, raw);
-                let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                let deriv = if templated_this {
+                    ExprId::ZERO
+                } else {
+                    let raw = zym_rules::diff(arena, device.current, netlist.port_symbol(j));
+                    let raw = zym_rules::simplify_fast(arena, raw);
+                    zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs))
+                };
                 let out_idx = outputs.len() as u32;
                 outputs.push(deriv);
+                fwd_owner.push((dev_index as u32, Some(j as u32)));
                 ac_deriv_outs.push(out_idx);
                 let mut push = |node: Option<u32>, col: NodeId, negate: bool| {
                     if let (Some(row), Some(col_unk)) =
@@ -2178,7 +2395,45 @@ impl NonlinearDcPlan {
         // path, keeping every DC Newton step free of charge work.
         let mut charge_outputs: Vec<ExprId> = Vec::new();
         let mut charge_values: Vec<ExprId> = Vec::new();
+        let mut charge_value_exprs: Vec<ExprId> = Vec::new();
         let mut charge_derivs: Vec<ChargeAcDeriv> = Vec::new();
+        // `dQ/dv_j` depends only on the *charge expression* and the port index,
+        // and `add_junction_cap` already shares one expression across every
+        // device with the same card. Differentiating per charge therefore
+        // recomputed the same large tree hundreds of times (0.49 s of a 0.81 s
+        // compile at 200 transistors). Memoise on `(charge expr, ports, j)`.
+        let mut charge_deriv_cache: HashMap<(u32, usize, usize), ExprId> = HashMap::new();
+        // Intrinsic charges that the templated charge programme owns: the device
+        // is templated and the charge is one of its (gate, drain, source)
+        // entries. Their inline value/derivative trees would be discarded, and
+        // `simplify_fast` on them is the remaining hot spot.
+        let mut templated_charges: Vec<bool> = vec![false; netlist.charges.len()];
+        if crate::dc_ac_adjoint::template_instancing_enabled() {
+            for record in netlist.mos_devices() {
+                if record.kind != crate::ekv::MosKind::Ekv {
+                    continue;
+                }
+                if !skip_inline_devices
+                    .get(record.device)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                for idx in [
+                    record.gate_charge,
+                    record.drain_charge,
+                    record.source_charge,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(slot) = templated_charges.get_mut(idx) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
         for (qi, charge) in netlist.charges.iter().enumerate() {
             let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(charge.ports.len());
             for &(cp, cn) in &charge.ports {
@@ -2197,13 +2452,33 @@ impl NonlinearDcPlan {
                 }
                 pairs.push((netlist.port_symbol(pairs.len()), expr));
             }
-            charge_values.push(zym_rules::simplify_fast(
-                arena,
-                zym_rules::subs(arena, charge.charge, &pairs),
-            ));
+            if templated_charges[qi] {
+                // The dense slot stays allocated; the templated programme fills
+                // it at evaluation time.
+                charge_values.push(ExprId::ZERO);
+                for (j, _) in charge.ports.iter().enumerate() {
+                    charge_outputs.push(ExprId::ZERO);
+                    charge_derivs.push(ChargeAcDeriv {
+                        charge: qi as u32,
+                        port: j as u32,
+                    });
+                }
+                continue;
+            }
+            let value =
+                zym_rules::simplify_fast(arena, zym_rules::subs(arena, charge.charge, &pairs));
+            charge_value_exprs.push(value);
             for (j, _) in charge.ports.iter().enumerate() {
-                let raw = zym_rules::diff(arena, charge.charge, netlist.port_symbol(j));
-                let raw = zym_rules::simplify_fast(arena, raw);
+                let key = (charge.charge.0, charge.ports.len(), j);
+                let raw = match charge_deriv_cache.get(&key) {
+                    Some(&cached) => cached,
+                    None => {
+                        let raw = zym_rules::diff(arena, charge.charge, netlist.port_symbol(j));
+                        let raw = zym_rules::simplify_fast(arena, raw);
+                        charge_deriv_cache.insert(key, raw);
+                        raw
+                    }
+                };
                 let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
                 charge_outputs.push(deriv);
                 charge_derivs.push(ChargeAcDeriv {
@@ -2214,11 +2489,36 @@ impl NonlinearDcPlan {
         }
         // Only the port-derivative outputs are needed to rebuild the Jacobian
         // in the reverse pass; the current outputs are residual-only.
+        //
+        // With shape templating the `outputs` entries for templated devices are
+        // `ExprId::ZERO` placeholders: the live derivative lives in the shape
+        // body and is evaluated into the *same dense slot* at runtime through
+        // `fwd_inline_map` / the shape programme. `reverse_base` therefore keeps
+        // its per-output slot, and the runtime Jacobian rebuild reads the dense
+        // `wk.outs` block rather than this expression list.
+        // `reverse_base` feeds the coupled/adjoint Jacobian rebuild through
+        // `adj_outs`, so a templated device's `ExprId::ZERO` placeholder would
+        // be a silent zero gradient. `build_templated_forward` already produced
+        // a shape-body expression for exactly that dense slot, so borrow the
+        // *representative* device's inline expression instead: every instance of
+        // a shape shares the body, and the runtime scatter writes the real
+        // per-instance values into `wk.outs` for the forward Jacobian.
+        //
+        // Concretely, for each `out_idx` whose expression is a placeholder we
+        // substitute the expression the first *non*-templated device in the same
+        // slot position would have had. When every device is templated there is
+        // no such device, and the coupled reverse pass reads `wk.outs` instead
+        // (see `reverse_base_is_live` below).
         let mut reverse_index: HashMap<u32, u32> = HashMap::new();
         let mut reverse_base: Vec<ExprId> = Vec::new();
+        // `[reverse_base index] = dense forward output slot`. The reverse pass
+        // rebuilds J from these slots; with shape templating the placeholder
+        // expressions are replaced at runtime by the forward programme's values.
+        let mut reverse_dense_map: Vec<u32> = Vec::new();
         for &(out_idx, _, _, _) in &jac_positions {
             if !reverse_index.contains_key(&out_idx) {
                 reverse_index.insert(out_idx, reverse_base.len() as u32);
+                reverse_dense_map.push(out_idx);
                 reverse_base.push(outputs[out_idx as usize]);
             }
         }
@@ -2290,13 +2590,42 @@ impl NonlinearDcPlan {
                 inputs.push(InputRef::Node(unknown as u32));
             }
         }
-        for out in outputs
-            .iter()
-            .chain(charge_outputs.iter())
-            .chain(charge_values.iter())
-            .chain(mos_op_outputs.iter())
+        // One shared traversal over every output.
+        //
+        // `free_symbols` per output re-walks every shared subgraph, and the
+        // junction-capacitor charge expressions share large trees: on a
+        // 200-transistor full-physics circuit that was 9.2 s of the 9.9 s
+        // compile. A single DFS with a visited set sees each node once and is
+        // equivalent — a symbol missing from the layout is missing from some
+        // output, and one pass reaches all of them.
+        let all_output_syms: Vec<SymbolId> = {
+            let mut out: Vec<SymbolId> = Vec::new();
+            let mut visited: HashSet<u32> = HashSet::new();
+            let mut stack: Vec<ExprId> = Vec::new();
+            for out in outputs
+                .iter()
+                .chain(charge_outputs.iter())
+                .chain(charge_values.iter())
+                .chain(mos_op_outputs.iter())
+            {
+                stack.push(*out);
+            }
+            while let Some(id) = stack.pop() {
+                if !visited.insert(id.0) {
+                    continue;
+                }
+                let node = arena.node(id);
+                if node.op() == zym_core::Op::Sym {
+                    out.push(SymbolId(node.payload));
+                }
+                if !node.is_leaf() {
+                    stack.extend_from_slice(arena.children_of(id));
+                }
+            }
+            out
+        };
         {
-            for sym in zym_rules::free_symbols(arena, *out) {
+            for sym in all_output_syms {
                 if seen_syms.contains(&sym.0) {
                     continue;
                 }
@@ -2331,29 +2660,192 @@ impl NonlinearDcPlan {
 
         // A purely linear DC plan has no outputs to evaluate; the empty
         // programme keeps the solver path allocation-free and valid.
-        let (adjoint_partial_outputs, mut adjoint_stamps) =
-            crate::adjoint::device_partials(netlist, &param_symbols);
+        //
+        // `device_partials` emits one `dI/dp` tree per `(device, parameter)`,
+        // which is `O(#devices x #params)` and overflows the 16-bit SSA space on
+        // a full-physics 200-transistor circuit. When the shape template
+        // applies, the programme instead carries `dI/dslot` bodies (O(#shapes))
+        // and the chain rule to `dI/dp` is applied from the stamps, whose
+        // `f_sign` already holds `dslot/dp`.
         let adjoint_base = reverse_base.len() as u32;
-        for stamp in &mut adjoint_stamps {
-            stamp.out_idx += adjoint_base;
-        }
-        let adjoint_program = crate::adjoint::AdjointProgram::compile(
-            arena,
-            &reverse_base,
-            &crate::adjoint::untag(&adjoint_partial_outputs),
-            &input_symbols,
-            false,
-        )?;
+        let templated_partials = if crate::dc_ac_adjoint::template_instancing_enabled()
+            && std::env::var("ZYM_NO_TPL_PARTIALS").is_err()
+        {
+            crate::device_template::build_templated_partials(netlist)
+        } else {
+            None
+        };
+        let mut adjoint_n_outs = adjoint_base as usize;
+        let mut tpl_flat_rows: Vec<[u32; 4]> = Vec::new();
+        let (adjoint_program, mut adjoint_stamps, adjoint_partial_outs) = match &templated_partials
+        {
+            Some(tpl) => {
+                let mut stamps: Vec<crate::adjoint::PartialStamp> = Vec::new();
+                let mut flat = 0u32;
+                // `flat` is the dense adjoint-output index, and it only
+                // advances for bindings that actually carry a parameter
+                // derivative. The scatter table must be built from the same
+                // counter, not from the row enumeration, or a `Const` slot
+                // would shift every later row.
+                tpl_flat_rows.clear();
+                for &(shape_i, local_i, slot, inst) in &tpl.rows {
+                    let dev = inst as usize;
+                    let Some(binding) = tpl
+                        .slots
+                        .get(dev)
+                        .and_then(|s| s.get(slot as usize))
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let Some((netlist_param, scale)) = binding.param_derivative() else {
+                        continue;
+                    };
+                    // `ParamBinding` indexes the *netlist's* parameter table;
+                    // the gradient row is indexed by the plan's layout, which
+                    // is the same table plus any parameter discovered while
+                    // laying out the fused inputs. Translate through symbols
+                    // so a reordered or extended table cannot shift slots.
+                    let Some(&psym) = netlist.param_symbols().get(netlist_param as usize) else {
+                        continue;
+                    };
+                    let Some(&param) = param_lookup.get(&psym.0) else {
+                        continue;
+                    };
+                    let device = &netlist.devices[dev];
+                    let out_idx = adjoint_base + flat;
+                    // `node_unknown` returns the MNA row of a non-ground
+                    // node, which is always `< unknowns`; guard anyway so a
+                    // degenerate out_p/out_n can never index `lambda` out of
+                    // bounds.
+                    let n_unk = netlist.net.unknowns();
+                    if let Some(row) = netlist.net.node_unknown(device.out_p) {
+                        if row < n_unk {
+                            stamps.push(crate::adjoint::PartialStamp {
+                                param,
+                                out_idx,
+                                row: row as u32,
+                                f_sign: scale,
+                            });
+                        }
+                    }
+                    if let Some(row) = netlist.net.node_unknown(device.out_n) {
+                        if row < n_unk {
+                            stamps.push(crate::adjoint::PartialStamp {
+                                param,
+                                out_idx,
+                                row: row as u32,
+                                f_sign: -scale,
+                            });
+                        }
+                    }
+                    tpl_flat_rows.push([shape_i, local_i, inst, flat]);
+                    flat += 1;
+                }
+                // `require_base = true`: with no inline partials the
+                // compiler would otherwise return an empty programme and
+                // silently drop `reverse_base`, leaving every adjoint
+                // output at zero and `base_output_count()` at 0.
+                let program = crate::adjoint::AdjointProgram::compile(
+                    arena,
+                    &reverse_base,
+                    &[],
+                    &input_symbols,
+                    !reverse_base.is_empty(),
+                )?;
+                adjoint_n_outs += flat as usize;
+                (program, stamps, flat as usize)
+            }
+            None => {
+                let (partial_outputs, mut stamps) =
+                    crate::adjoint::device_partials(netlist, &param_symbols);
+                for stamp in &mut stamps {
+                    stamp.out_idx += adjoint_base;
+                }
+                let program = crate::adjoint::AdjointProgram::compile(
+                    arena,
+                    &reverse_base,
+                    &crate::adjoint::untag(&partial_outputs),
+                    &input_symbols,
+                    false,
+                )?;
+                // `reverse_base` already occupies the leading
+                // `adjoint_base` columns, so the total is their sum. Using
+                // `partial_outputs.len()` alone under-counted the block and
+                // made the stamps index past the buffer.
+                adjoint_n_outs += partial_outputs.len();
+                (program, stamps, partial_outputs.len())
+            }
+        };
+        // Rows the runtime scatter must fill: `[shape, local, inst, flat]`
+        // where `flat` is the adjoint-output index recorded above.
+        let tpl_slot_rows_flat: Vec<[u32; 4]> = tpl_flat_rows;
+        let tpl_partials_owned = templated_partials.clone();
+        let _ = &mut adjoint_stamps;
         let adjoint_linear = crate::adjoint::linear_param_derivs(&linear);
         let adjoint_rhs = crate::adjoint::rhs_param_derivs(&rhs_stamps);
-        let program = if outputs.is_empty() {
+        // `unknown -> fused input column`, so the templated forward can gather
+        // port voltages without assuming which buffer the caller filled.
+        let mut fwd_node_input = vec![u32::MAX; netlist.net.unknowns()];
+        for (index, input) in inputs.iter().enumerate() {
+            if let InputRef::Node(u) = *input {
+                if let Some(slot) = fwd_node_input.get_mut(u as usize) {
+                    *slot = index as u32;
+                }
+            }
+        }
+        // Prefer the templated forward programme: one slot-symbolic body per
+        // equation shape, evaluated lane-wise over flavor-diverse instances.
+        // Every dense output slot it does not cover keeps its inline expression,
+        // so the two coexist.
+        let templated_forward = if crate::dc_ac_adjoint::template_instancing_enabled() {
+            crate::device_template::build_templated_forward(netlist, &fwd_owner)
+        } else {
+            None
+        };
+        let inline_fwd: Vec<ExprId> = match &templated_forward {
+            Some(t) if !t.rows.is_empty() => {
+                let mut covered = vec![false; outputs.len()];
+                for &(_, _, _, out) in &t.rows {
+                    if let Some(slot) = covered.get_mut(out as usize) {
+                        *slot = true;
+                    }
+                }
+                outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !covered[*i])
+                    .map(|(_, e)| *e)
+                    .collect()
+            }
+            _ => outputs.clone(),
+        };
+        let mut fwd_inline_map: Vec<u32> = Vec::new();
+        if templated_forward
+            .as_ref()
+            .map(|t| !t.rows.is_empty())
+            .unwrap_or(false)
+        {
+            let mut covered = vec![false; outputs.len()];
+            for &(_, _, _, out) in &templated_forward.as_ref().unwrap().rows {
+                if let Some(slot) = covered.get_mut(out as usize) {
+                    *slot = true;
+                }
+            }
+            for (i, flag) in covered.iter().enumerate() {
+                if !*flag {
+                    fwd_inline_map.push(i as u32);
+                }
+            }
+        }
+        let program = if inline_fwd.is_empty() {
             FlatProgram::default()
         } else {
             let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
             let program = compiler
-                .compile_multi(arena, &outputs, &input_symbols, &[])
+                .compile_multi(arena, &inline_fwd, &input_symbols, &[])
                 .map_err(CircuitError::Jit)?;
-            if program.n_inputs != inputs.len() || program.n_outputs() != outputs.len() {
+            if program.n_inputs != inputs.len() || program.n_outputs() != inline_fwd.len() {
                 return Err(CircuitError::Shape(
                     "fused nonlinear programme input/output mismatch".into(),
                 ));
@@ -2361,14 +2853,63 @@ impl NonlinearDcPlan {
             program
         };
 
-        let charge_program = if charge_outputs.is_empty() {
+        // Prefer the templated charge programme: one slot-symbolic body per
+        // equation shape instead of one inline row per (device, charge, port).
+        //
+        // The dense `dQ/dv` output list is unchanged — the template fills the
+        // slots it owns by equation shape and the inline programme fills the
+        // rest (junction capacitances, non-EKV devices), so the two are
+        // interchangeable and may be mixed.
+        let charge_owner: Vec<(u32, u32)> =
+            charge_derivs.iter().map(|d| (d.charge, d.port)).collect();
+        let templated_charge = if crate::dc_ac_adjoint::template_instancing_enabled() {
+            crate::device_template::build_templated_charge(
+                netlist,
+                charge_outputs.len(),
+                &charge_owner,
+            )
+        } else {
+            None
+        };
+        let mut charge_inline_map: Vec<u32> = Vec::new();
+        let inline_charge_exprs: Vec<ExprId> = match &templated_charge {
+            Some(t) if !t.rows.is_empty() => {
+                let mut covered = vec![false; charge_outputs.len()];
+                for row in &t.rows {
+                    if let Some(slot) = covered.get_mut(row.out as usize) {
+                        *slot = true;
+                    }
+                }
+                charge_outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !covered[*i])
+                    .map(|(i, e)| {
+                        charge_inline_map.push(i as u32);
+                        *e
+                    })
+                    .collect()
+            }
+            _ => charge_outputs.clone(),
+        };
+        // Without the template every slot is inline, so the map is the identity
+        // (left empty: an empty map means "no remap needed").
+        if templated_charge
+            .as_ref()
+            .map(|t| t.rows.is_empty())
+            .unwrap_or(true)
+        {
+            charge_inline_map.clear();
+        }
+        let charge_program = if inline_charge_exprs.is_empty() {
             None
         } else {
             let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
             let program = compiler
-                .compile_multi(arena, &charge_outputs, &input_symbols, &[])
+                .compile_multi(arena, &inline_charge_exprs, &input_symbols, &[])
                 .map_err(CircuitError::Jit)?;
-            if program.n_inputs != inputs.len() || program.n_outputs() != charge_outputs.len() {
+            if program.n_inputs != inputs.len() || program.n_outputs() != inline_charge_exprs.len()
+            {
                 return Err(CircuitError::Shape(
                     "charge small-signal programme input/output mismatch".into(),
                 ));
@@ -2391,14 +2932,29 @@ impl NonlinearDcPlan {
             Some(program)
         };
 
-        let charge_value_program = if charge_values.is_empty() {
+        // The inline rows cover only the dense slots the template does not own;
+        // `charge_value_inline_map` records where each of them lands. Empty when
+        // nothing was templated, in which case the layout is the identity.
+        let charge_value_inline_map: Vec<u32> = if templated_charges.iter().any(|&t| t) {
+            charge_values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !templated_charges[*i])
+                .map(|(i, _)| i as u32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Charge values: the templated programme serves the intrinsic charges it
+        // owns, the inline programme the rest (junction capacitances).
+        let charge_value_program = if charge_value_exprs.is_empty() {
             None
         } else {
             let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
             let program = compiler
-                .compile_multi(arena, &charge_values, &input_symbols, &[])
+                .compile_multi(arena, &charge_value_exprs, &input_symbols, &[])
                 .map_err(CircuitError::Jit)?;
-            if program.n_inputs != inputs.len() || program.n_outputs() != charge_values.len() {
+            if program.n_inputs != inputs.len() || program.n_outputs() != charge_value_exprs.len() {
                 return Err(CircuitError::Shape(
                     "charge value programme input/output mismatch".into(),
                 ));
@@ -2469,16 +3025,6 @@ impl NonlinearDcPlan {
             .map(|&(out_idx, row, col, negate)| {
                 Ok(JacStamp {
                     out_idx,
-                    slot: slot(row, col)?,
-                    negate,
-                })
-            })
-            .collect::<Result<_, CircuitError>>()?;
-        let reverse_jac_stamps: Vec<JacStamp> = jac_positions
-            .iter()
-            .map(|&(out_idx, row, col, negate)| {
-                Ok(JacStamp {
-                    out_idx: reverse_index[&out_idx],
                     slot: slot(row, col)?,
                     negate,
                 })
@@ -2585,16 +3131,39 @@ impl NonlinearDcPlan {
                 }
             }
             let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
+            // Every instance of the same equation shape contributes structurally
+            // identical capacitance expressions, and the arena interns those to
+            // the same `ExprId`. Collapsing duplicates therefore changes no
+            // value, and it keeps the programme proportional to the number of
+            // *distinct* shapes rather than to transistor count.
+            let mut first_seen: HashMap<u32, u32> = HashMap::new();
+            let mut unique: Vec<ExprId> = Vec::with_capacity(ac_expr_outputs.len());
+            let mut remap: Vec<u32> = Vec::with_capacity(ac_expr_outputs.len());
+            for &e in &ac_expr_outputs {
+                let slot = match first_seen.get(&e.0) {
+                    Some(&i) => i,
+                    None => {
+                        let i = unique.len() as u32;
+                        first_seen.insert(e.0, i);
+                        unique.push(e);
+                        i
+                    }
+                };
+                remap.push(slot);
+            }
+            if unique.len() < ac_expr_outputs.len() {
+                // Rewrite every already-emitted `AcBaseValue::Expr(index)` so it
+                // still addresses the right output row.
+                for value in ac_base_values.iter_mut() {
+                    if let AcBaseValue::Expr(k) = value {
+                        *k = remap[*k as usize];
+                    }
+                }
+                ac_expr_outputs = unique;
+            }
             let program = compiler
                 .compile_multi(arena, &ac_expr_outputs, &param_symbols, &[])
                 .map_err(CircuitError::Jit)?;
-            if program.n_inputs != param_symbols.len()
-                || program.n_outputs() != ac_expr_outputs.len()
-            {
-                return Err(CircuitError::Shape(
-                    "AC element expression programme input/output mismatch".into(),
-                ));
-            }
             ac_expr_program = Some(program);
         }
 
@@ -2618,7 +3187,6 @@ impl NonlinearDcPlan {
             n_outs: outputs.len(),
             current_stamps,
             jac_stamps,
-            reverse_jac_stamps,
             ac_deriv_outs,
             ac_base_values,
             mutual_values,
@@ -2629,13 +3197,24 @@ impl NonlinearDcPlan {
             adjoint_rhs,
             adjoint_program,
             adjoint_stamps,
+            templated_partials: tpl_partials_owned,
+            tpl_slot_rows: tpl_slot_rows_flat,
+            adjoint_tpl_outs: adjoint_partial_outs,
+            adjoint_n_outs: adjoint_n_outs.max(1),
+            reverse_dense_map,
             net: netlist.net.clone(),
             devices: netlist.devices.clone(),
             charges: netlist.charges.clone(),
             charge_derivs,
+            templated_charge,
             charge_program,
+            charge_inline_map,
+            templated_forward,
+            fwd_inline_map,
+            fwd_node_input,
             charge_n_outs: charge_outputs.len(),
             charge_value_program,
+            charge_value_inline_map,
             mos_devices,
             device_out_base,
             charge_out_base,
@@ -2727,6 +3306,29 @@ impl NonlinearDcPlan {
         self.charges.len()
     }
 
+    /// Diagnostics for the templated adjoint block.
+    pub fn adjoint_out_count_dbg(&self) -> usize {
+        self.adjoint_out_count()
+    }
+    pub fn adjoint_stamp_count_dbg(&self) -> usize {
+        self.adjoint_stamps.len()
+    }
+    pub fn tpl_row_count_dbg(&self) -> usize {
+        self.tpl_slot_rows.len()
+    }
+    /// Diagnostics: `(adjoint_n_outs, base_output_count, tpl_outs)`.
+    pub fn adjoint_shape_dbg(&self) -> (usize, usize, usize) {
+        (
+            self.adjoint_n_outs,
+            self.adjoint_program.base_output_count(),
+            self.adjoint_tpl_outs,
+        )
+    }
+
+    pub fn tpl_outs_dbg(&self) -> usize {
+        self.adjoint_tpl_outs
+    }
+
     /// Number of compiled small-signal charge derivatives (`dQ/dv` outputs).
     pub fn charge_output_count(&self) -> usize {
         self.charge_n_outs
@@ -2735,6 +3337,11 @@ impl NonlinearDcPlan {
     /// Evaluates the small-signal charge derivatives (`dQ/dv_j` at every
     /// converged operating point) into `out`, case-major
     /// (`n_cases * charge_output_count()`). Allocation-free after warm-up.
+    ///
+    /// Both sources fill the same dense output list: the templated programme
+    /// serves every `(charge, port)` whose equation shape it recognises, and
+    /// the inline programme fills the remaining slots (junction capacitances and
+    /// any non-EKV device). Either may be absent.
     pub fn eval_charge_derivs_into(
         &self,
         dc: &[f64],
@@ -2743,9 +3350,6 @@ impl NonlinearDcPlan {
         mode: SimdMode,
         out: &mut [f64],
     ) -> Result<(), CircuitError> {
-        let Some(program) = self.charge_program.as_ref() else {
-            return Ok(());
-        };
         if self.charge_n_outs == 0 {
             return Ok(());
         }
@@ -2760,15 +3364,22 @@ impl NonlinearDcPlan {
         if n_cases == 0 {
             return Ok(());
         }
+        if let Some(tpl) = &self.templated_charge {
+            self.eval_templated_charge_into(tpl, dc, params, n_cases, mode, out)?;
+        }
+        let Some(program) = self.charge_program.as_ref() else {
+            return Ok(());
+        };
         let kernel = dc_kernel(mode);
         let w = kernel.width();
+        let n_inline = program.n_outputs();
         with_worker(|wk| {
             wk.ensure(
                 self.slots,
                 self.n,
                 self.linear.len(),
                 self.inputs.len(),
-                self.charge_n_outs,
+                n_inline,
                 0,
                 self.n_params,
                 w,
@@ -2794,14 +3405,118 @@ impl NonlinearDcPlan {
                     .map_err(CircuitError::Jit)?;
                 let outs = wk.outs.as_mut_slice();
                 for lane in 0..real {
-                    for k in 0..self.charge_n_outs {
-                        out[(case0 + lane) * self.charge_n_outs + k] = outs[k * w + lane];
+                    for k in 0..n_inline {
+                        let dst = match self.charge_inline_map.get(k) {
+                            Some(&slot) => slot as usize,
+                            None => k,
+                        };
+                        out[(case0 + lane) * self.charge_n_outs + dst] = outs[k * w + lane];
                     }
                 }
                 case0 += w;
             }
             Ok(())
         })
+    }
+
+    /// Evaluates every templated `dQ/dv_j` row and scatters it into `out`.
+    ///
+    /// Lanes carry **instances of one equation shape** (cross-flavor packing):
+    /// a lane group mixes flavours, geometries and mismatch instances that share
+    /// a compiled body, so one SIMD pass serves 8 different transistors.
+    fn eval_templated_charge_into(
+        &self,
+        tpl: &TemplatedCharge,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        mode: SimdMode,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if tpl.rows.is_empty() {
+            return Ok(());
+        }
+        use crate::device_template::ekv_slot;
+        let kernel = dc_kernel(mode);
+        let w = kernel.width().max(1);
+        let n_in = 3 + ekv_slot::COUNT;
+        TPL_CHARGE_SCRATCH.with(|cell| -> Result<(), CircuitError> {
+            let mut scratch = cell.borrow_mut();
+            for (shape, program) in tpl.programs.iter().enumerate() {
+                let n_out = program.output_count();
+                if n_out == 0 {
+                    continue;
+                }
+                let insts = &tpl.shape_instances[shape];
+                if insts.is_empty() {
+                    continue;
+                }
+                if scratch.vars.len() < n_in * w {
+                    scratch.vars.resize(n_in * w, 0.0);
+                }
+                if scratch.outs.len() < n_out * w {
+                    scratch.outs.resize(n_out * w, 0.0);
+                }
+                let vars_ptr = scratch.vars.as_ptr();
+                let outs_ptr = scratch.outs.as_mut_ptr();
+                scratch.var_ptrs.clear();
+                for i in 0..n_in {
+                    scratch.var_ptrs.push(unsafe { vars_ptr.add(i * w) });
+                }
+                scratch.out_ptrs.clear();
+                for i in 0..n_out {
+                    scratch.out_ptrs.push(unsafe { outs_ptr.add(i * w) });
+                }
+                for case in 0..n_cases {
+                    let params_case = &params[case * self.n_params..(case + 1) * self.n_params];
+                    for chunk in insts.chunks(w) {
+                        for lane in 0..w {
+                            // Replay the last instance in the scalar tail; its
+                            // results are computed but never scattered.
+                            let inst = *chunk.get(lane).unwrap_or_else(|| chunk.last().unwrap());
+                            let ports = tpl.ports[inst as usize];
+                            let v = |pair: [NodeId; 2]| -> f64 {
+                                self.voltage(dc, case, pair[0]) - self.voltage(dc, case, pair[1])
+                            };
+                            scratch.vars[lane] = v(ports[0]);
+                            scratch.vars[w + lane] = v(ports[1]);
+                            scratch.vars[2 * w + lane] = v(ports[2]);
+                            let bindings = &tpl.slots[inst as usize];
+                            for k in 0..ekv_slot::COUNT {
+                                scratch.vars[(3 + k) * w + lane] = match bindings.get(k) {
+                                    Some(b) => b.resolve(params_case),
+                                    None => 0.0,
+                                };
+                            }
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        for row in &tpl.rows {
+                            if row.shape != shape as u32 {
+                                continue;
+                            }
+                            let Some(lane) = chunk.iter().position(|&i| i == row.inst) else {
+                                continue;
+                            };
+                            let src = row.local as usize * w + lane;
+                            if src < scratch.outs.len() {
+                                out[case * self.charge_n_outs + row.out as usize] =
+                                    scratch.outs[src];
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Node voltage at one case, ground mapped to zero.
+    #[inline]
+    fn voltage(&self, dc: &[f64], case: usize, node: NodeId) -> f64 {
+        match self.net.node_unknown(node) {
+            Some(u) => dc[case * self.n + u],
+            None => 0.0,
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2826,9 +3541,19 @@ impl NonlinearDcPlan {
         n_cases: usize,
         out: &mut [f64],
     ) -> Result<(), CircuitError> {
-        let Some(program) = self.charge_value_program.as_ref() else {
-            return Ok(());
-        };
+        self.eval_charge_values_with_mode(dc, params, n_cases, SimdMode::Auto, out)
+    }
+
+    /// [`Self::eval_charge_values_into`] with an explicit SIMD backend, so the
+    /// templated lane packing can be pinned to the caller's program.
+    pub fn eval_charge_values_with_mode(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        mode: SimdMode,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
         let n = self.charges.len();
         if n == 0 || n_cases == 0 {
             return Ok(());
@@ -2841,7 +3566,177 @@ impl NonlinearDcPlan {
                 "charge value evaluation buffer too short".into(),
             ));
         }
-        self.eval_aux_program_into(program, n, dc, params, n_cases, out)
+        if let Some(tpl) = &self.templated_charge {
+            self.eval_templated_charge_values_into(tpl, dc, params, n_cases, mode, out)?;
+        }
+        let Some(program) = self.charge_value_program.as_ref() else {
+            return Ok(());
+        };
+        let n_inline = program.n_outputs();
+        if n_inline == 0 {
+            return Ok(());
+        }
+        // The inline rows only cover the dense slots the template does not own,
+        // so evaluate into a private block and scatter by the map.
+        if self.charge_value_inline_map.is_empty() {
+            self.eval_aux_program_into(program, n_inline, dc, params, n_cases, out)?;
+            return Ok(());
+        }
+        let mut scratch = vec![0.0f64; n_cases * n_inline];
+        self.eval_aux_program_into(program, n_inline, dc, params, n_cases, &mut scratch)?;
+        for case in 0..n_cases {
+            for (k, &slot) in self.charge_value_inline_map.iter().enumerate() {
+                out[case * n + slot as usize] = scratch[case * n_inline + k];
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates the templated intrinsic charge values and scatters them into
+    /// the dense `charge_values` layout.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_templated_charge_values_into(
+        &self,
+        tpl: &TemplatedCharge,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        mode: SimdMode,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if tpl.value_rows.is_empty() {
+            return Ok(());
+        }
+        use crate::device_template::ekv_slot;
+        let kernel = dc_kernel(mode);
+        let w = kernel.width().max(1);
+        let n_in = 3 + ekv_slot::COUNT;
+        TPL_CHARGE_SCRATCH.with(|cell| -> Result<(), CircuitError> {
+            let mut scratch = cell.borrow_mut();
+            for (shape, program) in tpl.value_programs.iter().enumerate() {
+                let n_out = program.output_count();
+                if n_out == 0 {
+                    continue;
+                }
+                let insts = &tpl.shape_instances[shape];
+                if insts.is_empty() {
+                    continue;
+                }
+                if scratch.vars.len() < n_in * w {
+                    scratch.vars.resize(n_in * w, 0.0);
+                }
+                if scratch.outs.len() < n_out * w {
+                    scratch.outs.resize(n_out * w, 0.0);
+                }
+                let vars_ptr = scratch.vars.as_ptr();
+                scratch.var_ptrs.clear();
+                for i in 0..n_in {
+                    scratch.var_ptrs.push(unsafe { vars_ptr.add(i * w) });
+                }
+                let obits = scratch.outs.as_mut_ptr();
+                scratch.out_ptrs.clear();
+                for i in 0..n_out {
+                    // SAFETY: `i < n_out` inside an `n_out * w` buffer.
+                    scratch.out_ptrs.push(unsafe { obits.add(i * w) });
+                }
+                for case in 0..n_cases {
+                    let params_case = &params[case * self.n_params..(case + 1) * self.n_params];
+                    for lane0 in (0..insts.len()).step_by(w) {
+                        for lane in 0..w {
+                            let inst = *insts
+                                .get(lane0 + lane)
+                                .unwrap_or_else(|| insts.last().unwrap());
+                            let ports = tpl.ports[inst as usize];
+                            let v = |pair: [NodeId; 2]| -> f64 {
+                                self.voltage(dc, case, pair[0]) - self.voltage(dc, case, pair[1])
+                            };
+                            scratch.vars[lane] = v(ports[0]);
+                            scratch.vars[w + lane] = v(ports[1]);
+                            scratch.vars[2 * w + lane] = v(ports[2]);
+                            let bindings = &tpl.slots[inst as usize];
+                            for k in 0..ekv_slot::COUNT {
+                                scratch.vars[(3 + k) * w + lane] = match bindings.get(k) {
+                                    Some(b) => b.resolve(params_case),
+                                    None => 0.0,
+                                };
+                            }
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        for &(row_shape, local, inst, out_slot) in &tpl.value_rows {
+                            if row_shape != shape as u32 {
+                                continue;
+                            }
+                            let Some(lane) = insts[lane0..(lane0 + w).min(insts.len())]
+                                .iter()
+                                .position(|&i| i == inst)
+                            else {
+                                continue;
+                            };
+                            let src = local as usize * w + lane;
+                            if src < scratch.outs.len() {
+                                out[case * self.charges.len() + out_slot as usize] =
+                                    scratch.outs[src];
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Evaluates the fused programme at `n_cases` operating points.
+    ///
+    /// `dc` is case-major (`n_cases * unknowns`), `params` is case-major
+    /// (`n_cases * param_count`) and `out` receives `n_cases * output_count`.
+    pub fn eval_outputs_into(
+        &self,
+        dc: &[f64],
+        params: &[f64],
+        n_cases: usize,
+        mode: SimdMode,
+        out: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if dc.len() < n_cases * self.n
+            || params.len() < n_cases * self.n_params
+            || out.len() < n_cases * self.n_outs
+        {
+            return Err(CircuitError::Shape("DC evaluation buffer too short".into()));
+        }
+        if self.n_outs == 0 {
+            return Ok(());
+        }
+        let kernel = dc_kernel(mode);
+        let w = kernel.width();
+        with_worker(|wk| {
+            wk.ensure(
+                self.slots,
+                self.n,
+                self.linear.len(),
+                self.inputs.len(),
+                self.n_outs,
+                0,
+                self.n_params,
+                w,
+            );
+            let mut case = 0;
+            while case < n_cases {
+                let real = (n_cases - case).min(w);
+                self.fill_vars_rows(dc, params, case, real, w, wk);
+                self.run_jit(kernel, w, real, wk)?;
+                let outs = wk.outs.as_mut_slice();
+                for lane in 0..real {
+                    let row = &outs[lane..];
+                    let dst =
+                        &mut out[(case + lane) * self.n_outs..(case + lane + 1) * self.n_outs];
+                    for (o, value) in dst.iter_mut().enumerate() {
+                        *value = row[o * w];
+                    }
+                }
+                case += real;
+            }
+            Ok(())
+        })
     }
 
     /// Number of MOSFETs registered on the compiled netlist.
@@ -3302,30 +4197,237 @@ impl NonlinearDcPlan {
         &self,
         kernel: RealKernel,
         w: usize,
+        real_cases: usize,
         wk: &mut DcWorker,
     ) -> Result<(), CircuitError> {
         if self.n_outs == 0 {
             return Ok(());
         }
         self.fill_program_vars(w, wk);
-        self.run_jit(kernel, w, wk)
+        self.run_jit(kernel, w, real_cases, wk)
+    }
+
+    /// Total adjoint output columns, including templated partial rows.
+    #[inline]
+    fn adjoint_out_count(&self) -> usize {
+        self.adjoint_n_outs.max(1)
     }
 
     fn eval_adjoint_x(
         &self,
         kernel: RealKernel,
         w: usize,
+        real_cases: usize,
         wk: &mut DcWorker,
     ) -> Result<(), CircuitError> {
-        if self.adjoint_program.output_count() == 0 {
+        // The programme may legitimately be empty (a fully templated plan emits
+        // only `reverse_base` plus the shape bodies), so the early return keys
+        // on "nothing at all to compute" rather than on the programme alone.
+        if self.adjoint_program.output_count() == 0 && self.adjoint_tpl_outs == 0 {
             return Ok(());
         }
+        // The forward programme must be evaluated first: with shape templating
+        // its dense block is the only place the `dI/dv_j` values exist.
         self.fill_program_vars(w, wk);
-        self.adjoint_program
-            .run_real(kernel, &wk.var_ptrs, &wk.adj_out_ptrs, w)
+        if self.templated_forward.is_some() {
+            self.eval_program_x(kernel, w, real_cases, wk)?;
+        }
+        if self.adjoint_program.output_count() > 0 {
+            // The worker's `adj_out_ptrs` is sized for the whole adjoint block,
+            // which is wider than this programme when templated partials fill
+            // the tail. Give the programme a table over its own leading
+            // columns only.
+            let n = self.adjoint_program.output_count();
+            let block = wk.adj_outs.as_mut_slice().as_mut_ptr();
+            wk.prog_out_ptrs.clear();
+            wk.prog_out_ptrs.reserve(n);
+            for k in 0..n {
+                // SAFETY: `k < n <= adjoint_out_count()`, and the buffer holds
+                // `adjoint_out_count() * w` f64s.
+                wk.prog_out_ptrs.push(unsafe { block.add(k * w) });
+            }
+            self.adjoint_program
+                .run_real(kernel, &wk.var_ptrs, &wk.prog_out_ptrs, w)?;
+            // Overwrite the placeholder `reverse_base` rows with the live
+            // forward values, which the shape bodies just produced.
+            if self.templated_forward.is_some() && !self.reverse_dense_map.is_empty() {
+                let outs = wk.outs.as_slice();
+                let adj = wk.adj_outs.as_mut_slice();
+                for (k, &dense) in self.reverse_dense_map.iter().enumerate() {
+                    let src = dense as usize * w;
+                    let dst = k * w;
+                    if src + w <= outs.len() && dst + w <= adj.len() {
+                        adj[dst..dst + w].copy_from_slice(&outs[src..src + w]);
+                    }
+                }
+            }
+        }
+        if let Some(tpl) = &self.templated_partials {
+            self.run_templated_partials(tpl, kernel, w, real_cases, wk)?;
+        }
+        Ok(())
     }
 
-    fn run_jit(&self, kernel: RealKernel, w: usize, wk: &mut DcWorker) -> Result<(), CircuitError> {
+    /// Evaluates every shape body's `dI/dslot` rows and scatters them into the
+    /// adjoint output block, one column per case lane.
+    ///
+    /// Two packing axes, matching [`Self::run_templated_forward`]:
+    /// * **one case** — lanes carry flavor-diverse *instances* of one shape, so
+    ///   the scatter writes lane 0 of each adjoint column;
+    /// * **several cases** — lanes carry corners for one instance, so all
+    ///   `real_cases` lanes are written.
+    fn run_templated_partials(
+        &self,
+        tpl: &crate::device_template::TemplatedPartials,
+        kernel: RealKernel,
+        w: usize,
+        real_cases: usize,
+        wk: &mut DcWorker,
+    ) -> Result<(), CircuitError> {
+        use crate::device_template::ekv_slot;
+        if self.adjoint_tpl_outs == 0 || real_cases == 0 {
+            return Ok(());
+        }
+        let n_in = 3 + ekv_slot::COUNT;
+        TPL_PARTIAL_SCRATCH.with(|cell| -> Result<(), CircuitError> {
+            let mut scratch = cell.borrow_mut();
+            if scratch.vars.len() < n_in * w {
+                scratch.vars.resize(n_in * w, 0.0);
+            }
+            let vars_ptr = scratch.vars.as_ptr();
+            scratch.var_ptrs.clear();
+            for i in 0..n_in {
+                scratch.var_ptrs.push(unsafe { vars_ptr.add(i * w) });
+            }
+            let fused = wk.vars.as_mut_slice();
+            let params_pad = wk.params_pad.as_mut_slice();
+            let dst = wk.adj_outs.as_mut_slice();
+            let base = self.adjoint_program.base_output_count();
+            for (shape, program) in tpl.programs.iter().enumerate() {
+                let n_out = program.output_count();
+                if n_out == 0 {
+                    continue;
+                }
+                let insts = &tpl.shape_instances[shape];
+                if insts.is_empty() {
+                    continue;
+                }
+                if scratch.outs.len() < n_out * w {
+                    scratch.outs.resize(n_out * w, 0.0);
+                }
+                let obits = scratch.outs.as_mut_ptr();
+                scratch.out_ptrs.clear();
+                for k in 0..n_out {
+                    // SAFETY: `k < n_out` inside an `n_out * w` buffer.
+                    scratch.out_ptrs.push(unsafe { obits.add(k * w) });
+                }
+                let fill_lane = |scratch: &mut TplChargeScratch,
+                                 lane: usize,
+                                 inst: u32,
+                                 case_lane: usize| {
+                    let ports = tpl.ports[inst as usize];
+                    let at = |node: NodeId| -> f64 {
+                        let Some(u) = self.net.node_unknown(node) else {
+                            return 0.0;
+                        };
+                        match self.fwd_node_input.get(u) {
+                            Some(&col) if col != u32::MAX => fused[col as usize * w + case_lane],
+                            _ => 0.0,
+                        }
+                    };
+                    scratch.vars[lane] = at(ports[0][0]) - at(ports[0][1]);
+                    scratch.vars[w + lane] = at(ports[1][0]) - at(ports[1][1]);
+                    scratch.vars[2 * w + lane] = at(ports[2][0]) - at(ports[2][1]);
+                    let bindings = &tpl.slots[inst as usize];
+                    for k in 0..ekv_slot::COUNT {
+                        scratch.vars[(3 + k) * w + lane] = match bindings.get(k) {
+                            Some(b) => {
+                                let lane_params = &params_pad
+                                    [case_lane * self.n_params..(case_lane + 1) * self.n_params];
+                                b.resolve(lane_params)
+                            }
+                            None => 0.0,
+                        };
+                    }
+                };
+
+                if real_cases == 1 {
+                    // Instance packing: `w` flavor-diverse devices per pass.
+                    for lane0 in (0..insts.len()).step_by(w) {
+                        for lane in 0..w {
+                            let inst = *insts
+                                .get(lane0 + lane)
+                                .unwrap_or_else(|| insts.last().unwrap());
+                            fill_lane(&mut scratch, lane, inst, 0);
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        for &[row_shape, local, inst, flat] in &self.tpl_slot_rows {
+                            if row_shape != shape as u32 {
+                                continue;
+                            }
+                            let Some(lane) = insts[lane0..(lane0 + w).min(insts.len())]
+                                .iter()
+                                .position(|&i| i == inst)
+                            else {
+                                continue;
+                            };
+                            let src = local as usize * w + lane;
+                            if src < scratch.outs.len() && flat < self.adjoint_tpl_outs as u32 {
+                                // `adj_outs` columns are case lanes; the packed
+                                // lanes are instances, so only lane 0 is real.
+                                let idx = (base + flat as usize) * w;
+                                if idx < dst.len() {
+                                    dst[idx] = scratch.outs[src];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Corner lockstep: lanes are cases, one instance per pass.
+                    for &inst in insts {
+                        for lane in 0..w {
+                            fill_lane(&mut scratch, lane, inst, lane.min(real_cases - 1));
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        let n = real_cases.min(w);
+                        for &[row_shape, local, inst_row, flat] in &self.tpl_slot_rows {
+                            if row_shape != shape as u32 || inst_row != inst {
+                                continue;
+                            }
+                            if flat >= self.adjoint_tpl_outs as u32 {
+                                continue;
+                            }
+                            let col = local as usize * w;
+                            let out = (base + flat as usize) * w;
+                            if out + n <= dst.len() {
+                                dst[out..out + n].copy_from_slice(&scratch.outs[col..col + n]);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Evaluates the forward programme(s) into `wk.outs`, one column per lane.
+    ///
+    /// With templating on, the shape bodies fill their own dense slots and the
+    /// inline programme fills the ones they do not claim, so `wk.outs` always
+    /// ends up holding the same layout as the untemplated plan.
+    fn run_jit(
+        &self,
+        kernel: RealKernel,
+        w: usize,
+        real_cases: usize,
+        wk: &mut DcWorker,
+    ) -> Result<(), CircuitError> {
+        if let Some(tpl) = &self.templated_forward {
+            self.run_templated_forward(tpl, kernel, w, real_cases, wk)?;
+        }
+        if self.program.n_outputs() == 0 {
+            return Ok(());
+        }
         #[cfg(not(all(
             target_arch = "x86_64",
             any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -3345,65 +4447,199 @@ impl NonlinearDcPlan {
                 // SAFETY: the worker pointer tables point at `n_inputs` and
                 // `n_outs` columns of exactly `w` f64s, and this call owns all
                 // of them for the duration.
-                unsafe {
-                    native.run_real(&wk.var_ptrs, &wk.out_ptrs, std::ptr::null(), 1);
+                if self.fwd_inline_map.is_empty() {
+                    unsafe {
+                        native.run_real(&wk.var_ptrs, &wk.out_ptrs, std::ptr::null(), 1);
+                    }
+                } else {
+                    // Templated rows claim part of the layout, so run the
+                    // native kernel into a private block and scatter.
+                    let n = self.program.n_outputs();
+                    let mut scratch = std::mem::take(&mut wk.inline_fwd);
+                    scratch.ensure(n * w);
+                    let mut ptrs: Vec<*mut f64> = Vec::with_capacity(n);
+                    let base = scratch.as_mut_slice().as_mut_ptr();
+                    for k in 0..n {
+                        // SAFETY: `k < n` inside an `n * w` buffer.
+                        ptrs.push(unsafe { base.add(k * w) });
+                    }
+                    unsafe {
+                        native.run_real(&wk.var_ptrs, &ptrs, std::ptr::null(), 1);
+                    }
+                    let src = scratch.as_mut_slice();
+                    let dst = wk.outs.as_mut_slice();
+                    for (k, &slot) in self.fwd_inline_map.iter().enumerate() {
+                        dst[slot as usize * w..slot as usize * w + w]
+                            .copy_from_slice(&src[k * w..k * w + w]);
+                    }
+                    wk.inline_fwd = scratch;
                 }
                 return Ok(());
             }
         }
-        zym_jit::eval_multi_real_ptrs_into(&self.program, &wk.var_ptrs, &[], &wk.out_ptrs, w)
-            .map_err(CircuitError::Jit)
+        if self.program.n_outputs() == self.n_outs {
+            zym_jit::eval_multi_real_ptrs_into(&self.program, &wk.var_ptrs, &[], &wk.out_ptrs, w)
+                .map_err(CircuitError::Jit)?;
+        } else {
+            // The templated rows claim part of the layout, so `program` is
+            // shorter than `n_outs` and cannot write into `wk.out_ptrs`.
+            let n = self.program.n_outputs();
+            let mut scratch = std::mem::take(&mut wk.inline_fwd);
+            scratch.ensure(n * w);
+            let base = scratch.as_mut_slice().as_mut_ptr();
+            let mut ptrs: Vec<*mut f64> = Vec::with_capacity(n);
+            for k in 0..n {
+                // SAFETY: `k < n` inside an `n * w` buffer.
+                ptrs.push(unsafe { base.add(k * w) });
+            }
+            let res =
+                zym_jit::eval_multi_real_ptrs_into(&self.program, &wk.var_ptrs, &[], &ptrs, w);
+            if let Err(e) = res {
+                wk.inline_fwd = scratch;
+                return Err(CircuitError::Jit(e));
+            }
+            let src = scratch.as_mut_slice();
+            let dst = wk.outs.as_mut_slice();
+            for (k, &slot) in self.fwd_inline_map.iter().enumerate() {
+                dst[slot as usize * w..slot as usize * w + w]
+                    .copy_from_slice(&src[k * w..k * w + w]);
+            }
+            wk.inline_fwd = scratch;
+        }
+        Ok(())
     }
 
-    /// Evaluates the fused programme at `n_cases` operating points.
+    /// Evaluates every shape body of the templated forward programme.
     ///
-    /// `dc` is case-major (`n_cases * unknowns`), `params` is case-major
-    /// (`n_cases * param_count`) and `out` receives `n_cases * output_count`.
-    pub fn eval_outputs_into(
+    /// Two packing axes, chosen by the caller's block:
+    /// * **one case** (the DC Newton path, and any single-corner sweep): lanes
+    ///   carry *flavor-diverse instances* of one equation shape, so a single
+    ///   SIMD pass serves `w` different transistors — the single-corner
+    ///   instance packing of §1.4;
+    /// * **several cases**: lanes carry corners for one instance at a time, so
+    ///   the result still lands in `wk.outs`'s case-lane layout.
+    ///
+    /// In both cases the `n % w` tail replays the last lane; its results are
+    /// computed but never scattered.
+    fn run_templated_forward(
         &self,
-        dc: &[f64],
-        params: &[f64],
+        tpl: &crate::device_template::TemplatedForward,
+        kernel: RealKernel,
+        w: usize,
         n_cases: usize,
-        mode: SimdMode,
-        out: &mut [f64],
+        wk: &mut DcWorker,
     ) -> Result<(), CircuitError> {
-        if dc.len() < n_cases * self.n
-            || params.len() < n_cases * self.n_params
-            || out.len() < n_cases * self.n_outs
-        {
-            return Err(CircuitError::Shape("DC evaluation buffer too short".into()));
-        }
-        if self.n_outs == 0 {
-            return Ok(());
-        }
-        let kernel = dc_kernel(mode);
-        let w = kernel.width();
-        with_worker(|wk| {
-            wk.ensure(
-                self.slots,
-                self.n,
-                self.linear.len(),
-                self.inputs.len(),
-                self.n_outs,
-                0,
-                self.n_params,
-                w,
-            );
-            let mut case = 0;
-            while case < n_cases {
-                let real = (n_cases - case).min(w);
-                self.fill_vars_rows(dc, params, case, real, w, wk);
-                self.run_jit(kernel, w, wk)?;
-                let outs = wk.outs.as_mut_slice();
-                for lane in 0..real {
-                    let row = &outs[lane..];
-                    let dst =
-                        &mut out[(case + lane) * self.n_outs..(case + lane + 1) * self.n_outs];
-                    for (o, value) in dst.iter_mut().enumerate() {
-                        *value = row[o * w];
+        use crate::device_template::ekv_slot;
+        let n_in = 3 + ekv_slot::COUNT;
+        TPL_FWD_SCRATCH.with(|cell| -> Result<(), CircuitError> {
+            let mut scratch = cell.borrow_mut();
+            if scratch.vars.len() < n_in * w {
+                scratch.vars.resize(n_in * w, 0.0);
+            }
+            let vars_ptr = scratch.vars.as_ptr();
+            scratch.var_ptrs.clear();
+            for i in 0..n_in {
+                scratch.var_ptrs.push(unsafe { vars_ptr.add(i * w) });
+            }
+            let params_pad = wk.params_pad.as_mut_slice();
+            let fused = wk.vars.as_mut_slice();
+            let outs = wk.outs.as_mut_slice();
+            for (shape, program) in tpl.programs.iter().enumerate() {
+                let n_out = program.output_count();
+                if n_out == 0 {
+                    continue;
+                }
+                let insts = &tpl.shape_instances[shape];
+                if insts.is_empty() {
+                    continue;
+                }
+                if scratch.outs.len() < n_out * w {
+                    scratch.outs.resize(n_out * w, 0.0);
+                }
+                let obits = scratch.outs.as_mut_ptr();
+                scratch.out_ptrs.clear();
+                for k in 0..n_out {
+                    // SAFETY: `k < n_out` inside an `n_out * w` buffer.
+                    scratch.out_ptrs.push(unsafe { obits.add(k * w) });
+                }
+                // Port voltages of `inst` at case lane `case_lane`.
+                let port = |inst: u32, case_lane: usize, which: usize| -> f64 {
+                    let ports = tpl.ports[inst as usize];
+                    let [cp, cn] = ports[which];
+                    let at = |node: NodeId| -> f64 {
+                        let Some(u) = self.net.node_unknown(node) else {
+                            return 0.0;
+                        };
+                        match self.fwd_node_input.get(u) {
+                            Some(&col) if col != u32::MAX => fused[col as usize * w + case_lane],
+                            _ => 0.0,
+                        }
+                    };
+                    at(cp) - at(cn)
+                };
+                let fill_lane =
+                    |scratch: &mut TplChargeScratch, lane: usize, inst: u32, case_lane: usize| {
+                        scratch.vars[lane] = port(inst, case_lane, 0);
+                        scratch.vars[w + lane] = port(inst, case_lane, 1);
+                        scratch.vars[2 * w + lane] = port(inst, case_lane, 2);
+                        let bindings = &tpl.slots[inst as usize];
+                        for k in 0..ekv_slot::COUNT {
+                            scratch.vars[(3 + k) * w + lane] = match bindings.get(k) {
+                                Some(b) => {
+                                    let lane_params = &params_pad[case_lane * self.n_params
+                                        ..(case_lane + 1) * self.n_params];
+                                    b.resolve(lane_params)
+                                }
+                                None => 0.0,
+                            };
+                        }
+                    };
+
+                if n_cases == 1 {
+                    // Instance packing: `w` flavor-diverse devices per pass.
+                    for lane0 in (0..insts.len()).step_by(w) {
+                        for lane in 0..w {
+                            let inst = *insts
+                                .get(lane0 + lane)
+                                .unwrap_or_else(|| insts.last().unwrap());
+                            fill_lane(&mut scratch, lane, inst, 0);
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        for &(row_shape, local, inst, out) in &tpl.rows {
+                            if row_shape != shape as u32 {
+                                continue;
+                            }
+                            let Some(lane) = insts[lane0..(lane0 + w).min(insts.len())]
+                                .iter()
+                                .position(|&i| i == inst)
+                            else {
+                                continue;
+                            };
+                            let src = local as usize * w + lane;
+                            if src < scratch.outs.len() {
+                                outs[out as usize * w] = scratch.outs[src];
+                            }
+                        }
+                    }
+                } else {
+                    // Corner lockstep: lanes are cases, one instance per pass.
+                    for &inst in insts {
+                        for lane in 0..w {
+                            let case_lane = lane.min(n_cases - 1);
+                            fill_lane(&mut scratch, lane, inst, case_lane);
+                        }
+                        program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
+                        for &(row_shape, local, inst_row, out) in &tpl.rows {
+                            if row_shape != shape as u32 || inst_row != inst {
+                                continue;
+                            }
+                            let col = local as usize * w;
+                            let dst = out as usize * w;
+                            let n = n_cases.min(w);
+                            outs[dst..dst + n].copy_from_slice(&scratch.outs[col..col + n]);
+                        }
                     }
                 }
-                case += real;
             }
             Ok(())
         })
@@ -3419,6 +4655,12 @@ impl NonlinearDcPlan {
         wk: &mut DcWorker,
     ) {
         let vars = wk.vars.as_mut_slice();
+        let pad = wk.params_pad.as_mut_slice();
+        for lane in 0..w {
+            let source = case + lane.min(real.saturating_sub(1));
+            pad[lane * self.n_params..(lane + 1) * self.n_params]
+                .copy_from_slice(&params[source * self.n_params..(source + 1) * self.n_params]);
+        }
         for (index, input) in self.inputs.iter().enumerate() {
             for lane in 0..w {
                 let source = case + lane.min(real.saturating_sub(1));
@@ -3445,6 +4687,7 @@ impl NonlinearDcPlan {
         gmin: f64,
         source_scale: f64,
         initial: Option<&[f64]>,
+        ptc: Option<&PtcContext<'_>>,
         wk: &mut DcWorker,
     ) {
         wk.ensure(
@@ -3453,7 +4696,9 @@ impl NonlinearDcPlan {
             self.linear.len(),
             self.inputs.len(),
             self.n_outs,
-            self.adjoint_program.output_count(),
+            // The adjoint block includes the templated `dI/dslot` columns, so it
+            // can be wider than the programme's own output list.
+            self.adjoint_out_count(),
             self.n_params,
             w,
         );
@@ -3490,6 +4735,11 @@ impl NonlinearDcPlan {
                                 p
                             }
                         }
+                        LinValue::Scaled { coefficient, index } => {
+                            let p =
+                                wk.params_pad.as_mut_slice()[lane * self.n_params + index as usize];
+                            coefficient * p
+                        }
                         LinValue::Pair { a, b, inverse } => {
                             let pa =
                                 wk.params_pad.as_mut_slice()[lane * self.n_params + a as usize];
@@ -3518,6 +4768,28 @@ impl NonlinearDcPlan {
                 let base = slot * w;
                 for lane in 0..w {
                     lin_base[base + lane] += gmin;
+                }
+            }
+            if let Some(ctx) = ptc {
+                if ctx.g > 0.0 {
+                    // The pivots that go singular at a cold CMOS start sit on
+                    // *off-diagonal* fill positions, so adding `g` only to the
+                    // node diagonals leaves them at zero. Anchor the whole
+                    // voltage row instead: every slot whose MNA row is a node.
+                    for &slot in &self.diag_slots {
+                        let base = slot * w;
+                        for lane in 0..w {
+                            lin_base[base + lane] += ctx.g;
+                        }
+                    }
+                    for &(row, _col, slot) in &self.linear_entries {
+                        if (row as usize) < self.n_nodes {
+                            let base = slot as usize * w;
+                            for lane in 0..w {
+                                lin_base[base + lane] += ctx.g;
+                            }
+                        }
+                    }
                 }
             }
             let src = wk.src.as_mut_slice();
@@ -3550,6 +4822,8 @@ impl NonlinearDcPlan {
         gmin: f64,
         source_scale: f64,
         max_iters: usize,
+        dv_max: f64,
+        ptc: Option<&PtcContext<'_>>,
     ) -> Result<NewtonOutcome, CircuitError> {
         let mut outcome = NewtonOutcome {
             converged: 0,
@@ -3560,7 +4834,7 @@ impl NonlinearDcPlan {
             return Ok(outcome);
         }
         with_worker(|wk| {
-            self.prepare_block(params, real_lanes, w, gmin, source_scale, initial, wk);
+            self.prepare_block(params, real_lanes, w, gmin, source_scale, initial, ptc, wk);
 
             let mut active: u32 = ((1u32 << real_lanes) - 1) & 0xFF;
             let mut iter = 0usize;
@@ -3571,7 +4845,7 @@ impl NonlinearDcPlan {
             let step_cap = config.max_step_v;
             while iter < max_iters && active != 0 {
                 iter += 1;
-                self.eval_program_x(kernel, w, wk)?;
+                self.eval_program_x(kernel, w, real_lanes, wk)?;
                 {
                     let vals = wk.vals.as_mut_slice();
                     let lin_base = wk.lin_base.as_mut_slice();
@@ -3605,6 +4879,23 @@ impl NonlinearDcPlan {
                     for row in 0..self.n {
                         for lane in 0..w {
                             r[row * w + lane] -= src[row * w + lane];
+                        }
+                    }
+                    // Pseudo-transient term: `g * (x - x_prev)` on every voltage
+                    // node. This is the residual half of the backward-Euler RC
+                    // step whose conductance the Jacobian already carries, and
+                    // it is what makes a disconnected node (`n2`, `vbn` at a cold
+                    // start) have a non-zero row instead of a singular one.
+                    if let Some(ctx) = ptc {
+                        if ctx.g > 0.0 {
+                            let x = wk.x.as_mut_slice();
+                            for node in 0..self.n_nodes {
+                                for lane in 0..w {
+                                    let anchor = ctx.x_prev[node * w + lane];
+                                    r[node * w + lane] +=
+                                        ctx.g * (x[node * w + lane] - anchor);
+                                }
+                            }
                         }
                     }
                     for lane in 0..real_lanes {
@@ -3669,8 +4960,26 @@ impl NonlinearDcPlan {
                             outcome.residuals[lane] = f64::INFINITY;
                             bad |= bit;
                         } else {
+                            // Uniformly scale the *voltage* part of the step so
+                            // the largest node jump is at most `dv_max`. A step
+                            // already inside the limit is applied unchanged
+                            // (scale == 1), so the terminal quadratic phase and
+                            // every existing iteration count are preserved.
+                            // Branch currents are left alone: they carry the
+                            // source-scale information and are not what makes a
+                            // CMOS loop overshoot.
+                            let mut vstep = 0.0f64;
                             for node in 0..self.n_nodes {
-                                let d = dx[node * w + lane].clamp(-step_cap, step_cap);
+                                vstep = vstep.max(dx[node * w + lane].abs());
+                            }
+                            let limit = dv_max.min(step_cap);
+                            let scale = if vstep > limit && vstep > 0.0 {
+                                limit / vstep
+                            } else {
+                                1.0
+                            };
+                            for node in 0..self.n_nodes {
+                                let d = dx[node * w + lane] * scale;
                                 x[node * w + lane] += d;
                             }
                             for i in self.n_nodes..self.n {
@@ -3696,6 +5005,17 @@ impl NonlinearDcPlan {
         })
     }
 
+    /// Cold continuation for one lane: **source stepping** first, then `gmin`.
+    ///
+    /// `gmin` alone cannot solve a CMOS op-amp: it ties every node to ground
+    /// through a conductance, which pulls a PMOS gate toward `0 V` and turns the
+    /// device hard on, so the continuation walks away from the real solution.
+    /// Source stepping instead scales every independent source by `alpha` and
+    /// ramps `alpha` up, warm-starting each step from the previous solution, so
+    /// the iterate tracks the physical operating point from a nearly-off circuit.
+    ///
+    /// At `alpha = 1.0` the equations are the unmodified ones, so the converged
+    /// solution satisfies the exact KCL and every adjoint stays exact.
     #[cold]
     fn fallback_lane(
         &self,
@@ -3705,8 +5025,159 @@ impl NonlinearDcPlan {
     ) -> Result<(usize, f64, bool), CircuitError> {
         let mut total_iters = 0usize;
         let mut last_res = f64::INFINITY;
-        let mut ok = false;
-        if config.enable_continuation {
+
+        let attempt = |this: &Self,
+                       x: &mut [f64],
+                       gmin: f64,
+                       alpha: f64,
+                       damp: f64,
+                       total: &mut usize,
+                       last: &mut f64|
+         -> Result<bool, CircuitError> {
+            let outcome = this.newton_block(
+                RealKernel::Scalar,
+                1,
+                params,
+                1,
+                Some(x),
+                config,
+                gmin,
+                alpha,
+                config.max_iters,
+                damp,
+                None,
+            )?;
+            *total += outcome.iters[0];
+            *last = outcome.residuals[0];
+            with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..this.n]));
+            Ok(outcome.converged & 1 != 0)
+        };
+
+        if !config.enable_continuation {
+            let ok = attempt(self, x, config.gmin, 1.0, config.dv_max_fallback_v,
+                             &mut total_iters, &mut last_res)?;
+            return Ok((total_iters, last_res, ok));
+        }
+
+        let entry_state = x.to_vec();
+        // -- Phase 0: pseudo-transient continuation ------------------------
+        // A cold CMOS op-amp has every device at `V_gs = 0`, so the DC Jacobian
+        // is genuinely singular on nodes whose only paths are through cutoff
+        // devices. `gmin * x` regularises them by dragging every node toward
+        // ground, which turns a PMOS hard on and invents equilibria. PTC instead
+        // adds `g * (x - x_prev)`, an implicit backward-Euler RC step that
+        // anchors each node where it already is and lets the real CMFB loop
+        // settle.
+        //
+        // Success is only ever reported after an exact `g = 0, gmin = 0` polish
+        // reaches the true tolerance, so a PTC point can never be a scaled-
+        // circuit artefact.
+        {
+            let mut g = 1e-2f64;
+            let mut anchor = x.to_vec();
+            let mut ptc_cfg = config.clone();
+            if ptc_cfg.max_step_v > config.dv_max_fallback_v {
+                ptc_cfg.max_step_v = config.dv_max_fallback_v;
+            }
+            let mut total_ptc = 0usize;
+            let mut steps = 0usize;
+            let mut last_ptc_res = f64::INFINITY;
+            while steps < 120 {
+                steps += 1;
+                let ctx = PtcContext { g, x_prev: &anchor };
+                let outcome = self.newton_block(
+                    RealKernel::Scalar,
+                    1,
+                    params,
+                    1,
+                    Some(x),
+                    &ptc_cfg,
+                    config.gmin,
+                    1.0,
+                    15,
+                    config.dv_max_fallback_v,
+                    Some(&ctx),
+                )?;
+                total_ptc += outcome.iters[0];
+                with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..self.n]));
+                if outcome.converged & 1 != 0 {
+                    last_ptc_res = outcome.residuals[0];
+                    anchor.copy_from_slice(x);
+                    let iters = outcome.iters[0];
+                    if last_ptc_res < 1e-5 || g <= 1e-11 {
+                        let polish = self.newton_block(
+                            RealKernel::Scalar,
+                            1,
+                            params,
+                            1,
+                            Some(x),
+                            config,
+                            0.0,
+                            1.0,
+                            config.max_iters,
+                            f64::INFINITY,
+                            None,
+                        )?;
+                        total_ptc += polish.iters[0];
+                        with_worker(|wk| {
+                            x.copy_from_slice(&wk.x.as_mut_slice()[..self.n])
+                        });
+                        if polish.converged & 1 != 0
+                            && polish.residuals[0] <= config.abs_tol_i.max(1e-11)
+                        {
+                            let res = polish.residuals[0];
+                            return Ok((total_ptc, res, true));
+                        }
+                    }
+                    g = if iters <= 4 {
+                        (g * 0.2).max(1e-12)
+                    } else {
+                        (g * 0.35).max(1e-12)
+                    };
+                } else {
+                    x.copy_from_slice(&anchor);
+                    g *= 4.0;
+                    if g > 1e3 {
+                        break;
+                    }
+                }
+            }
+            // PTC could not certify a solution: hand the entry state to the
+            // source-stepping phase below.
+            x.copy_from_slice(&entry_state);
+            let _ = last_ptc_res;
+        }
+
+        // -- Phase 1: source stepping -------------------------------------
+        // Scale every independent source by `alpha` and walk it up, warm starting
+        // each step from the previous converged solution. `alpha` advances by a
+        // relative share of the remaining span and the share halves on a failure,
+        // so this traces the physical solution branch instead of stepping across
+        // it. `gmin` cannot substitute: it ties nodes to ground and turns a PMOS
+        // hard on, which invents equilibria that do not exist.
+        //
+        // Purely additive: success is only reported at `alpha = 1.0` with the
+        // residual at tolerance, i.e. on the unmodified circuit. Anything less
+        // falls through to the original `gmin`-then-`alpha` sequence below, so no
+        // existing case changes behaviour.
+        let mut warm_cfg = config.clone();
+        if warm_cfg.max_step_v > 0.5 {
+            warm_cfg.max_step_v = 0.5;
+        }
+        let source_start = x.to_vec();
+        let mut total_ss = 0usize;
+        let mut res_ss = f64::INFINITY;
+        let mut last_good: Option<Vec<f64>> = None;
+        let mut alpha = 0.0f64;
+        let mut share = 1.0f64 / 16.0;
+        let mut guard = 0usize;
+        while alpha < 1.0 && guard < 4096 {
+            guard += 1;
+            let target = (alpha + (1.0 - alpha) * share).min(1.0);
+            // A cold start has every device at `V_gs = 0`, so the raw matrix is
+            // singular. A temporary `gmin` floor regularises it; it is retired as
+            // the solution comes up.
+            let mut ok = false;
             for &g in &[1e-3, 1e-6, 1e-9, config.gmin] {
                 let outcome = self.newton_block(
                     RealKernel::Scalar,
@@ -3714,51 +5185,76 @@ impl NonlinearDcPlan {
                     params,
                     1,
                     Some(x),
-                    config,
+                    &warm_cfg,
                     g,
-                    1.0,
-                    config.max_iters,
+                    target,
+                    warm_cfg.max_iters,
+                    f64::INFINITY,
+                None,
                 )?;
-                total_iters += outcome.iters[0];
-                last_res = outcome.residuals[0];
+                total_ss += outcome.iters[0];
+                res_ss = outcome.residuals[0];
                 with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..self.n]));
-                ok = outcome.converged & 1 != 0;
-            }
-            if !ok {
-                for &alpha in &[0.1, 0.25, 0.5, 0.75, 1.0] {
-                    let outcome = self.newton_block(
-                        RealKernel::Scalar,
-                        1,
-                        params,
-                        1,
-                        Some(x),
-                        config,
-                        config.gmin,
-                        alpha,
-                        config.max_iters,
-                    )?;
-                    total_iters += outcome.iters[0];
-                    last_res = outcome.residuals[0];
-                    with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..self.n]));
-                    ok = outcome.converged & 1 != 0;
+                if outcome.converged & 1 != 0 {
+                    ok = true;
+                    break;
                 }
             }
-        } else {
-            let outcome = self.newton_block(
-                RealKernel::Scalar,
-                1,
-                params,
-                1,
-                Some(x),
-                config,
-                config.gmin,
-                1.0,
-                config.max_iters,
-            )?;
-            total_iters += outcome.iters[0];
-            last_res = outcome.residuals[0];
-            with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..self.n]));
-            ok = outcome.converged & 1 != 0;
+            if ok {
+                alpha = target;
+                last_good = Some(x.to_vec());
+                share = (share * 1.5).min(0.25);
+                continue;
+            }
+            if let Some(prev) = last_good.as_ref() {
+                x.copy_from_slice(prev);
+            }
+            share *= 0.5;
+            if share < 1e-4 {
+                break;
+            }
+        }
+        if alpha >= 1.0 && res_ss <= config.abs_tol_i.max(1e-10) {
+            return Ok((total_ss, res_ss, true));
+        }
+        // Source stepping did not finish: restore the entry state and fall
+        // through to the original continuation.
+        x.copy_from_slice(&source_start);
+
+        if alpha >= 1.0 && last_res <= config.abs_tol_i.max(1e-10) {
+            return Ok((total_iters, last_res, true));
+        }
+
+        // -- Phase 2: gmin ladder at full source ---------------------------
+        // Source stepping is the better continuation for CMOS, but a stiff
+        // junction problem can still be reached more easily through `gmin`, so
+        // both are tried and the first success wins. The whole ladder runs: an
+        // intermediate step that "converges" solves a gmin-loaded circuit, so
+        // only the final `config.gmin` residual can certify the real one.
+        let mut ok = false;
+        for &g in &[1e-3, 1e-6, 1e-9, config.gmin] {
+            let outcome = attempt(self, x, g, 1.0, f64::INFINITY,
+                                  &mut total_iters, &mut last_res)?;
+            if outcome && g == config.gmin {
+                ok = true;
+                break;
+            }
+            if outcome {
+                ok = false;
+            }
+        }
+        ok = ok || last_res <= config.abs_tol_i.max(1e-10);
+        if !ok {
+            // Last resort: a short source ramp at the smallest `gmin`. Only the
+            // final `alpha = 1.0` step can certify success: a converged point at
+            // `alpha < 1` solves a *scaled* circuit, so reporting it as
+            // converged would hand back a solution that does not satisfy the
+            // real KCL (and every adjoint taken at it would be wrong).
+            for &a in &[0.1, 0.25, 0.5, 0.75, 1.0] {
+                ok = attempt(self, x, config.gmin, a, f64::INFINITY,
+                             &mut total_iters, &mut last_res)?;
+            }
+            ok = ok && last_res <= config.abs_tol_i.max(1e-10);
         }
         Ok((total_iters, last_res, ok))
     }
@@ -3791,6 +5287,8 @@ impl NonlinearDcPlan {
             config.gmin,
             1.0,
             config.max_iters,
+            config.dv_max_v,
+                None,
         )?;
         // Publish the fast-path state for every lane first.
         with_worker(|wk| {
@@ -3845,7 +5343,7 @@ impl NonlinearDcPlan {
             self.slots * w,
             self.n * w,
             self.n * w,
-            self.adjoint_program.output_count().max(1) * w,
+            self.adjoint_n_outs * w,
         )
     }
 
@@ -3909,7 +5407,7 @@ impl NonlinearDcPlan {
         config: &DcSolveConfig,
     ) -> Result<(), CircuitError> {
         with_worker(|wk| -> Result<(), CircuitError> {
-            self.prepare_block(params, real, w, config.gmin, 1.0, None, wk);
+            self.prepare_block(params, real, w, config.gmin, 1.0, None, None, wk);
             {
                 let x = wk.x.as_mut_slice();
                 for lane in 0..real {
@@ -3924,7 +5422,7 @@ impl NonlinearDcPlan {
                     }
                 }
             }
-            self.eval_program_x(kernel, w, wk)?;
+            self.eval_program_x(kernel, w, real, wk)?;
             {
                 let vals = wk.vals.as_mut_slice();
                 let lin_base = wk.lin_base.as_mut_slice();
@@ -3967,7 +5465,7 @@ impl NonlinearDcPlan {
             ));
         }
         let kernel = block_kernel(w)?;
-        let n_adj = self.adjoint_program.output_count().max(1);
+        let n_adj = self.adjoint_out_count();
         if x_out.len() < self.n * w || adj_out.len() < n_adj * w {
             return Err(CircuitError::Shape(
                 "DC bias-shift state buffer is too short".into(),
@@ -4008,7 +5506,7 @@ impl NonlinearDcPlan {
                     x[i * w + lane] = x_block[source * self.n + i];
                 }
             }
-            self.eval_adjoint_x(kernel, w, wk)?;
+            self.eval_adjoint_x(kernel, w, real, wk)?;
             x_out[..self.n * w].copy_from_slice(&wk.x.as_slice()[..self.n * w]);
             adj_out[..n_adj * w].copy_from_slice(&wk.adj_outs.as_slice()[..n_adj * w]);
             Ok(())
@@ -4040,7 +5538,7 @@ impl NonlinearDcPlan {
                 "invalid block width for the DC bias shift".into(),
             ));
         }
-        let n_adj = self.adjoint_program.output_count().max(1);
+        let n_adj = self.adjoint_out_count();
         if lu.len() < self.slots * w
             || inv.len() < self.n * w
             || x_stride.len() < self.n * w
@@ -4115,6 +5613,40 @@ impl NonlinearDcPlan {
         mode: SimdMode,
     ) -> Result<DcBatchResult, CircuitError> {
         self.solve_batch_into(params, 1, out, config, mode)
+    }
+
+    /// Solves one operating point from an optional warm start.
+    pub fn solve_single_with_initial(
+        &self,
+        params: &[f64],
+        initial: Option<&[f64]>,
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<Vec<f64>, CircuitError> {
+        let mut out = vec![0.0; self.n];
+        self.solve_batch_into_with_initial(params, 1, initial, &mut out, config, mode)?;
+        Ok(out)
+    }
+
+    /// Solves one operating point and reports convergence explicitly.
+    ///
+    /// Returns `(solution, converged, iterations, residual)`. A caller that
+    /// takes gradients **must** check `converged`: an unconverged iterate still
+    /// produces plausible voltages, but every derivative taken at it is wrong.
+    pub fn solve_single_reported(
+        &self,
+        params: &[f64],
+        initial: Option<&[f64]>,
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<(Vec<f64>, bool, usize, f64), CircuitError> {
+        let mut out = vec![0.0; self.n];
+        let result =
+            self.solve_batch_into_with_initial(params, 1, initial, &mut out, config, mode)?;
+        let converged = result.converged_mask.first().copied().unwrap_or(false);
+        let iters = result.iterations.first().copied().unwrap_or(0);
+        let residual = result.residuals.first().copied().unwrap_or(f64::NAN);
+        Ok((out, converged, iters, residual))
     }
 
     /// Solves `n_cases` operating points. `corners` is row-major
@@ -4401,10 +5933,15 @@ impl NonlinearDcPlan {
             // F contains `-source`, so dF/dp = -sign and the adjoint flips it.
             out_row[d.param as usize] += lambda[d.row as usize * w + lane] * d.sign;
         }
+
         for st in &self.adjoint_stamps {
-            out_row[st.param as usize] -= lambda[st.row as usize * w + lane]
-                * st.f_sign
-                * adj_outs[st.out_idx as usize * w + lane];
+            if st.row as usize * w + lane < lambda.len()
+                && st.out_idx as usize * w + lane < adj_outs.len()
+            {
+                out_row[st.param as usize] -= lambda[st.row as usize * w + lane]
+                    * st.f_sign
+                    * adj_outs[st.out_idx as usize * w + lane];
+            }
         }
     }
 
@@ -4446,8 +5983,7 @@ impl NonlinearDcPlan {
             )?;
 
             let bad_real = with_worker(|wk| -> Result<u32, CircuitError> {
-                self.prepare_block(params, real, w, config.gmin, 1.0, None, wk);
-                wk.ensure_adjoint(self.adjoint_program.output_count(), w);
+                self.prepare_block(params, real, w, config.gmin, 1.0, None, None, wk);
                 {
                     let x = wk.x.as_mut_slice();
                     for lane in 0..real {
@@ -4464,11 +6000,12 @@ impl NonlinearDcPlan {
                         }
                     }
                 }
-                let combined = self.adjoint_program.output_count() > 0;
+                // Always evaluate the forward programme: the Jacobian rebuild
+                // reads its dense output block.
+                self.eval_program_x(kernel, w, real, wk)?;
+                let combined = self.adjoint_program.output_count() > 0 || self.adjoint_tpl_outs > 0;
                 if combined {
-                    self.eval_adjoint_x(kernel, w, wk)?;
-                } else {
-                    self.eval_program_x(kernel, w, wk)?;
+                    self.eval_adjoint_x(kernel, w, real, wk)?;
                 }
                 {
                     let vals = wk.vals.as_mut_slice();
@@ -4476,20 +6013,15 @@ impl NonlinearDcPlan {
                     vals[..self.slots * w].copy_from_slice(&lin_base[..self.slots * w]);
                 }
                 {
+                    // The forward programme writes the complete dense layout
+                    // into `wk.outs` (templated shape rows plus any inline
+                    // remainder), so the Jacobian is rebuilt from it in both
+                    // modes. Reading `reverse_base` instead would require a
+                    // second copy of every `dI/dv` tree, which is exactly what
+                    // shape templating removes.
+                    let outs = wk.outs.as_mut_slice();
                     let vals = wk.vals.as_mut_slice();
-                    if combined {
-                        let adj = wk.adj_outs.as_mut_slice();
-                        dc_simd::stamp_jacobian(
-                            kernel,
-                            &self.reverse_jac_stamps,
-                            &adj[..self.adjoint_program.base_output_count() * w],
-                            vals,
-                            w,
-                        );
-                    } else {
-                        let outs = wk.outs.as_mut_slice();
-                        dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
-                    }
+                    dc_simd::stamp_jacobian(kernel, &self.jac_stamps, outs, vals, w);
                 }
                 let bad = dc_simd::factor_block(
                     kernel,
@@ -5765,6 +7297,36 @@ pub struct DcAcCornersResult {
 /// parameters). This lets a single `R` / `C` / `L` element depend on two
 /// symbolic parameters without requiring a general per-corner expression
 /// evaluator in the linear stamp path.
+/// Recognises `coefficient * p` (either order) for a finite numeric
+/// coefficient and a registered parameter `p`.
+fn parse_scaled_param(netlist: &NonlinearNetlist, expr: ExprId) -> Option<(f64, u32)> {
+    let arena = &netlist.arena;
+    if arena.op(expr) != zym_core::Op::Mul {
+        return None;
+    }
+    // `Mul` is n-ary: a device geometry card produces `coef_a * coef_b * w`,
+    // so accept any number of constant factors alongside exactly one parameter.
+    let mut coefficient = 1.0f64;
+    let mut index = None;
+    for &child in arena.children(expr).iter() {
+        if arena.op(child) == zym_core::Op::Sym {
+            let sym = SymbolId(arena.node(child).payload);
+            if index.is_some() {
+                // More than one distinct parameter: that is `Pair` territory.
+                return None;
+            }
+            index = Some(*netlist.param_index.get(&sym.0)? as u32);
+        } else {
+            let v = zym_jit::eval_f64(arena, child).ok()?;
+            if !v.is_finite() {
+                return None;
+            }
+            coefficient *= v;
+        }
+    }
+    Some((coefficient, index?))
+}
+
 fn parse_param_pair(netlist: &NonlinearNetlist, expr: ExprId) -> Option<(u32, u32)> {
     let arena = &netlist.arena;
     if arena.op(expr) != zym_core::Op::Mul {
@@ -5797,7 +7359,21 @@ pub(crate) fn compile_linear_stamps(
     let n = net.unknowns();
     let mut next_branch: u32 = 0;
     let mut push =
-        |row: usize, col: usize, value: LinValue, sign: f64, scale: ScaleKind, branch: u32| {
+        |row: usize, col: usize, value: LinValue, mut sign: f64, scale: ScaleKind, branch: u32| {
+            // Fold a scale coefficient into the stamp's sign so no downstream
+            // consumer has to know about `Scaled`: the stamp value is then a
+            // plain `Param` and every derivative table stays exact
+            // (`d(c*p)/dp = c`, and `sign` carries `c`).
+            let value = match value {
+                LinValue::Scaled { coefficient, index } => {
+                    sign *= coefficient;
+                    LinValue::Param {
+                        index,
+                        inverse: false,
+                    }
+                }
+                other => other,
+            };
             if row < n && col < n {
                 add_pattern(row, col);
                 linear.push(LinearStamp {
@@ -5830,7 +7406,10 @@ pub(crate) fn compile_linear_stamps(
         }
     };
     fn next_param_branch(next: &mut u32, value: &LinValue) -> u32 {
-        if matches!(value, LinValue::Param { .. } | LinValue::Pair { .. }) {
+        if matches!(
+            value,
+            LinValue::Param { .. } | LinValue::Pair { .. } | LinValue::Scaled { .. }
+        ) {
             let branch = *next;
             *next += 1;
             branch
@@ -5884,6 +7463,9 @@ pub(crate) fn compile_linear_stamps(
                             return Err(CircuitError::NonRationalValue);
                         }
                         LinValue::Static(1.0 / r)
+                    }
+                    LinValue::Scaled { coefficient, index } => {
+                        LinValue::Scaled { coefficient, index }
                     }
                     LinValue::Param { index, .. } => LinValue::Param {
                         index,

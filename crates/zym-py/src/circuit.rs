@@ -17,6 +17,27 @@ use crate::context::{global_state, Context as PyContext, CtxState};
 use crate::error::{expect_expr, type_err, value};
 use crate::expr::{prepare, Coerced, PyExpr};
 
+/// Whether `name` is a bare identifier usable as a parameter name.
+///
+/// A per-corner parameter is referenced by name, so it must be a single
+/// identifier: ASCII letter or underscore first, then letters, digits or
+/// underscores. Anything else (an arithmetic expression, whitespace, an
+/// operator) is a mistake the caller should fix rather than have silently
+/// evaluate to zero.
+fn is_param_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Builds a `ValueError` with `msg`.
+fn value_err(msg: String) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(msg)
+}
+
 fn map_error(e: zym_circuit::CircuitError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
@@ -941,6 +962,20 @@ impl PyNonlinearNetlist {
     /// `zym.Expr` is copied into the netlist arena, and numbers are numeric.
     fn value(&mut self, obj: &Bound<'_, PyAny>) -> PyResult<zym_circuit::ElemValue> {
         if let Ok(name) = obj.extract::<String>() {
+            // A string names a per-corner parameter. Only a bare identifier can
+            // be one: an arithmetic string such as `"w*0.25"` used to be
+            // silently registered as a brand-new parameter and therefore
+            // evaluated to 0.0, which turned devices off without any error.
+            // Rejecting it here turns that class of silent wrong answer into a
+            // loud, actionable failure.
+            if !is_param_identifier(&name) {
+                return Err(value_err(format!(
+                    "'{name}' is not a parameter name. Pass a zym.Expr for an \
+                     arithmetic value (e.g. 0.25 * w_ref) or a plain number; a \
+                     string must be a single identifier naming a registered \
+                     per-corner parameter."
+                )));
+            }
             let sym = self.net.param(&name);
             return Ok(zym_circuit::ElemValue::Sym(sym));
         }
@@ -1899,25 +1934,73 @@ impl PyNonlinearDcPlan {
         self.plan.device_count()
     }
 
-    #[pyo3(signature = (params=None, mode="auto", gmin=1e-12))]
+    #[pyo3(signature = (params=None, mode="auto", gmin=1e-12, init=None))]
     fn solve_single(
         &self,
         py: Python<'_>,
         params: Option<&Bound<'_, PyAny>>,
         mode: &str,
         gmin: f64,
+        init: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let params = match params {
             Some(obj) => read_f64s(obj)?,
             None => Vec::new(),
         };
         let mode = dc_mode(mode)?;
+        let init = match init {
+            Some(obj) => Some(read_f64s(obj)?),
+            None => None,
+        };
         let mut cfg = DcSolveConfig::default();
         cfg.gmin = gmin;
         let solution = py
-            .detach(|| self.plan.solve_single(&params, &cfg, mode))
+            .detach(|| match init.as_deref() {
+                Some(v) => self.plan.solve_single_with_initial(&params, Some(v), &cfg, mode),
+                None => self.plan.solve_single(&params, &cfg, mode),
+            })
             .map_err(map_error)?;
         f64_array(py, &solution)
+    }
+
+    /// Solves one operating point and reports whether Newton actually converged.
+    ///
+    /// Returns `(solution, converged, iters, residual)`. Without this a caller
+    /// cannot distinguish a true solution from a Newton iterate that bailed out,
+    /// which silently invalidates any gradient taken at that point.
+    #[pyo3(signature = (params=None, tol=None, gmin=None, init=None, mode="auto"))]
+    fn solve_single_checked(
+        &self,
+        py: Python<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+        tol: Option<f64>,
+        gmin: Option<f64>,
+        init: Option<&Bound<'_, PyAny>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let params = match params {
+            Some(obj) => read_f64s(obj)?,
+            None => Vec::new(),
+        };
+        let init = match init {
+            Some(obj) => Some(read_f64s(obj)?),
+            None => None,
+        };
+        let mode = dc_mode(mode)?;
+        let mut cfg = DcSolveConfig::default();
+        if let Some(t) = tol {
+            cfg.rel_tol_v = t;
+        }
+        if let Some(g) = gmin {
+            cfg.gmin = g;
+        }
+        let (solution, converged, iters, residual) = py
+            .detach(|| self.plan.solve_single_reported(&params, init.as_deref(), &cfg, mode))
+            .map_err(map_error)?;
+        Ok((solution, converged, iters, residual)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
     }
 
     /// Zero-copy batch solve: `corners` is a readable f64 buffer
@@ -1947,17 +2030,24 @@ impl PyNonlinearDcPlan {
         Ok(result.fallback_cases)
     }
 
-    #[pyo3(signature = (corners, n_cases, mode="auto"))]
+    #[pyo3(signature = (corners, n_cases, mode="auto", tol=None))]
     fn solve_batch(
         &self,
         py: Python<'_>,
         corners: &Bound<'_, PyAny>,
         n_cases: usize,
         mode: &str,
+        tol: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
         let corners = read_f64s(corners)?;
         let mode = dc_mode(mode)?;
-        let cfg = DcSolveConfig::default();
+        let cfg = match tol {
+            Some(t) if t.is_finite() && t > 0.0 => DcSolveConfig {
+                rel_tol_v: t,
+                ..DcSolveConfig::default()
+            },
+            _ => DcSolveConfig::default(),
+        };
         let (values, result) = py
             .detach(|| self.plan.solve_batch(&corners, n_cases, &cfg, mode))
             .map_err(map_error)?;
@@ -1996,7 +2086,13 @@ impl PyNonlinearDcPlan {
     }
 
     /// Exact DC adjoint VJP into caller-owned NumPy buffers (zero-copy).
-    #[pyo3(signature = (corners, probe_nodes, d_loss_d_probes, out_probes, out_param_grads, mode="auto"))]
+    ///
+    /// # Parameters
+    /// * `tol` — optional relative voltage tolerance for the Newton solve. The
+    ///   adjoint is only as exact as the operating point it linearises around,
+    ///   so a finite-difference parity check needs a tighter solve than the
+    ///   default `1e-6`.
+    #[pyo3(signature = (corners, probe_nodes, d_loss_d_probes, out_probes, out_param_grads, mode="auto", tol=None))]
     fn solve_batch_vjp_into(
         &self,
         py: Python<'_>,
@@ -2006,6 +2102,7 @@ impl PyNonlinearDcPlan {
         out_probes: &Bound<'_, PyAny>,
         out_param_grads: &Bound<'_, PyAny>,
         mode: &str,
+        tol: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
         let corners = input_f64_flat(corners)?;
         let dloss = input_f64_flat(d_loss_d_probes)?;
@@ -2016,7 +2113,13 @@ impl PyNonlinearDcPlan {
         let mut out_probes = output_f64_flat_mut(out_probes, n_corners * probes.len())?;
         let mut grads = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
         check_adjoint_aliasing(&[&out_probes, &grads], &[corners, dloss])?;
-        let cfg = DcSolveConfig::default();
+        let cfg = match tol {
+            Some(t) if t.is_finite() && t > 0.0 => DcSolveConfig {
+                rel_tol_v: t,
+                ..DcSolveConfig::default()
+            },
+            _ => DcSolveConfig::default(),
+        };
         let result = py
             .detach(|| {
                 self.plan.solve_batch_vjp_into(

@@ -94,6 +94,13 @@ const NODE_SYM_PREFIX: &str = "__zym_dc_v";
 // without allocating, which keeps `hb_zero_alloc.rs` valid whether or not the
 // trace is armed.
 
+thread_local! {
+    /// Scratch for the §1.5 shape-body evaluation in the HB residual loop,
+    /// reused across steps so the hot path stays allocation-free.
+    static HB_TPL_FWD: std::cell::RefCell<crate::device_template::ForwardEvalScratch> =
+        std::cell::RefCell::new(crate::device_template::ForwardEvalScratch::new());
+}
+
 /// Declares one relaxed `AtomicU64` counter per trace field.
 macro_rules! hb_trace_counters {
     ($($counter:ident => $field:ident),* $(,)?) => {
@@ -774,7 +781,22 @@ pub struct HarmonicBalancePlan {
     nl_nodes: Vec<u32>,
     inputs: Vec<HbInput>,
     nl_prog: HbProgram,
+    /// Charge half of the split nonlinear programme. Its rows land at
+    /// `nl_charge_offset` in the `tout` block, so `tout`'s indexing by
+    /// `nl.value_out` (a global row index) stays valid.
+    nl_charge_prog: HbProgram,
+    /// Global row offset of `nl_charge_prog`'s first output.
+    nl_charge_offset: usize,
+    /// Total nonlinear output rows across both halves.
+    nl_n_outs: usize,
     nl_specs: Vec<NlSpec>,
+    /// §1.5 shape bodies for the nonlinear device rows. `None` when every
+    /// device stays inline (or nothing is templatable).
+    templated_forward: Option<crate::device_template::TemplatedForward>,
+    /// `[node id] -> row in `vt``, for the sampled evaluator.
+    node_row: Vec<u32>,
+    /// Parameters of the templated shape bodies, in the shape slot order.
+    tpl_n_params: usize,
     blocks: Vec<HbNlBlock>,
     derivs: Vec<HbNlDeriv>,
     // -- sources ----------------------------------------------------------
@@ -894,6 +916,10 @@ fn mutual_param_slots(mutual: &HbMutual, out: &mut [(u32, u8); 6]) -> usize {
             out[n] = (b, kind);
             n += 1;
         }
+        LinValue::Scaled { index, .. } => {
+            out[n] = (index, kind);
+            n += 1;
+        }
         LinValue::Static(_) => {}
     };
     push(mutual.k, 0);
@@ -914,6 +940,7 @@ fn resolve_lin(value: LinValue, params: &[f64]) -> f64 {
                 v
             }
         }
+        LinValue::Scaled { coefficient, index } => coefficient * params[index as usize],
         LinValue::Pair { a, b, inverse } => {
             let v = params[a as usize] * params[b as usize];
             if inverse {
@@ -959,6 +986,7 @@ fn param_derivs(value: LinValue) -> Vec<ParamDeriv> {
             inverse,
             other: u32::MAX,
         }],
+        LinValue::Scaled { .. } => Vec::new(),
         LinValue::Pair { a, b, inverse } => vec![
             ParamDeriv {
                 param: a,
@@ -1336,6 +1364,11 @@ struct HbWorker {
     pt_outs: AlignedBuf,
     var_ptrs: Vec<*const f64>,
     out_ptrs: Vec<*mut f64>,
+    /// Pointer table over the device half's own `jit_outs` columns.
+    dev_out_ptrs: Vec<*mut f64>,
+    /// Pointer table over the charge half's own `jit_outs` columns (both halves
+    /// are separate programmes, so both start at column 0).
+    q_out_ptrs: Vec<*mut f64>,
     src_var_ptrs: Vec<*const f64>,
     src_out_ptrs: Vec<*mut f64>,
     pt_var_ptrs: Vec<*const f64>,
@@ -1782,7 +1815,20 @@ impl HarmonicBalancePlan {
         let mut blocks: Vec<HbNlBlock> = Vec::new();
         let mut block_of: HashMap<(u32, u32), usize> = HashMap::new();
         let mut nl_unknowns: BTreeSet<u32> = BTreeSet::new();
-        for &(source, ports, out_p, out_n, reactive) in &raw_sources {
+        // §1.5: the shape bodies supply each templated device's `I_d` and
+        // `dI/dv_j` rows, so those dense slots become placeholders and the
+        // fused programme shrinks to the charge rows (plus any device the
+        // template cannot serve) — which is what keeps HB inside the 16-bit
+        // SSA space past ~100 transistors.
+        let skip_inline: Vec<bool> = if crate::dc_ac_adjoint::template_instancing_enabled() {
+            crate::device_template::templated_forward_devices(netlist)
+        } else {
+            vec![false; netlist.devices().len()]
+        };
+        // `raw_sources` is devices-then-charges, so the first
+        // `netlist.devices().len()` entries index `skip_inline`.
+        for (si, &(source, ports, out_p, out_n, reactive)) in raw_sources.iter().enumerate() {
+            let templated_this = !reactive && skip_inline.get(si).copied().unwrap_or(false);
             let mut pairs: Vec<(SymbolId, ExprId)> = Vec::with_capacity(ports.len());
             for &(cp, cn) in ports {
                 pairs.push((
@@ -1790,15 +1836,23 @@ impl HarmonicBalancePlan {
                     port_voltage(netlist, cp, cn),
                 ));
             }
-            let value = zym_rules::simplify_fast(arena, zym_rules::subs(arena, source, &pairs));
+            let value = if templated_this {
+                ExprId::ZERO
+            } else {
+                zym_rules::simplify_fast(arena, zym_rules::subs(arena, source, &pairs))
+            };
             let value_out = outputs.len() as u32;
             outputs.push(value);
             let rows = output_rows(netlist, out_p, out_n);
             let mut spec_ports: Vec<NlPort> = Vec::new();
             for (j, &(cp, cn)) in ports.iter().enumerate() {
-                let raw = zym_rules::diff(arena, source, netlist.port_symbol(j));
-                let raw = zym_rules::simplify_fast(arena, raw);
-                let deriv = zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs));
+                let deriv = if templated_this {
+                    ExprId::ZERO
+                } else {
+                    let raw = zym_rules::diff(arena, source, netlist.port_symbol(j));
+                    let raw = zym_rules::simplify_fast(arena, raw);
+                    zym_rules::simplify_fast(arena, zym_rules::subs(arena, raw, &pairs))
+                };
                 let out_idx = outputs.len() as u32;
                 outputs.push(deriv);
                 let mut targets: Vec<(u32, f64)> = Vec::new();
@@ -1949,7 +2003,37 @@ impl HarmonicBalancePlan {
             input_symbols.push(sym);
             inputs.push(HbInput::Param(index as u32));
         }
-        let nl_prog = HbProgram::compile(arena, &outputs, &input_symbols, "nonlinear")?;
+        // Split the fused programme at the charge boundary. At 50 devices the
+        // device rows and the charge rows are each inside `zym_jit`'s 16-bit
+        // SSA space while their sum (1000 outputs) is not.
+        //
+        // Row layout per source: one value row then one `dI/dv_j` per port;
+        // `raw_sources` is devices followed by charges.
+        let mut charge_first_row = 0usize;
+        for spec in nl_specs.iter().take_while(|s| !s.reactive) {
+            charge_first_row = charge_first_row.max(spec.value_out as usize + 1 + spec.ports.len());
+        }
+        let device_outputs: Vec<ExprId> = outputs[..charge_first_row].to_vec();
+        let charge_outputs: Vec<ExprId> = outputs[charge_first_row..].to_vec();
+        // Owner map for the shape bodies: `(device, Some(port))` for each
+        // `dI/dv_j` row and `(device, None)` for the current row, in the same
+        // order as `outputs`.
+        // `raw_sources` enumerates devices first, so the owner list is one
+        // current row then one row per port, per device.
+        let templated_forward = {
+            let mut owner: Vec<(u32, Option<u32>)> = Vec::new();
+            for (di, device) in netlist.devices().iter().enumerate() {
+                owner.push((di as u32, None));
+                for j in 0..device.ports.len() {
+                    owner.push((di as u32, Some(j as u32)));
+                }
+            }
+            crate::device_template::build_templated_forward(netlist, &owner)
+        };
+        let nl_prog = HbProgram::compile(arena, &device_outputs, &input_symbols, "nonlinear")?;
+        let nl_charge_prog =
+            HbProgram::compile(arena, &charge_outputs, &input_symbols, "nonlinear charge")?;
+        let nl_n_outs = device_outputs.len() + charge_outputs.len();
 
         let src_n_values = src_outputs.len();
         let value_exprs: Vec<ExprId> = src_outputs.clone();
@@ -2144,7 +2228,13 @@ impl HarmonicBalancePlan {
             nl_nodes,
             inputs,
             nl_prog,
+            nl_charge_prog,
+            nl_charge_offset: charge_first_row,
+            nl_n_outs,
             nl_specs,
+            templated_forward,
+            node_row,
+            tpl_n_params: n_params,
             blocks,
             derivs,
             static_sources,
@@ -2353,7 +2443,11 @@ impl HarmonicBalancePlan {
         self.pre.as_ref().map(|p| &p.tables.plan)
     }
 
-    /// The fused forward programme (`[I_nl, dI_nl/dv, Q_nl, dQ_nl/dv]`).
+    /// The device half of the fused forward programme.
+    ///
+    /// The full `[I_nl, dI_nl/dv, Q_nl, dQ_nl/dv]` layout is split across this
+    /// and [`Self::charge_program`] so each fits `zym_jit`'s 16-bit SSA space;
+    /// [`Self::output_count`] is their sum.
     pub fn program(&self) -> &FlatProgram {
         &self.nl_prog.program
     }
@@ -2376,9 +2470,37 @@ impl HarmonicBalancePlan {
         self.nl_specs.iter().filter(|spec| spec.reactive).count()
     }
 
-    /// Fused forward programme outputs.
+    /// Fused forward programme outputs (both halves).
+    ///
+    /// The programme is split at the charge boundary so each half fits the
+    /// SSA space; `program()` is the device half and `charge_program()` the rest.
     pub fn output_count(&self) -> usize {
-        self.nl_prog.n_outs()
+        self.nl_n_outs
+    }
+
+    /// Whether the nonlinear **device** rows are served by the §1.5 shape
+    /// bodies instead of the fused per-device programme.
+    pub fn has_templated_forward(&self) -> bool {
+        self.templated_forward.is_some()
+    }
+
+    /// `(device programme, charge programme)` instruction counts.
+    #[doc(hidden)]
+    pub fn forward_program_ssa(&self) -> (usize, usize) {
+        (
+            self.nl_prog.program.instrs.len(),
+            self.nl_charge_prog.program.instrs.len(),
+        )
+    }
+
+    /// The charge half of the split forward programme.
+    pub fn charge_program(&self) -> &FlatProgram {
+        &self.nl_charge_prog.program
+    }
+
+    /// Global row offset of [`Self::charge_program`].
+    pub fn charge_program_offset(&self) -> usize {
+        self.nl_charge_offset
     }
 
     pub fn waveform_count(&self) -> usize {
@@ -2556,7 +2678,7 @@ impl HarmonicBalancePlan {
         let n_slots = self.lu.as_ref().map_or(1, |t| t.plan.n_slots);
         let pre_slots = self.pre.as_ref().map_or(1, |p| p.tables.plan.n_slots);
         let restart = GMRES_RESTART;
-        let n_nl_outs = self.nl_prog.n_outs().max(1);
+        let n_nl_outs = self.nl_n_outs.max(1);
         let n_pt_outs = self.pt_prog.n_outs().max(1);
         let n_src_outs = (self.src_n_values + self.src_partials.len()).max(1);
         let n_specs = self.nl_specs.len().max(1);
@@ -2631,6 +2753,8 @@ impl HarmonicBalancePlan {
         set_ptrs(&mut wk.var_ptrs, base, n_inputs, vw);
         let base = wk.jit_outs.as_mut_slice().as_mut_ptr();
         set_out_ptrs(&mut wk.out_ptrs, base, n_nl_outs, vw);
+        set_out_ptrs(&mut wk.dev_out_ptrs, base, self.nl_prog.n_outs(), vw);
+        set_out_ptrs(&mut wk.q_out_ptrs, base, self.nl_charge_prog.n_outs(), vw);
         let base = wk.src_vars.as_mut_slice().as_ptr();
         set_ptrs(&mut wk.src_var_ptrs, base, n_src_inputs, vw);
         let base = wk.src_outs.as_mut_slice().as_mut_ptr();
@@ -2926,6 +3050,8 @@ impl HarmonicBalancePlan {
             hb_trace_add(&TR_FFT, trace);
         }
         let trace = hb_trace_start();
+        // Device half: writes `tout[0 .. dev_outs*m*w]`.
+        let dev_outs = self.nl_prog.n_outs();
         let result = eval_time_prog(
             &self.nl_prog,
             self.jit_kernel,
@@ -2941,9 +3067,67 @@ impl HarmonicBalancePlan {
             &mut wk.jit_vars.as_mut_slice()[..],
             &mut wk.jit_outs.as_mut_slice()[..],
             &wk.var_ptrs,
-            &wk.out_ptrs,
+            &wk.dev_out_ptrs,
             &mut wk.tout.as_mut_slice()[..],
         );
+        // Charge half: reads/writes the *low* `jit_outs` columns (it is its own
+        // programme) and scatters into `tout` starting at its global row
+        // offset, which is what keeps `nl.value_out` indexing valid.
+        let result = result.and_then(|()| {
+            if self.nl_charge_prog.n_outs() == 0 {
+                return Ok(());
+            }
+            let shift = self.nl_charge_offset * self.m * w;
+            let tout = wk.tout.as_mut_slice();
+            if shift >= tout.len() {
+                return Ok(());
+            }
+            eval_time_prog(
+                &self.nl_charge_prog,
+                self.jit_kernel,
+                w,
+                self.jit_kernel.width().max(1),
+                self.m,
+                self.dt(),
+                &self.inputs,
+                &wk.vt.as_slice(),
+                self.n_params,
+                &wk.params_pad.as_slice(),
+                real,
+                &mut wk.jit_vars.as_mut_slice()[..],
+                &mut wk.jit_outs.as_mut_slice()[..],
+                &wk.var_ptrs,
+                &wk.q_out_ptrs,
+                &mut wk.tout.as_mut_slice()[shift..],
+            )
+        });
+        let _ = dev_outs;
+        let result = result.and_then(|()| {
+            let Some(tpl) = &self.templated_forward else {
+                return Ok(());
+            };
+            // The shape bodies write the templated devices' `I_d` / `dI/dv_j`
+            // rows, whose dense slots are placeholders in `nl_prog`.
+            HB_TPL_FWD.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let tout = wk.tout.as_mut_slice();
+                for lane in 0..real {
+                    crate::device_template::eval_forward_rows_sampled(
+                        tpl,
+                        &self.node_row,
+                        wk.vt.as_slice(),
+                        self.m,
+                        w,
+                        lane,
+                        wk.params_pad.as_slice(),
+                        self.tpl_n_params,
+                        &mut scratch,
+                        tout,
+                    )?;
+                }
+                Ok::<(), CircuitError>(())
+            })
+        });
         hb_trace_add(&TR_PROG, trace);
         result
     }
