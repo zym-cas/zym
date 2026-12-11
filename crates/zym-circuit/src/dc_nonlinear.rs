@@ -2994,7 +2994,22 @@ impl NonlinearDcPlan {
         if pattern.iter().any(|row| row.is_empty()) {
             return Err(CircuitError::Singular);
         }
-        let ordering = markowitz_order(&pattern, n);
+        // Static LU pivots must be structurally non-zero for *every* Newton
+        // iterate, so only linear stamps and the voltage-node diagonals are
+        // eligible. A MOSFET's off-diagonal transconductance slot is not: at
+        // `x = 0` every device has `V_ds = 0`, so `g_m` is identically zero and
+        // the factorisation divides by zero even when `J + g * I_v` is
+        // diagonally dominant. Fall back to the unconstrained ordering when a
+        // circuit admits no safe transversal (custom or degenerate netlists).
+        let mut safe: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for stamp in &linear {
+            safe[stamp.row as usize].insert(stamp.col as usize);
+        }
+        for i in 0..n_nodes {
+            safe[i].insert(i);
+        }
+        let ordering = zym_linalg::safe_pivot_order(&pattern, n, &safe)
+            .unwrap_or_else(|| markowitz_order(&pattern, n));
         if ordering.row_perm.len() != n || ordering.col_perm.len() != n {
             return Err(CircuitError::Singular);
         }
@@ -5075,10 +5090,12 @@ impl NonlinearDcPlan {
         {
             let mut g = 1e-2f64;
             let mut anchor = x.to_vec();
+            // No extra step clamp during PTC. With the Jacobian now exact and
+            // every pivot safe, `g` alone sets the time constant and therefore
+            // the physical step size; clamping on top of it stops the iterate
+            // following the RC transient and was what drove it to `NaN`.
             let mut ptc_cfg = config.clone();
-            if ptc_cfg.max_step_v > config.dv_max_fallback_v {
-                ptc_cfg.max_step_v = config.dv_max_fallback_v;
-            }
+            ptc_cfg.max_step_v = f64::INFINITY;
             let mut total_ptc = 0usize;
             let mut steps = 0usize;
             let mut last_ptc_res = f64::INFINITY;
@@ -5129,11 +5146,13 @@ impl NonlinearDcPlan {
                             return Ok((total_ptc, res, true));
                         }
                     }
-                    g = if iters <= 4 {
-                        (g * 0.2).max(1e-12)
-                    } else {
-                        (g * 0.35).max(1e-12)
-                    };
+                    // Shrink the pseudo-conductance by a fixed factor. The
+                    // earlier "shrink faster when Newton was quick" rule
+                    // oscillated: it dropped `g` 5x after a 5-iteration success,
+                    // which immediately made the next step diverge, and the
+                    // recovery then multiplied `g` by 4 straight back.
+                    let _ = iters;
+                    g = (g * 0.35).max(1e-12);
                 } else {
                     x.copy_from_slice(&anchor);
                     g *= 4.0;

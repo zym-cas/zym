@@ -20,6 +20,7 @@ pub use mna_solver::{
     solve_with_plan_cached, FourierPlan, MnaError, MnaPlan, MnaReport, MnaSystem, TransferFunction,
 };
 pub use ordering::{
-    exact_min_degree_order, fill_for_order, markowitz_order, permutation_odd, Ordering,
+    exact_min_degree_order, fill_for_order, markowitz_order, permutation_odd,
+    safe_pivot_order, Ordering,
 };
 pub use spoly::SPoly;

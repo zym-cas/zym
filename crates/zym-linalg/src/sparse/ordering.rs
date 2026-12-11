@@ -232,3 +232,126 @@ pub fn permutation_odd(perm: &[usize]) -> bool {
     }
     odd
 }
+
+/// Markowitz ordering that refuses to pivot on purely nonlinear off-diagonal
+/// entries.
+///
+/// A static LU pivot must be structurally non-zero **for every** Newton iterate.
+/// Linear stamps (resistor/conductance values, `Vsrc`/`Inductor` `±1`
+/// incidences) and the voltage-node diagonals satisfy that. A MOSFET's
+/// off-diagonal transconductance slot does not: at `x = 0` every device has
+/// `V_ds = 0`, so `g_m` is identically `0` and the factorisation divides by
+/// zero — even when `J + g * I_v` is diagonally dominant and perfectly
+/// nonsingular.
+///
+/// `safe` holds the `(row, col)` pairs that may be pivots. The matching phase
+/// runs Markowitz restricted to `safe`; the fill phase then runs on the full
+/// pattern with those pivots fixed. Returns `None` when `safe` admits no
+/// complete transversal, so the caller can fall back to the unconstrained
+/// ordering.
+pub fn safe_pivot_order(
+    pattern: &[BTreeSet<usize>],
+    ncols: usize,
+    safe: &[BTreeSet<usize>],
+) -> Option<Ordering> {
+    let nrows = pattern.len();
+    if safe.len() != nrows {
+        return None;
+    }
+    // Markowitz over the restricted pattern, but keep the *full* pattern for
+    // the fill computation so the resulting factorisation covers every entry.
+    let mut row_sets: Vec<BTreeSet<usize>> = safe.to_vec();
+    let mut col_rows: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ncols];
+    for (r, cols) in row_sets.iter().enumerate() {
+        for &c in cols {
+            col_rows[c].insert(r);
+        }
+    }
+    // Working copy of the full pattern, used only to accumulate fill.
+    let mut full: Vec<BTreeSet<usize>> = pattern.to_vec();
+
+    let mut row_active = vec![true; nrows];
+    let mut col_active = vec![true; ncols];
+    let mut row_perm = Vec::with_capacity(nrows.min(ncols));
+    let mut col_perm = Vec::with_capacity(nrows.min(ncols));
+    let mut fill = 0usize;
+
+    for _ in 0..nrows.min(ncols) {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for r in 0..nrows {
+            if !row_active[r] {
+                continue;
+            }
+            let row_count = row_sets[r].iter().filter(|&&c| col_active[c]).count();
+            let rc = row_count.saturating_sub(1);
+            for &c in row_sets[r].iter().filter(|&&c| col_active[c]) {
+                let col_count = col_rows[c].iter().filter(|&&rr| row_active[rr]).count();
+                let cc = col_count.saturating_sub(1);
+                let cost = rc * cc;
+                let score = (cost, row_count + col_count, r * ncols + c);
+                if best
+                    .map(|(bc, br, bcc)| score < (bc, br, bcc))
+                    .unwrap_or(true)
+                {
+                    best = Some((cost, r, c));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else {
+            // No safe pivot left: refuse rather than silently choosing an
+            // unsafe one.
+            return None;
+        };
+        row_perm.push(i);
+        col_perm.push(j);
+
+        // Symbolic fill on the full pattern, exactly as `markowitz_order`.
+        let pivot_cols: Vec<usize> = full[i]
+            .iter()
+            .copied()
+            .filter(|&c| c != j && col_active[c])
+            .collect();
+        let affected: Vec<usize> = full
+            .iter()
+            .enumerate()
+            .filter(|(_, cols)| cols.contains(&j))
+            .map(|(r, _)| r)
+            .filter(|&r| r != i && row_active[r])
+            .collect();
+        for r in affected {
+            for &c in &pivot_cols {
+                if full[r].insert(c) {
+                    fill += 1;
+                }
+            }
+        }
+
+        row_active[i] = false;
+        col_active[j] = false;
+        for &c in row_sets[i].clone().iter() {
+            col_rows[c].remove(&i);
+        }
+        for &r in col_rows[j].clone().iter() {
+            row_sets[r].remove(&j);
+        }
+    }
+
+    for r in 0..nrows {
+        if row_active[r] {
+            row_perm.push(r);
+        }
+    }
+    for c in 0..ncols {
+        if col_active[c] {
+            col_perm.push(c);
+        }
+    }
+    if row_perm.len() != nrows || col_perm.len() != ncols {
+        return None;
+    }
+    Some(Ordering {
+        row_perm,
+        col_perm,
+        fill,
+    })
+}

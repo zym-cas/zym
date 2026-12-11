@@ -26,7 +26,7 @@ pub use int_forms::{abs_det, hnf, lll, lll_with_delta, snf, IntFormsError, IntMa
 pub use modular_sparse::{sparse_echelon_mod, SparseEchelonRow};
 pub use sparse::{
     compile_sparse_lu, compile_with_ordering, exact_min_degree_order, fill_for_order,
-    markowitz_order, permutation_odd, solve_transfer_function, solve_transfer_function_with_report,
+    markowitz_order, permutation_odd, safe_pivot_order, solve_transfer_function, solve_transfer_function_with_report,
     solve_with_plan, solve_with_plan_cached, Coeff8Csr, CsrMatrix, ExprIdCsr, FourierPlan,
     MnaError, MnaPlan, MnaReport, MnaSystem, Ordering, SPoly, SPolyCsr, SparseElimOp, SparseLuPlan,
     SparseSolveMod, SparseSolveScratch, TransferFunction,
