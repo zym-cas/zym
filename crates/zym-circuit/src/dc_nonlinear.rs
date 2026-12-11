@@ -4782,9 +4782,29 @@ impl NonlinearDcPlan {
                             lin_base[base + lane] += ctx.g;
                         }
                     }
-                    for &(row, _col, slot) in &self.linear_entries {
-                        if (row as usize) < self.n_nodes {
+                    for &(row, col, slot) in &self.linear_entries {
+                        if (row as usize) < self.n_nodes || (col as usize) < self.n_nodes {
                             let base = slot as usize * w;
+                            for lane in 0..w {
+                                lin_base[base + lane] += ctx.g;
+                            }
+                        }
+                    }
+                    // The singular pivots at a cold CMOS start sit on *nonlinear*
+                    // Jacobian entries whose row is a voltage node, which the
+                    // linear stamps above never reach. Measured on the 22-FET
+                    // stage-1 netlist: without this the pivots stay at exactly
+                    // 0.0 and Newton freezes on iteration 1; with it they carry
+                    // `g` and Newton runs.
+                    for stamp in &self.jac_stamps {
+                        let slot = stamp.slot as usize;
+                        let row = self
+                            .plan
+                            .input_map
+                            .iter()
+                            .find_map(|&(r, _c, s2)| if s2 == slot { Some(r) } else { None });
+                        if row.is_some_and(|r| r < self.n_nodes) {
+                            let base = slot * w;
                             for lane in 0..w {
                                 lin_base[base + lane] += ctx.g;
                             }
