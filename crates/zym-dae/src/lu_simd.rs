@@ -87,8 +87,7 @@ impl RealKernel {
     pub(crate) fn width(self) -> usize {
         match self {
             RealKernel::Scalar => 1,
-            RealKernel::Avx2 => 4,
-            RealKernel::Avx512 => 8,
+            RealKernel::Avx2 | RealKernel::Avx512 => 8,
         }
     }
 }
@@ -263,51 +262,59 @@ mod simd_x86 {
 
     struct Avx2;
     impl SimdF64 for Avx2 {
-        const W: usize = 4;
-        type Reg = __m256d;
+        const W: usize = 8;
+        type Reg = (__m256d, __m256d);
         #[inline(always)]
-        unsafe fn splat(v: f64) -> __m256d {
-            _mm256_set1_pd(v)
+        unsafe fn splat(v: f64) -> Self::Reg {
+            let x = _mm256_set1_pd(v);
+            (x, x)
         }
         #[inline(always)]
-        unsafe fn load(p: *const f64) -> __m256d {
-            _mm256_loadu_pd(p)
+        unsafe fn load(p: *const f64) -> Self::Reg {
+            (_mm256_load_pd(p), _mm256_load_pd(p.add(4)))
         }
         #[inline(always)]
-        unsafe fn loadu(p: *const f64) -> __m256d {
-            _mm256_loadu_pd(p)
+        unsafe fn loadu(p: *const f64) -> Self::Reg {
+            (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(4)))
         }
         #[inline(always)]
-        unsafe fn store(p: *mut f64, v: __m256d) {
-            _mm256_storeu_pd(p, v)
+        unsafe fn store(p: *mut f64, v: Self::Reg) {
+            _mm256_store_pd(p, v.0);
+            _mm256_store_pd(p.add(4), v.1);
         }
         #[inline(always)]
-        unsafe fn storeu(p: *mut f64, v: __m256d) {
-            _mm256_storeu_pd(p, v)
+        unsafe fn storeu(p: *mut f64, v: Self::Reg) {
+            _mm256_storeu_pd(p, v.0);
+            _mm256_storeu_pd(p.add(4), v.1);
         }
         #[inline(always)]
-        unsafe fn mul(a: __m256d, b: __m256d) -> __m256d {
-            _mm256_mul_pd(a, b)
+        unsafe fn mul(a: Self::Reg, b: Self::Reg) -> Self::Reg {
+            (_mm256_mul_pd(a.0, b.0), _mm256_mul_pd(a.1, b.1))
         }
         #[inline(always)]
-        unsafe fn div(a: __m256d, b: __m256d) -> __m256d {
-            _mm256_div_pd(a, b)
+        unsafe fn div(a: Self::Reg, b: Self::Reg) -> Self::Reg {
+            (_mm256_div_pd(a.0, b.0), _mm256_div_pd(a.1, b.1))
         }
         #[inline(always)]
-        unsafe fn fnmadd(a: __m256d, b: __m256d, c: __m256d) -> __m256d {
-            _mm256_fnmadd_pd(a, b, c)
+        unsafe fn fnmadd(a: Self::Reg, b: Self::Reg, c: Self::Reg) -> Self::Reg {
+            (
+                _mm256_fnmadd_pd(a.0, b.0, c.0),
+                _mm256_fnmadd_pd(a.1, b.1, c.1),
+            )
         }
         #[inline(always)]
-        unsafe fn abs(a: __m256d) -> __m256d {
+        unsafe fn abs(a: Self::Reg) -> Self::Reg {
             let sign = _mm256_set1_pd(-0.0);
-            _mm256_andnot_pd(sign, a)
+            (_mm256_andnot_pd(sign, a.0), _mm256_andnot_pd(sign, a.1))
         }
         #[inline(always)]
-        unsafe fn lt_bits(a: __m256d, b: __m256d) -> u32 {
+        unsafe fn lt_bits(a: Self::Reg, b: Self::Reg) -> u32 {
             // Invert `ge` so NaNs also register as bad.
-            let ge = _mm256_cmp_pd(a, b, _CMP_GE_OQ);
-            let ge_mask = _mm256_movemask_pd(ge) as u32;
-            (!ge_mask) & 0xF
+            let ge0 = _mm256_cmp_pd(a.0, b.0, _CMP_GE_OQ);
+            let ge1 = _mm256_cmp_pd(a.1, b.1, _CMP_GE_OQ);
+            let m0 = _mm256_movemask_pd(ge0) as u32;
+            let m1 = _mm256_movemask_pd(ge1) as u32;
+            ((!m0) & 0xF) | (((!m1) & 0xF) << 4)
         }
     }
 
@@ -496,7 +503,7 @@ pub(crate) fn solve_block(
         RealKernel::Avx512 if w == 8 => unsafe {
             simd_x86::solve_avx512(sched, vals, rhs, x_perm, inv)
         },
-        RealKernel::Avx2 if w == 4 => unsafe {
+        RealKernel::Avx2 if w == 8 => unsafe {
             simd_x86::solve_avx2(sched, vals, rhs, x_perm, inv)
         },
         _ => solve_scalar_strided(sched, vals, rhs, x_perm, inv, w),
@@ -525,7 +532,7 @@ pub(crate) fn solve_factored_block(
             simd_x86::solve_factored_avx512(sched, vals, inv, rhs, x_perm);
             return;
         },
-        RealKernel::Avx2 if w == 4 => unsafe {
+        RealKernel::Avx2 if w == 8 => unsafe {
             simd_x86::solve_factored_avx2(sched, vals, inv, rhs, x_perm);
             return;
         },

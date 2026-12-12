@@ -17,9 +17,10 @@ crate-type = ["cdylib", "rlib"]
 # `circuit-lite` bundle: every circuit/numeric/compilation export except the
 # Gröbner and calculus entry points.
 default = ["full"]
-full = ["calculus", "groebner"]
+full = ["calculus", "groebner", "dae"]
 calculus = ["dep:zym-calculus"]
 groebner = ["dep:zym-groebner"]
+dae = ["dep:zym-dae"]
 
 [dependencies]
 # Exactly the two WebAssembly interop crates. The version pins match the
@@ -38,6 +39,7 @@ zym-poly = { path = "../zym-poly" }
 zym-factor = { path = "../zym-factor" }
 zym-linalg = { path = "../zym-linalg" }
 zym-circuit = { path = "../zym-circuit" }
+zym-dae = { path = "../zym-dae", default-features = false, optional = true }
 zym-jit = { path = "../zym-jit", default-features = false }
 zym-rules = { path = "../zym-rules", default-features = false, features = ["linalg"] }
 zym-calculus = { path = "../zym-calculus", optional = true }

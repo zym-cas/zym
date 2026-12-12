@@ -49,12 +49,16 @@ use zym_core::RegionKind;
 mod circuit;
 mod compiled;
 mod context;
+#[cfg(feature = "dae")]
+mod dae;
 mod error;
 mod expr;
 mod matrix;
 
 pub use compiled::{WgslBindings, WgslDescriptor, ZymCompiledProgram, ZymSweepSession};
 pub use context::{ArenaStats, ZymContext};
+#[cfg(feature = "dae")]
+pub use dae::{ZymDaeBuilder, ZymDaeModel};
 pub use expr::{ZymCancelResult, ZymExpr, ZymFactor, ZymRootOfParts};
 pub use matrix::{ZymIntMatrix, ZymMatrix};
 

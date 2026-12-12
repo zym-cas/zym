@@ -23,6 +23,7 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 pyo3 = "0.29"
+parking_lot.workspace = true
 smallvec.workspace = true
 malachite-nz.workspace = true
 zym-core = { path = "../zym-core" }
@@ -33,5 +34,6 @@ zym-calculus = { path = "../zym-calculus" }
 zym-groebner = { path = "../zym-groebner" }
 zym-linalg = { path = "../zym-linalg" }
 zym-circuit = { path = "../zym-circuit" }
+zym-dae = { path = "../zym-dae" }
 zym-poly = { path = "../zym-poly" }
 zym-factor = { path = "../zym-factor" }

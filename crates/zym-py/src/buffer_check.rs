@@ -362,6 +362,24 @@ pub fn check_py_buffer_flat(
     check_buffer(&flat, elem, role).map_err(PyValueError::new_err)
 }
 
+/// Validates a C-contiguous N-D buffer against an exact `expected_shape`.
+pub fn check_py_nd_buffer(
+    buf: &PyUntypedBuffer,
+    elem: Elem,
+    writable: bool,
+    expected_shape: &[usize],
+    what: &str,
+) -> pyo3::PyResult<Checked> {
+    let meta = meta_of(buf).map_err(PyValueError::new_err)?;
+    if meta.shape != expected_shape {
+        return Err(PyValueError::new_err(format!(
+            "{what} buffer must have shape {expected_shape:?}, got {:?}",
+            meta.shape
+        )));
+    }
+    check_py_buffer_flat(buf, elem, writable)
+}
+
 /// Acquires a `Py_buffer` view of `obj`.
 pub fn get_buffer(obj: &pyo3::Bound<'_, pyo3::PyAny>) -> pyo3::PyResult<PyUntypedBuffer> {
     PyUntypedBuffer::get(obj)

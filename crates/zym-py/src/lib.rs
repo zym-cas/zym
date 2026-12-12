@@ -43,6 +43,7 @@ mod buffer_check;
 mod circuit;
 mod compiled;
 mod context;
+mod dae;
 mod error;
 mod expr;
 mod matrix;
@@ -622,6 +623,10 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNonlinearTransientPlan>()?;
     m.add_class::<circuit::PyHarmonicBalancePlan>()?;
     m.add_class::<circuit::PySpiceCircuit>()?;
+    m.add_class::<dae::PyParamBinding>()?;
+    m.add_class::<dae::PyKernelTemplateDef>()?;
+    m.add_class::<dae::PyDaeBuilder>()?;
+    m.add_class::<dae::PyDaeModel>()?;
 
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;

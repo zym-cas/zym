@@ -930,7 +930,11 @@ impl TransientPlan {
         let max_w = kernel.width();
         wk.ensure_batch(max_w);
 
-        if max_w == 1 || n_corners == 1 || cfg.ic == InitialCondition::Steady {
+        if max_w == 1
+            || n_corners == 1
+            || (matches!(cfg.simd_mode, SimdMode::Auto) && n_corners <= 2)
+            || cfg.ic == InitialCondition::Steady
+        {
             for c in 0..n_corners {
                 let p = &params_batch[c * np..(c + 1) * np];
                 let x0 = &x0_batch[c * n..(c + 1) * n];
@@ -968,8 +972,40 @@ impl TransientPlan {
                 }
             }
 
+            // Pre-pack custom_fwd_prog pointer table (states direct from `b_x` zero-copy) and chunk params
+            if let Some(prog) = &m.custom_fwd_prog {
+                let nin = prog.n_inputs;
+                let nout = prog.n_outputs();
+                let bx_ptr = wk.b_x.as_slice().as_ptr();
+                for i in 0..n {
+                    wk.b_custom_in_ptrs[i] = unsafe { bx_ptr.add(i * w) };
+                }
+                for c in n..nin {
+                    wk.b_custom_in_ptrs[c] = unsafe { wk.b_custom_in.as_ptr().add(c * w) };
+                }
+                for o in 0..nout {
+                    wk.b_custom_out_ptrs[o] = unsafe { wk.b_custom_out.as_mut_ptr().add(o * w) };
+                }
+                for lane in 0..w {
+                    let c = offset + lane.min(real_lanes - 1);
+                    let p = &params_batch[c * np..(c + 1) * np];
+                    for pi in 0..np {
+                        wk.b_custom_in[(n + nu + pi) * w + lane] = p[pi];
+                    }
+                }
+            }
+
             // Initialize b_q_prev, b_q_prev2, b_q_dot_prev at t_start
             controls.eval_at(0, n_steps, cfg.t_start, nu, &mut wk.u_buf[..nu]);
+            if m.custom_fwd_prog.is_some() {
+                for ci in 0..nu {
+                    let uv = wk.u_buf[ci];
+                    let base = (n + ci) * w;
+                    wk.b_custom_in[base..base + w].fill(uv);
+                }
+                let base_t = (n + nu + np) * w;
+                wk.b_custom_in[base_t..base_t + w].fill(cfg.t_start);
+            }
             wk.b_q_prev.as_mut_slice()[..n * w].fill(0.0);
             wk.b_q_dot_prev.as_mut_slice()[..n * w].fill(0.0);
             let u0 = std::mem::take(&mut wk.u_buf);
@@ -985,8 +1021,6 @@ impl TransientPlan {
                 wk,
             )?;
             wk.u_buf = u0;
-            // eval_batch_step_terms stores q in `b_dx` and F in `b_res`, Jacobian in `b_vals`?
-            // Let's keep it explicit: eval_batch_qf evaluates q into `b_dx`, F into `b_res`, J_q/J_f into `b_vals`/`b_inv`? No, see helper below!
             {
                 let bq = wk.b_q_prev.as_mut_slice();
                 let bq2 = wk.b_q_prev2.as_mut_slice();
@@ -1005,6 +1039,15 @@ impl TransientPlan {
                 let (sm, a0, a1, a2) = step_discretization(cfg, step, h, h);
                 let need_f_prev = sm == StepMethod::Trap;
                 controls.eval_at(step, n_steps, t_k, nu, &mut wk.u_buf[..nu]);
+                if m.custom_fwd_prog.is_some() {
+                    for ci in 0..nu {
+                        let uv = wk.u_buf[ci];
+                        let base = (n + ci) * w;
+                        wk.b_custom_in[base..base + w].fill(uv);
+                    }
+                    let base_t = (n + nu + np) * w;
+                    wk.b_custom_in[base_t..base_t + w].fill(t_k);
+                }
 
                 // Predictor warm start in `b_x`
                 {
@@ -1038,28 +1081,41 @@ impl TransientPlan {
                     )?;
                     wk.u_buf = u_k;
 
-                    // Assemble residual `b_res` = F + a0*q + a1*q_prev + a2*q_prev2 + [Trap] F_prev
-                    // and check per-lane convergence
+                    // Assemble permuted negated residual directly into `b_rhs` without
+                    // clobbering `b_res = F(x_k)` (or `b_dx = q(x_k)`), and check convergence
                     {
-                        let bres = wk.b_res.as_mut_slice();
+                        let bf = wk.b_res.as_slice();
                         let bq = wk.b_dx.as_slice();
                         let bqp = wk.b_q_prev.as_slice();
                         let bqp2 = wk.b_q_prev2.as_slice();
                         let bqd = wk.b_q_dot_prev.as_slice();
+                        let brhs = wk.b_rhs.as_mut_slice();
                         let bx = wk.b_x.as_slice();
 
-                        for i in 0..n {
-                            if m.has_q[i] {
-                                let base = i * w;
-                                for lane in 0..w {
-                                    let mut r = bres[base + lane]
-                                        + a0 * bq[base + lane]
-                                        + a1 * bqp[base + lane]
-                                        + a2 * bqp2[base + lane];
-                                    if need_f_prev {
-                                        r += bqd[base + lane];
+                        for k in 0..n {
+                            let r_orig = m.lu_plan.row_perm[k];
+                            let bk = k * w;
+                            let br = r_orig * w;
+                            if m.has_q[r_orig] {
+                                if need_f_prev {
+                                    for lane in 0..w {
+                                        brhs[bk + lane] = -(bf[br + lane]
+                                            + a0 * bq[br + lane]
+                                            + a1 * bqp[br + lane]
+                                            + a2 * bqp2[br + lane]
+                                            + bqd[br + lane]);
                                     }
-                                    bres[base + lane] = r;
+                                } else {
+                                    for lane in 0..w {
+                                        brhs[bk + lane] = -(bf[br + lane]
+                                            + a0 * bq[br + lane]
+                                            + a1 * bqp[br + lane]
+                                            + a2 * bqp2[br + lane]);
+                                    }
+                                }
+                            } else {
+                                for lane in 0..w {
+                                    brhs[bk + lane] = -bf[br + lane];
                                 }
                             }
                         }
@@ -1072,7 +1128,7 @@ impl TransientPlan {
                             let mut xscale = 1.0f64;
                             for i in 0..n {
                                 xscale = xscale.max(bx[i * w + lane].abs());
-                                let v = bres[i * w + lane].abs();
+                                let v = brhs[i * w + lane].abs();
                                 if !v.is_finite() {
                                     rmax = f64::INFINITY;
                                     break;
@@ -1091,18 +1147,6 @@ impl TransientPlan {
 
                     if active_mask == 0 {
                         break;
-                    }
-
-                    // Permute RHS = -b_res into `b_rhs`
-                    {
-                        let brhs = wk.b_rhs.as_mut_slice();
-                        let bres = wk.b_res.as_slice();
-                        for k in 0..n {
-                            let r_orig = m.lu_plan.row_perm[k];
-                            for lane in 0..w {
-                                brhs[k * w + lane] = -bres[r_orig * w + lane];
-                            }
-                        }
                     }
 
                     let bad_mask = {
@@ -1146,22 +1190,8 @@ impl TransientPlan {
 
                 chunk_failed_mask |= active_mask;
 
-                // Refresh q, F at converged `b_x` for next step's history
-                let u_k = std::mem::take(&mut wk.u_buf);
-                self.eval_batch_step_terms(
-                    offset,
-                    real_lanes,
-                    w,
-                    params_batch,
-                    t_k,
-                    a0,
-                    &u_k[..nu],
-                    false,
-                    wk,
-                )?;
-                wk.u_buf = u_k;
-
                 {
+                    // `b_dx` and `b_res` already hold q(x_k) and F(x_k) at the converged `b_x`!
                     let bx = wk.b_x.as_slice();
                     let bx_p = wk.b_x_prev.as_mut_slice();
                     let bx_p2 = wk.b_x_prev2.as_mut_slice();
@@ -1282,27 +1312,6 @@ impl TransientPlan {
         if let Some(prog) = &m.custom_fwd_prog {
             let nin = prog.n_inputs;
             let nout = prog.n_outputs();
-            let bx = wk.b_x.as_slice();
-            for lane in 0..w {
-                let c = offset + lane.min(real_lanes - 1);
-                let p = &params_batch[c * np..(c + 1) * np];
-                for i in 0..n {
-                    wk.b_custom_in[i * w + lane] = bx[i * w + lane];
-                }
-                for ci in 0..nu {
-                    wk.b_custom_in[(n + ci) * w + lane] = u[ci];
-                }
-                for pi in 0..np {
-                    wk.b_custom_in[(n + nu + pi) * w + lane] = p[pi];
-                }
-                wk.b_custom_in[(n + nu + np) * w + lane] = t;
-            }
-            for c in 0..nin {
-                wk.b_custom_in_ptrs[c] = unsafe { wk.b_custom_in.as_ptr().add(c * w) };
-            }
-            for o in 0..nout {
-                wk.b_custom_out_ptrs[o] = unsafe { wk.b_custom_out.as_mut_ptr().add(o * w) };
-            }
             eval_multi_real_ptrs_into(
                 prog,
                 &wk.b_custom_in_ptrs[..nin],
@@ -1312,12 +1321,18 @@ impl TransientPlan {
             )?;
             let bq = wk.b_dx.as_mut_slice();
             let bf = wk.b_res.as_mut_slice();
-            for lane in 0..w {
-                for &(r, out_idx) in &m.custom_q_outs {
-                    bq[r * w + lane] += wk.b_custom_out[out_idx * w + lane];
+            for &(r, out_idx) in &m.custom_q_outs {
+                let row = r * w;
+                let src = out_idx * w;
+                for lane in 0..w {
+                    bq[row + lane] += wk.b_custom_out[src + lane];
                 }
-                for &(r, out_idx) in &m.custom_f_outs {
-                    bf[r * w + lane] += wk.b_custom_out[out_idx * w + lane];
+            }
+            for &(r, out_idx) in &m.custom_f_outs {
+                let row = r * w;
+                let src = out_idx * w;
+                for lane in 0..w {
+                    bf[row + lane] += wk.b_custom_out[src + lane];
                 }
             }
         }
@@ -1450,27 +1465,6 @@ impl TransientPlan {
         if let Some(prog) = &m.custom_fwd_prog {
             let nin = prog.n_inputs;
             let nout = prog.n_outputs();
-            let bx = wk.b_x.as_slice();
-            for lane in 0..w {
-                let c = offset + lane.min(real_lanes - 1);
-                let p = &params_batch[c * np..(c + 1) * np];
-                for i in 0..n {
-                    wk.b_custom_in[i * w + lane] = bx[i * w + lane];
-                }
-                for ci in 0..nu {
-                    wk.b_custom_in[(n + ci) * w + lane] = u[ci];
-                }
-                for pi in 0..np {
-                    wk.b_custom_in[(n + nu + pi) * w + lane] = p[pi];
-                }
-                wk.b_custom_in[(n + nu + np) * w + lane] = t;
-            }
-            for c in 0..nin {
-                wk.b_custom_in_ptrs[c] = unsafe { wk.b_custom_in.as_ptr().add(c * w) };
-            }
-            for o in 0..nout {
-                wk.b_custom_out_ptrs[o] = unsafe { wk.b_custom_out.as_mut_ptr().add(o * w) };
-            }
             eval_multi_real_ptrs_into(
                 prog,
                 &wk.b_custom_in_ptrs[..nin],
@@ -1481,18 +1475,32 @@ impl TransientPlan {
             let bvals = wk.b_vals.as_mut_slice();
             let bq = wk.b_dx.as_mut_slice();
             let bf = wk.b_res.as_mut_slice();
-            for lane in 0..w {
-                for &(r, out_idx) in &m.custom_q_outs {
-                    bq[r * w + lane] += wk.b_custom_out[out_idx * w + lane];
+            for &(r, out_idx) in &m.custom_q_outs {
+                let row = r * w;
+                let src = out_idx * w;
+                for lane in 0..w {
+                    bq[row + lane] += wk.b_custom_out[src + lane];
                 }
-                for &(r, out_idx) in &m.custom_f_outs {
-                    bf[r * w + lane] += wk.b_custom_out[out_idx * w + lane];
+            }
+            for &(r, out_idx) in &m.custom_f_outs {
+                let row = r * w;
+                let src = out_idx * w;
+                for lane in 0..w {
+                    bf[row + lane] += wk.b_custom_out[src + lane];
                 }
-                for e in &m.custom_jq {
-                    bvals[e.slot * w + lane] += alpha0 * wk.b_custom_out[e.out_idx * w + lane];
+            }
+            for e in &m.custom_jq {
+                let dst = e.slot * w;
+                let src = e.out_idx * w;
+                for lane in 0..w {
+                    bvals[dst + lane] += alpha0 * wk.b_custom_out[src + lane];
                 }
-                for e in &m.custom_jf {
-                    bvals[e.slot * w + lane] += wk.b_custom_out[e.out_idx * w + lane];
+            }
+            for e in &m.custom_jf {
+                let dst = e.slot * w;
+                let src = e.out_idx * w;
+                for lane in 0..w {
+                    bvals[dst + lane] += wk.b_custom_out[src + lane];
                 }
             }
         }

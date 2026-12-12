@@ -1441,3 +1441,201 @@ class NoisePlan:
         input_referred: bool = ...,
         mode: str = ...,
     ) -> tuple[list[float], list[float], list[float], list[float]]: ...
+
+
+class ParamBinding:
+    """Parameter binding slot for a reusable `KernelTemplateDef` instance."""
+
+    @staticmethod
+    def const_val(value: float) -> ParamBinding: ...
+    @staticmethod
+    def global_param(param: int) -> ParamBinding: ...
+    @staticmethod
+    def affine(param: int, scale: float, offset: float) -> ParamBinding: ...
+
+
+class KernelTemplateDef:
+    """Equation-signature reusable nonlinear/stencil kernel template."""
+
+    def __init__(
+        self,
+        state_vars: Sequence[Any],
+        control_vars: Sequence[Any],
+        param_vars: Sequence[Any],
+        q_exprs: Sequence[Any],
+        f_exprs: Sequence[Any],
+        *,
+        time_var: Any = ...,
+        ctx: Optional[Context] = ...,
+    ) -> None: ...
+
+
+class DaeModel:
+    """Compiled, immutable, thread-safe Index-1 DAE model."""
+
+    @property
+    def n_states(self) -> int: ...
+    @property
+    def n_controls(self) -> int: ...
+    @property
+    def n_params(self) -> int: ...
+    @property
+    def n_observables(self) -> int: ...
+    @property
+    def template_count(self) -> int: ...
+    @property
+    def instance_count(self) -> int: ...
+    @property
+    def is_linear_in_x(self) -> bool: ...
+    @property
+    def is_lti_jacobian(self) -> bool: ...
+    @property
+    def compile_time_secs(self) -> float: ...
+    def steady_solve_checked(
+        self,
+        params: Any,
+        u0: Any = ...,
+        *,
+        tol: Optional[float] = ...,
+        init: Any = ...,
+        mode: str = ...,
+    ) -> tuple[Any, bool, int, float]: ...
+    def steady_solve_batch_into(
+        self,
+        params_2d: Any,
+        out_x_2d: Any,
+        *,
+        u0_2d: Any = ...,
+        mode: str = ...,
+        tol: Optional[float] = ...,
+    ) -> tuple[list[bool], list[int], list[float]]: ...
+    def steady_vjp_into(
+        self,
+        params: Any,
+        dloss_dx: Any,
+        grad_p_out: Any,
+        *,
+        u0: Any = ...,
+        grad_u0_out: Any = ...,
+        tol: Optional[float] = ...,
+        x_star: Any = ...,
+    ) -> bool: ...
+    def freq_sweep_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        out_h_complex: Any,
+        *,
+        u0: Any = ...,
+        x_star: Any = ...,
+        u_in: Any = ...,
+    ) -> None: ...
+    def freq_vjp_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        dloss_dh_re: Any,
+        dloss_dh_im: Any,
+        grad_p_out: Any,
+        *,
+        u0: Any = ...,
+        grad_u0_out: Any = ...,
+        x_star: Any = ...,
+        u_in: Any = ...,
+    ) -> None: ...
+    def transient_solve_into(
+        self,
+        params: Any,
+        x0: Any,
+        dt: float,
+        n_steps: int,
+        out_traj: Any,
+        *,
+        u_seq: Any = ...,
+        method: str = ...,
+        rannacher_steps: int = ...,
+        init_mode: str = ...,
+        mode: str = ...,
+        t_start: float = ...,
+        force_nonlinear: bool = ...,
+    ) -> dict[str, Any]: ...
+    def transient_batch_into(
+        self,
+        params_2d: Any,
+        x0_2d: Any,
+        dt: float,
+        n_steps: int,
+        out_traj_3d: Any,
+        *,
+        u_seq: Any = ...,
+        method: str = ...,
+        rannacher_steps: int = ...,
+        mode: str = ...,
+        t_start: float = ...,
+    ) -> list[bool]: ...
+    def discrete_adjoint_vjp_into(
+        self,
+        params: Any,
+        x0: Any,
+        dt: float,
+        n_steps: int,
+        dloss_dtraj: Any,
+        grad_x0_out: Any,
+        grad_p_out: Any,
+        *,
+        u_seq: Any = ...,
+        grad_u_out: Any = ...,
+        method: str = ...,
+        rannacher_steps: int = ...,
+        init_mode: str = ...,
+        storage: str = ...,
+        t_start: float = ...,
+        force_nonlinear: bool = ...,
+        out_traj: Any = ...,
+    ) -> dict[str, Any]: ...
+
+
+class DaeBuilder:
+    """Builder for semi-explicit affine-linear + templated-nonlinear Index-1 DAEs."""
+
+    def __init__(self, ctx: Optional[Context] = ...) -> None: ...
+    @property
+    def n_states(self) -> int: ...
+    @property
+    def n_rows(self) -> int: ...
+    @property
+    def n_controls(self) -> int: ...
+    @property
+    def n_params(self) -> int: ...
+    def add_state(self, var: Any, kind: str = ...) -> int: ...
+    def set_regularizable(self, state: Any, regularizable: bool) -> None: ...
+    def add_control(self, var: Any) -> int: ...
+    def add_param(self, var: Any) -> int: ...
+    def time_symbol(self) -> Expr: ...
+    def add_linear_m(self, row: int, col: Any, coeff: Any) -> None: ...
+    def add_linear_g(self, row: int, col: Any, coeff: Any) -> None: ...
+    def add_linear_b(self, row: int, coeff: Any) -> None: ...
+    def add_q_nl(self, row: int, expr: Any) -> None: ...
+    def add_f_nl(self, row: int, expr: Any) -> None: ...
+    def add_residual(self, row: int, expr: Any) -> None: ...
+    def add_conservation(self, row: int, expr: Any) -> None: ...
+    def add_observable(self, expr: Any) -> int: ...
+    def add_kernel_instance(
+        self,
+        template: KernelTemplateDef,
+        state_ports: Sequence[Any],
+        control_ports: Sequence[Any],
+        param_bindings: Sequence[Any],
+        target_rows: Sequence[int],
+    ) -> None: ...
+    def reduce_index_baumgarte(
+        self,
+        h_expr: Any,
+        q_vars: Sequence[Any],
+        v_vars: Sequence[Any],
+        alpha: float,
+        beta: float,
+        *,
+        row: Optional[int] = ...,
+    ) -> int: ...
+    def compile(self) -> DaeModel: ...

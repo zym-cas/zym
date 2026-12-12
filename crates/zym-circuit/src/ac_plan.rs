@@ -838,29 +838,9 @@ impl SparseAcPlan {
         }
         let out_p_perm = out_p.map(|i| inv_col[i]);
         let out_n_perm = out_n.map(|i| inv_col[i]);
-        let mut u_off = Vec::with_capacity(n + 1);
-        let mut u_col = Vec::new();
-        let mut u_slot = Vec::new();
-        for row in &plan.u_rows {
-            u_off.push(u_col.len() as u32);
-            for &(c, slot) in row {
-                u_col.push(c as u32);
-                u_slot.push(slot as u32);
-            }
-        }
-        u_off.push(u_col.len() as u32);
-        let mut l_off = Vec::with_capacity(n + 1);
-        let mut l_op = Vec::with_capacity(plan.ops.len());
+        let (u_off, u_col, u_slot) = plan.build_u_csr();
+        let (l_off, l_op) = plan.build_l_groups();
         let l_piv: Vec<u32> = plan.ops.iter().map(|op| op.pivot_row as u32).collect();
-        let mut by_dst: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for (index, op) in plan.ops.iter().enumerate() {
-            by_dst[op.dst_row].push(index as u32);
-        }
-        for row in &by_dst {
-            l_off.push(l_op.len() as u32);
-            l_op.extend_from_slice(row);
-        }
-        l_off.push(l_op.len() as u32);
         let (derivs, mutual_derivs, deriv_missing) = compile_derivs(netlist, &inv_row, &inv_col, n);
         Ok(Self {
             n,
@@ -1042,23 +1022,11 @@ impl SparseAcPlan {
         scratch: &mut AcScratch,
         freq_index: usize,
     ) -> Result<(), AcSweepError> {
-        let plan = &self.plan;
-        let vals = &mut scratch.vals;
-        for (group_index, group) in plan.pivot_ops.iter().enumerate() {
-            let pivot = vals[plan.pivot_slots[group_index]];
-            let (inv_re, inv_im) = complex_inv_host(pivot[0], pivot[1])
-                .ok_or(AcSweepError::SingularAtFreq(freq_index))?;
-            scratch.piv_inv[group_index] = [inv_re, inv_im];
-            // One reciprocal per pivot row, reused by every elimination op.
-            for op in &plan.ops[group.clone()] {
-                let f = vals[op.factor_slot];
-                let factor = cmul(f, [inv_re, inv_im]);
-                vals[op.factor_slot] = factor;
-                for (src, dst) in op.src_row_slots.clone().zip(op.dst_row_slots.clone()) {
-                    let value = cmul(factor, vals[plan.src_slots[src]]);
-                    vals[plan.dst_slots[dst]] = csub(vals[plan.dst_slots[dst]], value);
-                }
-            }
+        if !self
+            .plan
+            .factor_complex_into(&mut scratch.vals, &mut scratch.piv_inv)
+        {
+            return Err(AcSweepError::SingularAtFreq(freq_index));
         }
         Ok(())
     }
@@ -1067,31 +1035,15 @@ impl SparseAcPlan {
     /// `scratch.rhs` must hold the RHS in permuted row order.
     fn forward_pre_factored(&self, scratch: &mut AcScratch) -> Complex64 {
         let plan = &self.plan;
-        {
-            let vals = &scratch.vals;
-            let rhs = &mut scratch.rhs;
-            for group in plan.pivot_ops.iter() {
-                for op in &plan.ops[group.clone()] {
-                    let factor = vals[op.factor_slot];
-                    let value = cmul(factor, rhs[op.pivot_row]);
-                    rhs[op.dst_row] = csub(rhs[op.dst_row], value);
-                }
-            }
-        }
-        {
-            let x_perm = &mut scratch.x_perm;
-            for i in (0..self.n).rev() {
-                let mut acc = scratch.rhs[i];
-                let lo = self.u_off[i] as usize;
-                let hi = self.u_off[i + 1] as usize;
-                for idx in lo..hi {
-                    let c = self.u_col[idx] as usize;
-                    let slot = self.u_slot[idx] as usize;
-                    acc = csub(acc, cmul(scratch.vals[slot], x_perm[c]));
-                }
-                x_perm[i] = cmul(acc, scratch.piv_inv[i]);
-            }
-        }
+        plan.solve_factored_complex_perm_csr_into(
+            &scratch.vals,
+            &scratch.piv_inv,
+            &self.u_off,
+            &self.u_col,
+            &self.u_slot,
+            &mut scratch.rhs,
+            &mut scratch.x_perm,
+        );
         let x = &mut scratch.x;
         for (k, &c) in plan.col_perm.iter().enumerate() {
             x[c] = scratch.x_perm[k];
@@ -1109,30 +1061,16 @@ impl SparseAcPlan {
     /// only reads indices it has not overwritten yet.
     fn transpose_pre_factored(&self, scratch: &mut AcScratch, out: &mut [Complex64]) {
         let plan = &self.plan;
-        let n = self.n;
-        for k in 0..n {
-            let w = cmul(scratch.adj[k], scratch.piv_inv[k]);
-            scratch.adj[k] = w;
-            let lo = self.u_off[k] as usize;
-            let hi = self.u_off[k + 1] as usize;
-            for idx in lo..hi {
-                let c = self.u_col[idx] as usize;
-                let slot = self.u_slot[idx] as usize;
-                scratch.adj[c] = csub(scratch.adj[c], cmul(scratch.vals[slot], w));
-            }
-        }
-        for i in (0..n).rev() {
-            let v = scratch.adj[i];
-            let lo = self.l_off[i] as usize;
-            let hi = self.l_off[i + 1] as usize;
-            for idx in lo..hi {
-                let op = &plan.ops[self.l_op[idx] as usize];
-                scratch.adj[op.pivot_row] = csub(
-                    scratch.adj[op.pivot_row],
-                    cmul(scratch.vals[op.factor_slot], v),
-                );
-            }
-        }
+        plan.solve_transpose_complex_perm_csr_into(
+            &scratch.vals,
+            &scratch.piv_inv,
+            &self.u_off,
+            &self.u_col,
+            &self.u_slot,
+            &self.l_off,
+            &self.l_op,
+            &mut scratch.adj,
+        );
         for (k, &r) in plan.row_perm.iter().enumerate() {
             out[r] = scratch.adj[k];
         }
@@ -1542,26 +1480,16 @@ impl SparseAcPlan {
             for k in 0..self.n {
                 adj[k] = [self.adj_rhs[k], 0.0];
             }
-            for k in 0..self.n {
-                let w = cmul(adj[k], scratch.piv_inv[k]);
-                adj[k] = w;
-                let lo = self.u_off[k] as usize;
-                let hi = self.u_off[k + 1] as usize;
-                for idx in lo..hi {
-                    let c = self.u_col[idx] as usize;
-                    let slot = self.u_slot[idx] as usize;
-                    adj[c] = csub(adj[c], cmul(vals[slot], w));
-                }
-            }
-            for i in (0..self.n).rev() {
-                let v = adj[i];
-                let lo = self.l_off[i] as usize;
-                let hi = self.l_off[i + 1] as usize;
-                for idx in lo..hi {
-                    let op = &plan.ops[self.l_op[idx] as usize];
-                    adj[op.pivot_row] = csub(adj[op.pivot_row], cmul(vals[op.factor_slot], v));
-                }
-            }
+            plan.solve_transpose_complex_perm_csr_into(
+                vals,
+                &scratch.piv_inv,
+                &self.u_off,
+                &self.u_col,
+                &self.u_slot,
+                &self.l_off,
+                &self.l_op,
+                adj,
+            );
             let x_perm = &scratch.x_perm;
             for (k, &elem) in sel.iter().enumerate() {
                 let d = &derivs[elem as usize];

@@ -3052,18 +3052,8 @@ impl NonlinearDcPlan {
             return Err(CircuitError::Singular);
         }
 
-        let mut u_off = Vec::with_capacity(n + 1);
-        let mut u_col = Vec::new();
-        let mut u_slot = Vec::new();
-        for row in &plan.u_rows {
-            u_off.push(u_col.len() as u32);
-            for &(c, slot) in row {
-                u_col.push(c as u32);
-                u_slot.push(slot as u32);
-            }
-        }
-        u_off.push(u_col.len() as u32);
-        let (l_off, l_op) = dc_simd::build_l_groups(&plan);
+        let (u_off, u_col, u_slot) = plan.build_u_csr();
+        let (l_off, l_op) = plan.build_l_groups();
         let mut ac_expr_outputs: Vec<ExprId> = Vec::new();
         let mut ac_base_values: Vec<AcBaseValue> = Vec::with_capacity(netlist.net.elements().len());
         for element in netlist.net.elements() {

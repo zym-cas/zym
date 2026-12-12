@@ -37,27 +37,6 @@ pub(crate) struct RealSched<'a> {
     pub col_perm: &'a [usize],
 }
 
-/// Groups the elimination ops by destination row (CSV). The resulting arrays
-/// drive the `L^T` half of [`lu_solve_transpose_block`].
-pub(crate) fn build_l_groups(plan: &zym_linalg::SparseLuPlan) -> (Vec<u32>, Vec<u32>) {
-    let n = plan.n;
-    let mut off = vec![0u32; n + 1];
-    for op in &plan.ops {
-        off[op.dst_row + 1] += 1;
-    }
-    for i in 0..n {
-        off[i + 1] += off[i];
-    }
-    let mut cursor = off.clone();
-    let mut l_op = vec![0u32; plan.ops.len()];
-    for (index, op) in plan.ops.iter().enumerate() {
-        let position = cursor[op.dst_row] as usize;
-        l_op[position] = index as u32;
-        cursor[op.dst_row] += 1;
-    }
-    (off, l_op)
-}
-
 /// Resolved real-LU backend for one batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RealKernel {
@@ -1033,18 +1012,8 @@ mod tests {
         let row_perm: Vec<usize> = vec![3, 0, 5, 2, 4, 1];
         let col_perm: Vec<usize> = (0..n).rev().collect();
         let plan = zym_linalg::compile_sparse_lu(&pat, &row_perm, &col_perm).expect("plan");
-        let (l_off, l_op) = build_l_groups(&plan);
-        let mut u_off = Vec::with_capacity(n + 1);
-        let mut u_col = Vec::new();
-        let mut u_slot = Vec::new();
-        for row in &plan.u_rows {
-            u_off.push(u_col.len() as u32);
-            for &(c, slot) in row {
-                u_col.push(c as u32);
-                u_slot.push(slot as u32);
-            }
-        }
-        u_off.push(u_col.len() as u32);
+        let (l_off, l_op) = plan.build_l_groups();
+        let (u_off, u_col, u_slot) = plan.build_u_csr();
         let sched = RealSched {
             n,
             pivot_slots: &plan.pivot_slots,

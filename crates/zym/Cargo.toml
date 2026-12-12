@@ -13,6 +13,8 @@ publish = false
 # `cargo build -p zym` has the full solver surface.
 default = ["linalg"]
 linalg = ["zym-jit/linalg", "zym-rules/linalg"]
+# `parallel` forwards `zym-dae`'s optional Rayon feature cleanly.
+parallel = ["zym-dae/parallel"]
 # `gpu` links the native wgpu Tier-2 dispatch. Never on by default: `wasm32`
 # builds must not see `wgpu` in the dependency tree.
 gpu = ["zym-jit/gpu"]
@@ -32,6 +34,7 @@ zym-poly = { path = "../zym-poly" }
 zym-factor = { path = "../zym-factor" }
 zym-linalg = { path = "../zym-linalg" }
 zym-circuit = { path = "../zym-circuit" }
+zym-dae = { path = "../zym-dae", default-features = false }
 zym-jit = { path = "../zym-jit", default-features = false }
 zym-rules = { path = "../zym-rules", default-features = false }
 zym-calculus = { path = "../zym-calculus" }

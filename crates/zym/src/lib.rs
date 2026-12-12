@@ -97,6 +97,53 @@ pub use expr::Expr;
 pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
 /// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
 pub use zym_circuit as circuit;
+/// Domain-agnostic, templated & differentiable implicit Index-1 DAE engine.
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use zym::dae::{
+///     AdjointStorage, ControlSchedule, DaeBuilder, DiscreteAdjointPlan, LinearCoeff,
+///     TimeStepper, TransientConfig,
+/// };
+/// use zym::raw::zym_core::{Arena, RegionKind};
+///
+/// // Exponential decay d/dt(x) + k * x = 0 from x(0) = 2.0
+/// let arena = Arena::new(4);
+/// let mut b = DaeBuilder::new(&arena);
+/// let sx = arena.symbol("x");
+/// let sk = arena.symbol("k");
+/// let ix = b.add_differential_state(sx);
+/// let _pk = b.add_param(sk);
+/// b.add_linear_m(0, ix, LinearCoeff::Const(1.0));
+/// let ek = arena.intern_sym(RegionKind::Base, sk);
+/// let ex = arena.intern_sym(RegionKind::Base, sx);
+/// b.add_f_nl(0, arena.mul(RegionKind::Base, &[ek, ex]));
+/// let model = Arc::new(b.compile().unwrap());
+/// let mut wk = model.new_workspace();
+/// let adj = DiscreteAdjointPlan::new(model.clone());
+/// let cfg = TransientConfig {
+///     method: TimeStepper::Bdf1,
+///     dt: 0.05,
+///     n_steps: 20,
+///     ..Default::default()
+/// };
+/// let mut dloss = vec![0.0; 21];
+/// dloss[20] = 1.0;
+/// let mut gx0 = [0.0];
+/// let mut gp = [0.0];
+/// let res = adj.solve_adjoint_into(
+///     &[0.5], &[2.0], ControlSchedule::Zero, &cfg, AdjointStorage::Auto,
+///     &dloss, &mut gx0, &mut gp, &mut [], &mut wk,
+/// ).unwrap();
+/// assert!(res.forward_stats.converged);
+/// // Discrete BDF-1 sensitivity: x_N = 2 / (1 + k*dt)^N -> d/dk = -N * dt * x_N / (1 + k*dt)
+/// let ratio: f64 = 1.0 + 0.5 * 0.05;
+/// let x_end = 2.0 / ratio.powi(20);
+/// assert!((gp[0] - (-20.0 * 0.05 * x_end / ratio)).abs() < 1e-12);
+/// ```
+pub mod dae {
+    pub use zym_dae::*;
+}
 pub use zym_circuit::noise::{BOLTZMANN, DEFAULT_TEMP_K, ELEMENTARY_CHARGE};
 /// Zero-dependency SPICE `.cir` frontend.
 pub use zym_circuit::spice::{
@@ -280,6 +327,7 @@ const _: fn() = || {
 pub mod raw {
     pub use zym_calculus;
     pub use zym_core;
+    pub use zym_dae;
     pub use zym_factor;
     pub use zym_groebner;
     pub use zym_jit;

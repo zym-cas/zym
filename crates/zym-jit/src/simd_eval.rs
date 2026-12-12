@@ -424,8 +424,12 @@ fn run_native_real(
         }
     }
     let done = start + n_blocks * lanes;
-    for q in done..end {
-        eval_point_soa(program, inputs, params, q, out, scratch, 1);
+    if end - done >= WIDE {
+        eval_range_wide4(program, inputs, params, out, done, end, scratch);
+    } else {
+        for q in done..end {
+            eval_point_soa(program, inputs, params, q, out, scratch, 1);
+        }
     }
 }
 

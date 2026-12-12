@@ -464,6 +464,99 @@ impl SparseLuPlan {
             out_orig[r] = tmp[k];
         }
     }
+
+    /// Zero-allocation complex forward solve using pre-flattened U-CSR arrays
+    /// directly in permuted coordinates (`rhs_perm` is overwritten in place and
+    /// `x_perm[..n]` receives `A_perm^{-1} rhs_perm`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_factored_complex_perm_csr_into(
+        &self,
+        vals: &[[f64; 2]],
+        inv_pivots: &[[f64; 2]],
+        u_off: &[u32],
+        u_col: &[u32],
+        u_slot: &[u32],
+        rhs_perm: &mut [[f64; 2]],
+        x_perm: &mut [[f64; 2]],
+    ) {
+        let n = self.n;
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= n);
+        debug_assert!(u_off.len() >= n + 1);
+        debug_assert!(rhs_perm.len() >= n);
+        debug_assert!(x_perm.len() >= n);
+
+        for op in &self.ops {
+            let prod = complex_mul(vals[op.factor_slot], rhs_perm[op.pivot_row]);
+            rhs_perm[op.dst_row][0] -= prod[0];
+            rhs_perm[op.dst_row][1] -= prod[1];
+        }
+        for i in (0..n).rev() {
+            let mut acc = rhs_perm[i];
+            let lo = u_off[i] as usize;
+            let hi = u_off[i + 1] as usize;
+            for idx in lo..hi {
+                let c = u_col[idx] as usize;
+                let slot = u_slot[idx] as usize;
+                let prod = complex_mul(vals[slot], x_perm[c]);
+                acc[0] -= prod[0];
+                acc[1] -= prod[1];
+            }
+            x_perm[i] = complex_mul(acc, inv_pivots[i]);
+        }
+    }
+
+    /// Zero-allocation unconjugated complex transpose solve using pre-flattened
+    /// U-CSR and L-CSR arrays directly in permuted coordinates (`adj_perm` is
+    /// overwritten in place: `A_perm^T * adj_out = adj_in`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_transpose_complex_perm_csr_into(
+        &self,
+        vals: &[[f64; 2]],
+        inv_pivots: &[[f64; 2]],
+        u_off: &[u32],
+        u_col: &[u32],
+        u_slot: &[u32],
+        l_off: &[u32],
+        l_op: &[u32],
+        adj_perm: &mut [[f64; 2]],
+    ) {
+        let n = self.n;
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= n);
+        debug_assert!(u_off.len() >= n + 1);
+        debug_assert!(l_off.len() >= n + 1);
+        debug_assert!(adj_perm.len() >= n);
+
+        // Forward substitution on U^T.
+        for k in 0..n {
+            let w = complex_mul(adj_perm[k], inv_pivots[k]);
+            adj_perm[k] = w;
+            let lo = u_off[k] as usize;
+            let hi = u_off[k + 1] as usize;
+            for idx in lo..hi {
+                let c = u_col[idx] as usize;
+                let slot = u_slot[idx] as usize;
+                let prod = complex_mul(vals[slot], w);
+                adj_perm[c][0] -= prod[0];
+                adj_perm[c][1] -= prod[1];
+            }
+        }
+        // Backward substitution on L^T.
+        for i in (0..n).rev() {
+            let v = adj_perm[i];
+            let lo = l_off[i] as usize;
+            let hi = l_off[i + 1] as usize;
+            for &op_idx in &l_op[lo..hi] {
+                let op = &self.ops[op_idx as usize];
+                let prod = complex_mul(vals[op.factor_slot], v);
+                adj_perm[op.pivot_row][0] -= prod[0];
+                adj_perm[op.pivot_row][1] -= prod[1];
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -479,8 +572,16 @@ fn complex_recip_smith(z: [f64; 2]) -> ([f64; 2], bool) {
     }
     let abs_r = ar.abs();
     let abs_i = ai.abs();
-    if abs_r < 1e-300 && abs_i < 1e-300 {
+    let amax = abs_r.max(abs_i);
+    if amax == 0.0 {
         return ([1.0, 0.0], false);
+    }
+    if (1e-150..=1e150).contains(&amax) {
+        let den = ar * ar + ai * ai;
+        if den >= 1e-300 {
+            let inv = 1.0 / den;
+            return ([ar * inv, -ai * inv], true);
+        }
     }
     if abs_r >= abs_i {
         let ratio = ai / ar;
@@ -657,7 +758,7 @@ mod tests {
         let ord = markowitz_order(&pattern, n);
         let plan = compile_with_ordering(&pattern, &ord).expect("plan");
         let (l_off, l_op) = plan.build_l_groups();
-        let (_u_off, _u_col, _u_slot) = plan.build_u_csr();
+        let (u_off, u_col, u_slot) = plan.build_u_csr();
 
         let mut vals = vec![0.0; plan.n_slots];
         for &(r, c, slot) in &plan.input_map {
@@ -722,6 +823,45 @@ mod tests {
             }
             assert!((sum[0] - crhs[r][0]).abs() < 1e-12);
             assert!((sum[1] - crhs[r][1]).abs() < 1e-12);
+        }
+
+        // Flat perm-CSR complex forward + transpose check
+        let mut rhs_perm = vec![[0.0, 0.0]; n];
+        for (k, &r) in plan.row_perm.iter().enumerate() {
+            rhs_perm[k] = crhs[r];
+        }
+        let mut x_perm = vec![[0.0, 0.0]; n];
+        plan.solve_factored_complex_perm_csr_into(
+            &cvals,
+            &cinv,
+            &u_off,
+            &u_col,
+            &u_slot,
+            &mut rhs_perm,
+            &mut x_perm,
+        );
+        for (k, &c) in plan.col_perm.iter().enumerate() {
+            assert!((x_perm[k][0] - cx[c][0]).abs() < 1e-12);
+            assert!((x_perm[k][1] - cx[c][1]).abs() < 1e-12);
+        }
+
+        let mut adj_perm = vec![[0.0, 0.0]; n];
+        for (k, &c) in plan.col_perm.iter().enumerate() {
+            adj_perm[k] = crhs[c];
+        }
+        plan.solve_transpose_complex_perm_csr_into(
+            &cvals,
+            &cinv,
+            &u_off,
+            &u_col,
+            &u_slot,
+            &l_off,
+            &l_op,
+            &mut adj_perm,
+        );
+        for (k, &r) in plan.row_perm.iter().enumerate() {
+            assert!((adj_perm[k][0] - cxt[r][0]).abs() < 1e-12);
+            assert!((adj_perm[k][1] - cxt[r][1]).abs() < 1e-12);
         }
     }
 }

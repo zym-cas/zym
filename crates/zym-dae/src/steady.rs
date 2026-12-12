@@ -577,7 +577,7 @@ impl SteadyPlan {
         let max_w = kernel.width();
         wk.ensure_batch(max_w);
 
-        if max_w == 1 || n_corners == 1 {
+        if max_w == 1 || n_corners == 1 || (matches!(cfg.simd_mode, SimdMode::Auto) && n_corners <= 2) {
             for c in 0..n_corners {
                 let p = &params_batch[c * np..(c + 1) * np];
                 let x = &mut x_io_batch[c * n..(c + 1) * n];
@@ -613,6 +613,37 @@ impl SteadyPlan {
                     for i in 0..n {
                         bx[i * w + lane] = src_x[i];
                     }
+                }
+            }
+
+            // Pre-pack custom_fwd_prog pointer table (states direct from `b_x`) & chunk params/controls/time
+            if let Some(prog) = &m.custom_fwd_prog {
+                let nin = prog.n_inputs;
+                let nout = prog.n_outputs();
+                let bx_ptr = wk.b_x.as_slice().as_ptr();
+                for i in 0..n {
+                    wk.b_custom_in_ptrs[i] = unsafe { bx_ptr.add(i * w) };
+                }
+                for c in n..nin {
+                    wk.b_custom_in_ptrs[c] = unsafe { wk.b_custom_in.as_ptr().add(c * w) };
+                }
+                for o in 0..nout {
+                    wk.b_custom_out_ptrs[o] = unsafe { wk.b_custom_out.as_mut_ptr().add(o * w) };
+                }
+                for lane in 0..w {
+                    let c = offset + lane.min(real_lanes - 1);
+                    let p = &params_batch[c * np..(c + 1) * np];
+                    let u = match u0_batch {
+                        Some(ub) => &ub[c * nu..(c + 1) * nu],
+                        None => &[][..],
+                    };
+                    for ci in 0..nu {
+                        wk.b_custom_in[(n + ci) * w + lane] = u.get(ci).copied().unwrap_or(0.0);
+                    }
+                    for pi in 0..np {
+                        wk.b_custom_in[(n + nu + pi) * w + lane] = p[pi];
+                    }
+                    wk.b_custom_in[(n + nu + np) * w + lane] = cfg.t0;
                 }
             }
 
@@ -691,32 +722,6 @@ impl SteadyPlan {
                 if let Some(prog) = &m.custom_fwd_prog {
                     let nin = prog.n_inputs;
                     let nout = prog.n_outputs();
-                    let bx = wk.b_x.as_slice();
-                    for lane in 0..w {
-                        let c = offset + lane.min(real_lanes - 1);
-                        let p = &params_batch[c * np..(c + 1) * np];
-                        let u = match u0_batch {
-                            Some(ub) => &ub[c * nu..(c + 1) * nu],
-                            None => &[][..],
-                        };
-                        for i in 0..n {
-                            wk.b_custom_in[i * w + lane] = bx[i * w + lane];
-                        }
-                        for ci in 0..nu {
-                            wk.b_custom_in[(n + ci) * w + lane] = u[ci];
-                        }
-                        for pi in 0..np {
-                            wk.b_custom_in[(n + nu + pi) * w + lane] = p[pi];
-                        }
-                        wk.b_custom_in[(n + nu + np) * w + lane] = cfg.t0;
-                    }
-                    for c in 0..nin {
-                        wk.b_custom_in_ptrs[c] = unsafe { wk.b_custom_in.as_ptr().add(c * w) };
-                    }
-                    for o in 0..nout {
-                        wk.b_custom_out_ptrs[o] =
-                            unsafe { wk.b_custom_out.as_mut_ptr().add(o * w) };
-                    }
                     eval_multi_real_ptrs_into(
                         prog,
                         &wk.b_custom_in_ptrs[..nin],
@@ -726,12 +731,18 @@ impl SteadyPlan {
                     )?;
                     let bvals = wk.b_vals.as_mut_slice();
                     let bres = wk.b_res.as_mut_slice();
-                    for lane in 0..w {
-                        for &(r, out_idx) in &m.custom_f_outs {
-                            bres[r * w + lane] += wk.b_custom_out[out_idx * w + lane];
+                    for &(r, out_idx) in &m.custom_f_outs {
+                        let row = r * w;
+                        let src = out_idx * w;
+                        for lane in 0..w {
+                            bres[row + lane] += wk.b_custom_out[src + lane];
                         }
-                        for e in &m.custom_jf {
-                            bvals[e.slot * w + lane] += wk.b_custom_out[e.out_idx * w + lane];
+                    }
+                    for e in &m.custom_jf {
+                        let dst = e.slot * w;
+                        let src = e.out_idx * w;
+                        for lane in 0..w {
+                            bvals[dst + lane] += wk.b_custom_out[src + lane];
                         }
                     }
                 }
