@@ -8,6 +8,7 @@ members = [
     "crates/zym-linalg",
     "crates/zym-jit",
     "crates/zym-rules",
+    "crates/zym-dae",
     "crates/zym-circuit",
     "crates/zym-calculus",
     "crates/zym-groebner",

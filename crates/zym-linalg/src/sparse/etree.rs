@@ -180,6 +180,323 @@ impl SparseLuPlan {
         scratch.det = det;
         Some(())
     }
+
+    /// Groups elimination ops by destination row (`dst_row`) in CSR form
+    /// `(l_off, l_op)` for zero-allocation `L^T` transpose substitution.
+    pub fn build_l_groups(&self) -> (Vec<u32>, Vec<u32>) {
+        let n = self.n;
+        let mut off = vec![0u32; n + 1];
+        for op in &self.ops {
+            off[op.dst_row + 1] += 1;
+        }
+        for i in 0..n {
+            off[i + 1] += off[i];
+        }
+        let mut cursor = off.clone();
+        let mut l_op = vec![0u32; self.ops.len()];
+        for (index, op) in self.ops.iter().enumerate() {
+            let pos = cursor[op.dst_row] as usize;
+            l_op[pos] = index as u32;
+            cursor[op.dst_row] += 1;
+        }
+        (off, l_op)
+    }
+
+    /// Flattens `self.u_rows` into CSR arrays `(u_off, u_col, u_slot)`.
+    pub fn build_u_csr(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let n = self.n;
+        let mut u_off = Vec::with_capacity(n + 1);
+        let total: usize = self.u_rows.iter().map(|r| r.len()).sum();
+        let mut u_col = Vec::with_capacity(total);
+        let mut u_slot = Vec::with_capacity(total);
+        u_off.push(0);
+        for row in &self.u_rows {
+            for &(c, slot) in row {
+                u_col.push(c as u32);
+                u_slot.push(slot as u32);
+            }
+            u_off.push(u_col.len() as u32);
+        }
+        (u_off, u_col, u_slot)
+    }
+
+    /// Zero-allocation in-place `f64` static-slot LU factorization.
+    ///
+    /// `vals` must have length `>= self.n_slots` and be pre-populated with
+    /// matrix entries via `self.input_map` (with fill slots zeroed).
+    /// `inv_pivots` must have length `>= self.n`. Returns `false` if any
+    /// numerical pivot vanishes (`!is_finite() || abs() < 1e-300`), substituting
+    /// `1.0` so no `NaN`/`Inf` is produced during the sweep.
+    pub fn factor_f64_into(&self, vals: &mut [f64], inv_pivots: &mut [f64]) -> bool {
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= self.n);
+        let mut ok = true;
+        for (g, group) in self.pivot_ops.iter().enumerate() {
+            let piv = vals[self.pivot_slots[g]];
+            let safe = if piv.is_finite() && piv.abs() >= 1e-300 {
+                piv
+            } else {
+                ok = false;
+                1.0
+            };
+            let inv = 1.0 / safe;
+            inv_pivots[g] = inv;
+            for op in &self.ops[group.clone()] {
+                let factor = vals[op.factor_slot] * inv;
+                vals[op.factor_slot] = factor;
+                for (s, d) in op.src_row_slots.clone().zip(op.dst_row_slots.clone()) {
+                    let src = self.src_slots[s];
+                    let dst = self.dst_slots[d];
+                    vals[dst] -= factor * vals[src];
+                }
+            }
+        }
+        ok
+    }
+
+    /// Zero-allocation forward solve `A * x_orig = rhs_orig` reusing an
+    /// existing `f64` LU factorization from [`Self::factor_f64_into`].
+    ///
+    /// `tmp` must have length `>= self.n`.
+    pub fn solve_factored_f64_into(
+        &self,
+        vals: &[f64],
+        inv_pivots: &[f64],
+        rhs_orig: &[f64],
+        x_orig: &mut [f64],
+        tmp: &mut [f64],
+    ) {
+        let n = self.n;
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= n);
+        debug_assert!(rhs_orig.len() >= n);
+        debug_assert!(x_orig.len() >= n);
+        debug_assert!(tmp.len() >= n);
+
+        for k in 0..n {
+            tmp[k] = rhs_orig[self.row_perm[k]];
+        }
+        for op in &self.ops {
+            let factor = vals[op.factor_slot];
+            tmp[op.dst_row] -= factor * tmp[op.pivot_row];
+        }
+        for i in (0..n).rev() {
+            let mut acc = tmp[i];
+            for &(c, slot) in &self.u_rows[i] {
+                acc -= vals[slot] * tmp[c];
+            }
+            tmp[i] = acc * inv_pivots[i];
+        }
+        for (k, &c) in self.col_perm.iter().enumerate() {
+            x_orig[c] = tmp[k];
+        }
+    }
+
+    /// Zero-allocation transpose solve `A^T * out_orig = rhs_orig` reusing an
+    /// existing `f64` LU factorization and CSR `L`-groups from
+    /// [`Self::build_l_groups`].
+    ///
+    /// `tmp` must have length `>= self.n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_transpose_into(
+        &self,
+        vals: &[f64],
+        inv_pivots: &[f64],
+        l_off: &[u32],
+        l_op: &[u32],
+        rhs_orig: &[f64],
+        out_orig: &mut [f64],
+        tmp: &mut [f64],
+    ) {
+        let n = self.n;
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= n);
+        debug_assert!(l_off.len() >= n + 1);
+        debug_assert!(rhs_orig.len() >= n);
+        debug_assert!(out_orig.len() >= n);
+        debug_assert!(tmp.len() >= n);
+
+        for k in 0..n {
+            tmp[k] = rhs_orig[self.col_perm[k]];
+        }
+        // Forward substitution on U^T.
+        for k in 0..n {
+            let z = tmp[k] * inv_pivots[k];
+            tmp[k] = z;
+            for &(c, slot) in &self.u_rows[k] {
+                tmp[c] -= vals[slot] * z;
+            }
+        }
+        // Backward substitution on L^T.
+        for i in (0..n).rev() {
+            let y = tmp[i];
+            let start = l_off[i] as usize;
+            let end = l_off[i + 1] as usize;
+            for &op_idx in &l_op[start..end] {
+                let op = &self.ops[op_idx as usize];
+                tmp[op.pivot_row] -= vals[op.factor_slot] * y;
+            }
+        }
+        for (k, &r) in self.row_perm.iter().enumerate() {
+            out_orig[r] = tmp[k];
+        }
+    }
+
+    /// Zero-allocation in-place complex `[re, im]` static-slot LU factorization
+    /// using Smith's overflow-safe reciprocal.
+    pub fn factor_complex_into(
+        &self,
+        vals: &mut [[f64; 2]],
+        inv_pivots: &mut [[f64; 2]],
+    ) -> bool {
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= self.n);
+        let mut ok = true;
+        for (g, group) in self.pivot_ops.iter().enumerate() {
+            let piv = vals[self.pivot_slots[g]];
+            let (inv, good) = complex_recip_smith(piv);
+            if !good {
+                ok = false;
+            }
+            inv_pivots[g] = inv;
+            for op in &self.ops[group.clone()] {
+                let factor = complex_mul(vals[op.factor_slot], inv);
+                vals[op.factor_slot] = factor;
+                for (s, d) in op.src_row_slots.clone().zip(op.dst_row_slots.clone()) {
+                    let src = self.src_slots[s];
+                    let dst = self.dst_slots[d];
+                    let prod = complex_mul(factor, vals[src]);
+                    vals[dst][0] -= prod[0];
+                    vals[dst][1] -= prod[1];
+                }
+            }
+        }
+        ok
+    }
+
+    /// Zero-allocation complex forward solve `A * x_orig = rhs_orig` reusing
+    /// an existing factorization from [`Self::factor_complex_into`].
+    pub fn solve_factored_complex_into(
+        &self,
+        vals: &[[f64; 2]],
+        inv_pivots: &[[f64; 2]],
+        rhs_orig: &[[f64; 2]],
+        x_orig: &mut [[f64; 2]],
+        tmp: &mut [[f64; 2]],
+    ) {
+        let n = self.n;
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= n);
+        debug_assert!(rhs_orig.len() >= n);
+        debug_assert!(x_orig.len() >= n);
+        debug_assert!(tmp.len() >= n);
+
+        for k in 0..n {
+            tmp[k] = rhs_orig[self.row_perm[k]];
+        }
+        for op in &self.ops {
+            let prod = complex_mul(vals[op.factor_slot], tmp[op.pivot_row]);
+            tmp[op.dst_row][0] -= prod[0];
+            tmp[op.dst_row][1] -= prod[1];
+        }
+        for i in (0..n).rev() {
+            let mut acc = tmp[i];
+            for &(c, slot) in &self.u_rows[i] {
+                let prod = complex_mul(vals[slot], tmp[c]);
+                acc[0] -= prod[0];
+                acc[1] -= prod[1];
+            }
+            tmp[i] = complex_mul(acc, inv_pivots[i]);
+        }
+        for (k, &c) in self.col_perm.iter().enumerate() {
+            x_orig[c] = tmp[k];
+        }
+    }
+
+    /// Zero-allocation unconjugated complex transpose solve
+    /// `A^T * out_orig = rhs_orig` reusing an existing factorization from
+    /// [`Self::factor_complex_into`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_transpose_complex_into(
+        &self,
+        vals: &[[f64; 2]],
+        inv_pivots: &[[f64; 2]],
+        l_off: &[u32],
+        l_op: &[u32],
+        rhs_orig: &[[f64; 2]],
+        out_orig: &mut [[f64; 2]],
+        tmp: &mut [[f64; 2]],
+    ) {
+        let n = self.n;
+        debug_assert!(vals.len() >= self.n_slots);
+        debug_assert!(inv_pivots.len() >= n);
+        debug_assert!(l_off.len() >= n + 1);
+        debug_assert!(rhs_orig.len() >= n);
+        debug_assert!(out_orig.len() >= n);
+        debug_assert!(tmp.len() >= n);
+
+        for k in 0..n {
+            tmp[k] = rhs_orig[self.col_perm[k]];
+        }
+        // Forward substitution on U^T.
+        for k in 0..n {
+            let z = complex_mul(tmp[k], inv_pivots[k]);
+            tmp[k] = z;
+            for &(c, slot) in &self.u_rows[k] {
+                let prod = complex_mul(vals[slot], z);
+                tmp[c][0] -= prod[0];
+                tmp[c][1] -= prod[1];
+            }
+        }
+        // Backward substitution on L^T.
+        for i in (0..n).rev() {
+            let y = tmp[i];
+            let start = l_off[i] as usize;
+            let end = l_off[i + 1] as usize;
+            for &op_idx in &l_op[start..end] {
+                let op = &self.ops[op_idx as usize];
+                let prod = complex_mul(vals[op.factor_slot], y);
+                tmp[op.pivot_row][0] -= prod[0];
+                tmp[op.pivot_row][1] -= prod[1];
+            }
+        }
+        for (k, &r) in self.row_perm.iter().enumerate() {
+            out_orig[r] = tmp[k];
+        }
+    }
+}
+
+#[inline(always)]
+fn complex_mul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
+}
+
+#[inline]
+fn complex_recip_smith(z: [f64; 2]) -> ([f64; 2], bool) {
+    let (ar, ai) = (z[0], z[1]);
+    if !ar.is_finite() || !ai.is_finite() {
+        return ([1.0, 0.0], false);
+    }
+    let abs_r = ar.abs();
+    let abs_i = ai.abs();
+    if abs_r < 1e-300 && abs_i < 1e-300 {
+        return ([1.0, 0.0], false);
+    }
+    if abs_r >= abs_i {
+        let ratio = ai / ar;
+        let denom = ar + ai * ratio;
+        if denom == 0.0 || !denom.is_finite() {
+            return ([1.0, 0.0], false);
+        }
+        ([1.0 / denom, -ratio / denom], true)
+    } else {
+        let ratio = ar / ai;
+        let denom = ar * ratio + ai;
+        if denom == 0.0 || !denom.is_finite() {
+            return ([1.0, 0.0], false);
+        }
+        ([ratio / denom, -1.0 / denom], true)
+    }
 }
 
 /// Compiles a sparse LU plan for a fixed pivot sequence.
@@ -313,3 +630,98 @@ pub fn compile_with_ordering(
 }
 
 use zym_core::sort::ZymSort;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sparse::ordering::markowitz_order;
+
+    #[test]
+    fn f64_and_complex_factor_solve_and_transpose_match_dense() {
+        // Non-symmetric 4x4 sparse matrix requiring row/col permutation (zeros on some diagonals)
+        let n = 4usize;
+        let dense = [
+            [0.0, 2.5, -1.0, 0.0],
+            [3.0, 0.0, 0.5, 4.0],
+            [0.0, -1.5, 0.0, 2.0],
+            [1.0, 0.0, 5.0, -2.5],
+        ];
+        let mut pattern = vec![BTreeSet::new(); n];
+        for (r, row) in dense.iter().enumerate() {
+            for (c, &v) in row.iter().enumerate() {
+                if v != 0.0 {
+                    pattern[r].insert(c);
+                }
+            }
+        }
+        let ord = markowitz_order(&pattern, n);
+        let plan = compile_with_ordering(&pattern, &ord).expect("plan");
+        let (l_off, l_op) = plan.build_l_groups();
+        let (_u_off, _u_col, _u_slot) = plan.build_u_csr();
+
+        let mut vals = vec![0.0; plan.n_slots];
+        for &(r, c, slot) in &plan.input_map {
+            vals[slot] = dense[r][c];
+        }
+        let mut inv = vec![0.0; n];
+        assert!(plan.factor_f64_into(&mut vals, &mut inv));
+
+        let rhs = [1.2, -0.7, 3.4, 2.1];
+        let mut x = vec![0.0; n];
+        let mut tmp = vec![0.0; n];
+        plan.solve_factored_f64_into(&vals, &inv, &rhs, &mut x, &mut tmp);
+        for r in 0..n {
+            let ax: f64 = (0..n).map(|c| dense[r][c] * x[c]).sum();
+            assert!((ax - rhs[r]).abs() < 1e-12, "row {r}: {ax} != {}", rhs[r]);
+        }
+
+        let mut xt = vec![0.0; n];
+        plan.solve_transpose_into(&vals, &inv, &l_off, &l_op, &rhs, &mut xt, &mut tmp);
+        for r in 0..n {
+            let atx: f64 = (0..n).map(|c| dense[c][r] * xt[c]).sum();
+            assert!((atx - rhs[r]).abs() < 1e-12, "t-row {r}: {atx} != {}", rhs[r]);
+        }
+
+        // Complex check
+        let cdense: [[ [f64; 2]; 4 ]; 4] = [
+            [[0.0, 0.0], [2.5, 0.3], [-1.0, 0.4], [0.0, 0.0]],
+            [[3.0, -0.5], [0.0, 0.0], [0.5, 0.2], [4.0, -1.1]],
+            [[0.0, 0.0], [-1.5, 0.7], [0.0, 0.0], [2.0, 0.6]],
+            [[1.0, 0.1], [0.0, 0.0], [5.0, -0.8], [-2.5, 0.9]],
+        ];
+        let mut cvals = vec![[0.0, 0.0]; plan.n_slots];
+        for &(r, c, slot) in &plan.input_map {
+            cvals[slot] = cdense[r][c];
+        }
+        let mut cinv = vec![[0.0, 0.0]; n];
+        assert!(plan.factor_complex_into(&mut cvals, &mut cinv));
+
+        let crhs = [[1.2, -0.3], [-0.7, 0.9], [3.4, 0.2], [2.1, -1.4]];
+        let mut cx = vec![[0.0, 0.0]; n];
+        let mut ctmp = vec![[0.0, 0.0]; n];
+        plan.solve_factored_complex_into(&cvals, &cinv, &crhs, &mut cx, &mut ctmp);
+        for r in 0..n {
+            let mut sum = [0.0, 0.0];
+            for c in 0..n {
+                let p = complex_mul(cdense[r][c], cx[c]);
+                sum[0] += p[0];
+                sum[1] += p[1];
+            }
+            assert!((sum[0] - crhs[r][0]).abs() < 1e-12);
+            assert!((sum[1] - crhs[r][1]).abs() < 1e-12);
+        }
+
+        let mut cxt = vec![[0.0, 0.0]; n];
+        plan.solve_transpose_complex_into(&cvals, &cinv, &l_off, &l_op, &crhs, &mut cxt, &mut ctmp);
+        for r in 0..n {
+            let mut sum = [0.0, 0.0];
+            for c in 0..n {
+                let p = complex_mul(cdense[c][r], cxt[c]);
+                sum[0] += p[0];
+                sum[1] += p[1];
+            }
+            assert!((sum[0] - crhs[r][0]).abs() < 1e-12);
+            assert!((sum[1] - crhs[r][1]).abs() < 1e-12);
+        }
+    }
+}

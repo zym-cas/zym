@@ -1779,6 +1779,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zym-dae"
+version = "0.2.1"
+dependencies = [
+ "criterion",
+ "rayon",
+ "zym-core",
+ "zym-jit",
+ "zym-linalg",
+ "zym-rules",
+]
+
+[[package]]
 name = "zym-factor"
 version = "0.2.1"
 dependencies = [

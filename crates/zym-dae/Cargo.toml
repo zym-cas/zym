@@ -1,0 +1,25 @@
+[package]
+name = "zym-dae"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym DAE engine: domain-agnostic templated & differentiable implicit Index-1 DAE solver"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+zym-core = { path = "../zym-core" }
+zym-linalg = { path = "../zym-linalg" }
+zym-rules = { path = "../zym-rules", default-features = false }
+zym-jit = { path = "../zym-jit", default-features = false }
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "dae_core"
+harness = false
