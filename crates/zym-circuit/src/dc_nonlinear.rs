@@ -6380,6 +6380,10 @@ impl NonlinearDcPlan {
         config: &DcSolveConfig,
         mode: SimdMode,
     ) -> Result<DcBatchResult, CircuitError> {
+        let mut tight = config.clone();
+        tight.rel_tol_v = tight.rel_tol_v.min(1e-10);
+        tight.abs_tol_v = tight.abs_tol_v.min(1e-13);
+        tight.abs_tol_i = tight.abs_tol_i.min(1e-15);
         let n_corners =
             self.infer_adjoint_corners(corners, probe_unknowns.len(), d_loss_d_probes.len())?;
         self.solve_adjoint_batch(
@@ -6390,7 +6394,7 @@ impl NonlinearDcPlan {
             out_probes,
             Some(out_param_grads),
             None,
-            config,
+            &tight,
             mode,
             true,
         )
@@ -6410,6 +6414,10 @@ impl NonlinearDcPlan {
         config: &DcSolveConfig,
         mode: SimdMode,
     ) -> Result<DcBatchResult, CircuitError> {
+        let mut tight = config.clone();
+        tight.rel_tol_v = tight.rel_tol_v.min(1e-10);
+        tight.abs_tol_v = tight.abs_tol_v.min(1e-13);
+        tight.abs_tol_i = tight.abs_tol_i.min(1e-15);
         let n_corners =
             self.infer_adjoint_corners(corners, probe_unknowns.len(), out_probes.len())?;
         self.solve_adjoint_batch(
@@ -6420,7 +6428,7 @@ impl NonlinearDcPlan {
             out_probes,
             None,
             Some(out_sensitivities),
-            config,
+            &tight,
             mode,
             true,
         )

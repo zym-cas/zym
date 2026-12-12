@@ -17,7 +17,7 @@
 //! plan-build time into a single multi-output fused programme.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -581,13 +581,13 @@ impl CoupledDcAcAdjointPlan {
                 Ok(inline) => inline,
                 Err(_) => {
                     let tpl = TemplatedHess::compile(netlist, dc)?;
-                    HessProgram::compile_empty(netlist)?.with_templated(tpl)
+                    HessProgram::compile_with_templated(netlist, dc, tpl)?
                 }
             }
         } else if template_instancing_enabled() && netlist.devices().len() > INLINE_HESS_MAX_DEVICES
         {
             let tpl = TemplatedHess::compile(netlist, dc)?;
-            HessProgram::compile_empty(netlist)?.with_templated(tpl)
+            HessProgram::compile_with_templated(netlist, dc, tpl)?
         } else {
             HessProgram::compile(netlist, dc)?
         };
@@ -1225,6 +1225,11 @@ impl CoupledDcAcAdjointPlan {
                 ));
             }
         }
+        let mut tight_cfg = cfg.clone();
+        tight_cfg.rel_tol_v = tight_cfg.rel_tol_v.min(1e-10);
+        tight_cfg.abs_tol_v = tight_cfg.abs_tol_v.min(1e-13);
+        tight_cfg.abs_tol_i = tight_cfg.abs_tol_i.min(1e-15);
+        let cfg = &tight_cfg;
         let kernel = dc_adaptive_kernel(simd, n_corners);
         let w = kernel.width().max(1);
         let n_blocks = n_corners.div_ceil(w);
@@ -1822,6 +1827,11 @@ impl CoupledDcAcAdjointPlan {
                 ));
             }
         }
+        let mut tight_cfg = cfg.clone();
+        tight_cfg.rel_tol_v = tight_cfg.rel_tol_v.min(1e-10);
+        tight_cfg.abs_tol_v = tight_cfg.abs_tol_v.min(1e-13);
+        tight_cfg.abs_tol_i = tight_cfg.abs_tol_i.min(1e-15);
+        let cfg = &tight_cfg;
         let kernel = dc_adaptive_kernel(simd, n_corners);
         let w = kernel.width().max(1);
         let n_blocks = n_corners.div_ceil(w);
@@ -2223,16 +2233,31 @@ impl HessProgram {
         netlist: &NonlinearNetlist,
         dc: &NonlinearDcPlan,
     ) -> Result<Self, CircuitError> {
+        let empty = HashSet::new();
+        Self::compile_filtered(netlist, dc, &empty, &empty)
+    }
+
+    fn compile_filtered(
+        netlist: &NonlinearNetlist,
+        dc: &NonlinearDcPlan,
+        skip_devices: &HashSet<usize>,
+        skip_charges: &HashSet<usize>,
+    ) -> Result<Self, CircuitError> {
         let arena = netlist.arena();
         let params = netlist.param_symbols();
         let mut outputs: Vec<ExprId> = Vec::new();
         let mut entries: Vec<HessEntry> = Vec::new();
-        let mut device_ports: Vec<Vec<(NodeId, NodeId)>> = Vec::new();
-        let mut charge_ports: Vec<Vec<(NodeId, NodeId)>> = Vec::new();
+        let mut device_ports: Vec<Vec<(NodeId, NodeId)>> =
+            Vec::with_capacity(netlist.devices().len());
+        let mut charge_ports: Vec<Vec<(NodeId, NodeId)>> =
+            Vec::with_capacity(netlist.charges().len());
 
         // ---- nonlinear currents -----------------------------------------
         for (d, device) in netlist.devices().iter().enumerate() {
             device_ports.push(device.ports.clone());
+            if skip_devices.contains(&d) {
+                continue;
+            }
             let pairs: Vec<(SymbolId, ExprId)> = device
                 .ports
                 .iter()
@@ -2292,6 +2317,9 @@ impl HessProgram {
         // ---- nonlinear charges ------------------------------------------
         for (q, charge) in netlist.charges().iter().enumerate() {
             charge_ports.push(charge.ports.clone());
+            if skip_charges.contains(&q) {
+                continue;
+            }
             let pairs: Vec<(SymbolId, ExprId)> = charge
                 .ports
                 .iter()
@@ -2348,6 +2376,18 @@ impl HessProgram {
             }
         }
 
+        if outputs.is_empty() {
+            return Ok(Self {
+                program: AdjointProgram::empty(),
+                n_outs: 0,
+                n_inputs: 0,
+                inputs: Vec::new(),
+                entries,
+                device_ports,
+                charge_ports,
+                templated: None,
+            });
+        }
         // ---- input layout (node unknowns ascending, then parameters) ----
         let mut node_symbols: HashMap<u32, u32> = HashMap::new();
         for node in 0..netlist.net().nodes() {
@@ -2410,54 +2450,46 @@ impl HessProgram {
         self.n_outs
     }
 
-    /// Builds the scatter bookkeeping of a full Hessian programme but with an
-    /// **empty** inline programme.
-    ///
-    /// Used when templating serves the second derivatives: the entry list (and
-    /// therefore `accumulate_hess`) is unchanged, while the compiled programme
-    /// carries only one body per equation shape.
-    pub(crate) fn compile_empty(netlist: &NonlinearNetlist) -> Result<Self, CircuitError> {
-        let mut device_ports: Vec<Vec<(NodeId, NodeId)>> =
-            Vec::with_capacity(netlist.devices().len());
-        for device in netlist.devices() {
-            device_ports.push(device.ports.clone());
-        }
-        let mut charge_ports: Vec<Vec<(NodeId, NodeId)>> =
-            Vec::with_capacity(netlist.charges().len());
-        for charge in netlist.charges() {
-            charge_ports.push(charge.ports.clone());
-        }
-        Ok(Self {
-            program: AdjointProgram::empty(),
-            n_outs: 0,
-            n_inputs: 0,
-            inputs: Vec::new(),
-            entries: Vec::new(),
-            device_ports,
-            charge_ports,
-            templated: None,
-        })
-    }
-
-    /// Attaches the templated programme set and sizes the output space from it.
-    ///
-    /// `entries` must be in exactly the same order as `t.outputs`, because
-    /// `accumulate_hess` walks `entries` and reads output row `e` — that is what
-    /// keeps the existing scatter code valid on the templated path.
-    pub(crate) fn with_templated(mut self, t: Option<TemplatedHess>) -> Self {
-        if let Some(t) = t {
-            self.n_outs = t.outputs.len();
-            self.entries = t
-                .outputs
-                .iter()
-                .map(|o| HessEntry {
-                    target: o.target,
-                    scale: o.scale,
-                })
-                .collect();
-            self.templated = Some(t);
-        }
-        self
+    /// Compiles templated second derivatives alongside any uncovered residual
+    /// nonlinear currents and charges (such as extrinsic junction capacitances
+    /// `cbd`/`cbs` not emitted by per-shape templates).
+    pub(crate) fn compile_with_templated(
+        netlist: &NonlinearNetlist,
+        dc: &NonlinearDcPlan,
+        tpl: Option<TemplatedHess>,
+    ) -> Result<Self, CircuitError> {
+        let Some(t) = tpl else {
+            return Self::compile(netlist, dc);
+        };
+        let covered_devices: HashSet<usize> = t
+            .shape_instances
+            .iter()
+            .flatten()
+            .map(|&d| d as usize)
+            .collect();
+        let covered_charges: HashSet<usize> = netlist
+            .mos_devices()
+            .iter()
+            .filter(|r| covered_devices.contains(&r.device))
+            .flat_map(|r| {
+                [r.gate_charge, r.drain_charge, r.source_charge]
+                    .into_iter()
+                    .flatten()
+            })
+            .collect();
+        let mut res = Self::compile_filtered(netlist, dc, &covered_devices, &covered_charges)?;
+        let n_tpl = t.outputs.len();
+        let n_res = res.n_outs;
+        let mut combined_entries = Vec::with_capacity(n_tpl + n_res);
+        combined_entries.extend(t.outputs.iter().map(|o| HessEntry {
+            target: o.target,
+            scale: o.scale,
+        }));
+        combined_entries.extend(res.entries.drain(..));
+        res.entries = combined_entries;
+        res.n_outs = n_tpl + n_res;
+        res.templated = Some(t);
+        Ok(res)
     }
 
     /// Evaluates the second-derivative programme for `n_corners` corners,
@@ -2483,16 +2515,23 @@ impl HessProgram {
         } else {
             x_star.len() / n_corners
         };
+        let (tpl_outs, res_outs) = match &self.templated {
+            Some(tpl) => (tpl.outputs.len(), self.n_outs - tpl.outputs.len()),
+            None => (0, self.n_outs),
+        };
         if let Some(tpl) = &self.templated {
-            return tpl.eval_block(x_star, params, n_corners, n_params, kernel, out);
+            tpl.eval_block(x_star, params, n_corners, n_params, kernel, out, self.n_outs)?;
+            if res_outs == 0 {
+                return Ok(());
+            }
         }
         HESS_SCRATCH.with(|cell| -> Result<(), CircuitError> {
             let mut scratch = cell.borrow_mut();
             if scratch.vars.len() < self.n_inputs * w {
                 scratch.vars.resize(self.n_inputs * w, 0.0);
             }
-            if scratch.outs.len() < self.n_outs * w {
-                scratch.outs.resize(self.n_outs * w, 0.0);
+            if scratch.outs.len() < res_outs * w {
+                scratch.outs.resize(res_outs * w, 0.0);
             }
             let vars_ptr = scratch.vars.as_ptr();
             let outs_ptr = scratch.outs.as_mut_ptr();
@@ -2501,7 +2540,7 @@ impl HessProgram {
                 scratch.var_ptrs.push(unsafe { vars_ptr.add(i * w) });
             }
             scratch.out_ptrs.clear();
-            for i in 0..self.n_outs {
+            for i in 0..res_outs {
                 scratch.out_ptrs.push(unsafe { outs_ptr.add(i * w) });
             }
             for block in 0..n_blocks {
@@ -2518,8 +2557,8 @@ impl HessProgram {
                 }
                 self.program
                     .run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
-                let dst = block * self.n_outs * w;
-                out[dst..dst + self.n_outs * w].copy_from_slice(&scratch.outs[..self.n_outs * w]);
+                let dst = (block * self.n_outs + tpl_outs) * w;
+                out[dst..dst + res_outs * w].copy_from_slice(&scratch.outs[..res_outs * w]);
             }
             Ok(())
         })?;
@@ -2797,6 +2836,7 @@ impl TemplatedHess {
         n_params: usize,
         kernel: RealKernel,
         out: &mut [f64],
+        row_stride: usize,
     ) -> Result<(), CircuitError> {
         let w = kernel.width().max(1);
         let n_blocks = n_corners.div_ceil(w);
@@ -2870,7 +2910,7 @@ impl TemplatedHess {
                             }
                         }
                         program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, w)?;
-                        let dst_base = block * self.outputs.len() * w;
+                        let dst_base = block * row_stride * w;
                         for (e, o) in self.outputs.iter().enumerate() {
                             if o.shape != shape as u32 || o.inst != inst {
                                 continue;

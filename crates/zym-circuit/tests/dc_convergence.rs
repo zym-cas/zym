@@ -308,6 +308,7 @@ fn full_32t_opamp(vto_shift: f64, kp_scale: f64) -> (NonlinearNetlist, usize, us
         c.cgso = ElemValue::Numeric(if pmos { 2.55e-10 } else { 4.36e-10 });
         c.cgdo = ElemValue::Numeric(if pmos { 6.71e-11 } else { 2.46e-10 });
         c.cbd = ElemValue::Numeric(if pmos { 5.13e-15 } else { 1.88e-15 });
+        c.cbs = ElemValue::Numeric(if pmos { 4.50e-15 } else { 1.65e-15 });
         c.kf = ElemValue::Numeric(if pmos { 2.43e-25 } else { 5.36e-29 });
         c.af = ElemValue::Numeric(if pmos { 1.486 } else { 0.453 });
         c.ef = if pmos { 1.0 } else { 0.8 };
@@ -521,4 +522,73 @@ fn full_32t_opamp_coupled_ac_vjp_matches_fd() {
     let fd = (eval_re_diff(w0 + h) - eval_re_diff(w0 - h)) / (2.0 * h);
     let rel = (grads[0] - fd).abs() / fd.abs().max(1e-30);
     assert!(rel < 1e-6, "ac grad {} vs fd {} (rel {rel:e})", grads[0], fd);
+}
+
+#[test]
+fn full_32t_opamp_coupled_ac_vjp_with_junction_caps_matches_fd() {
+    let (net, _o1, outp, outn) = full_32t_opamp(0.0, 1.0);
+    let outp_id = zym_circuit::NodeId(outp as u32 + 1);
+    let outn_id = zym_circuit::NodeId(outn as u32 + 1);
+    let plan = net
+        .compile_dc_ac_adjoint_plan(&[outp_id, outn_id])
+        .expect("ac adjoint plan");
+    // Exercise default config (must tighten internally) at 50 MHz where cbd/cbs contribute.
+    let cfg = DcSolveConfig::default();
+    let w0 = 250e-6;
+    let omegas = [2.0 * PI * 50.0e6];
+    let mut dc = [0.0f64; 2];
+    let mut ar = [0.0f64; 2];
+    let mut ai = [0.0f64; 2];
+    let mut grads = [0.0f64; 1];
+    let res = plan
+        .solve_dc_ac_vjp_into(
+            &[w0],
+            1,
+            &omegas,
+            &[1.0, -1.0],
+            &[0.5, -0.5],
+            None,
+            &mut dc,
+            &mut ar,
+            &mut ai,
+            &mut grads,
+            &cfg,
+            SimdMode::Auto,
+        )
+        .expect("ac vjp 50MHz");
+    assert_eq!(res.failed, 0, "ac vjp DC failed: {res:?}");
+
+    let eval_obj = |w: f64| -> f64 {
+        let mut d = [0.0f64; 2];
+        let mut r = [0.0f64; 2];
+        let mut i = [0.0f64; 2];
+        let mut g = [0.0f64; 1];
+        let st = plan
+            .solve_dc_ac_vjp_into(
+                &[w],
+                1,
+                &omegas,
+                &[0.0, 0.0],
+                &[0.0, 0.0],
+                None,
+                &mut d,
+                &mut r,
+                &mut i,
+                &mut g,
+                &cfg,
+                SimdMode::Auto,
+            )
+            .expect("fd ac 50MHz");
+        assert_eq!(st.failed, 0);
+        (r[0] - r[1]) + 0.5 * (i[0] - i[1])
+    };
+    let h = 1e-4 * w0;
+    let fd = (eval_obj(w0 + h) - eval_obj(w0 - h)) / (2.0 * h);
+    let rel = (grads[0] - fd).abs() / fd.abs().max(1e-30);
+    assert!(
+        rel < 1e-6,
+        "50MHz junction-cap ac grad {} vs fd {} (rel {rel:e})",
+        grads[0],
+        fd
+    );
 }

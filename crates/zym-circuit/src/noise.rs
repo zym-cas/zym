@@ -655,14 +655,14 @@ impl NoisePlan {
                 Ok(inline) => inline,
                 Err(_) => {
                     let tpl = crate::dc_ac_adjoint::TemplatedHess::compile(netlist, &dc)?;
-                    crate::dc_ac_adjoint::HessProgram::compile_empty(netlist)?.with_templated(tpl)
+                    crate::dc_ac_adjoint::HessProgram::compile_with_templated(netlist, &dc, tpl)?
                 }
             }
         } else if crate::dc_ac_adjoint::template_instancing_enabled()
             && n_dev > INLINE_HESS_MAX_DEVICES
         {
             let tpl = crate::dc_ac_adjoint::TemplatedHess::compile(netlist, &dc)?;
-            crate::dc_ac_adjoint::HessProgram::compile_empty(netlist)?.with_templated(tpl)
+            crate::dc_ac_adjoint::HessProgram::compile_with_templated(netlist, &dc, tpl)?
         } else {
             HessProgram::compile(netlist, &dc)?
         };
