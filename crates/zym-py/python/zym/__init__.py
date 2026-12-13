@@ -14,8 +14,11 @@ from ._zym import *  # noqa: F401,F403
 from ._zym import __version__  # noqa: F401
 from ._zym import _const_from_id  # noqa: F401  (used by Expr.func for constants)
 from ._zym import AssumptionGuard as AssumptionGuard
+from ._zym import AutonomousHbPlan as AutonomousHbPlan
+from ._zym import HbPacPlan as HbPacPlan
 from ._zym import NonlinearDcPlan as NonlinearDcPlan
 from ._zym import NonlinearTransientPlan as NonlinearTransientPlan
+from ._zym import conversion_gain as conversion_gain
 
 
 _ASSUMPTION_BITS = (

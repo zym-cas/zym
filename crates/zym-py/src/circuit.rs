@@ -6,8 +6,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
-    AcPlanConfig, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan,
-    HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NoiseConfig, NoisePlan,
+    AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbSummary,
+    BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan, HbBatchResult,
+    HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan, Netlist, NodeId, NoiseConfig, NoisePlan,
     NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
@@ -1889,6 +1890,131 @@ impl PyNonlinearNetlist {
         let plan = HarmonicBalancePlan::compile(&self.net, &config).map_err(map_error)?;
         Ok(PyHarmonicBalancePlan { plan })
     }
+
+    /// Compiles an HB-PAC periodic small-signal frequency-conversion plan.
+    #[pyo3(signature = (
+        f0,
+        harmonics,
+        probes,
+        input_source=None,
+        input_sideband=0isize,
+        n_samples=None,
+        linear_solver="auto",
+        max_iters=50usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        abs_tol_i=1e-11,
+        max_step_v=2.0,
+        gmin=1e-12,
+        dc_warm_start=true,
+        enable_continuation=true,
+        gmres_tol=1e-9,
+        gmres_max_iters=120usize,
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_hb_pac_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        probes: Vec<usize>,
+        input_source: Option<usize>,
+        input_sideband: isize,
+        n_samples: Option<usize>,
+        linear_solver: &str,
+        max_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        enable_continuation: bool,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyHbPacPlan> {
+        let hb = hb_config(
+            f0,
+            harmonics,
+            n_samples,
+            linear_solver,
+            max_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            dc_warm_start,
+            enable_continuation,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let mut cfg = HbPacConfig::new(f0, harmonics, probes).with_input_sideband(input_sideband);
+        if let Some(src) = input_source {
+            cfg = cfg.with_input_source(src);
+        }
+        cfg.hb = hb;
+        let plan = HbPacPlan::compile(&self.net, &cfg).map_err(map_error)?;
+        Ok(PyHbPacPlan { plan })
+    }
+
+    /// Compiles an autonomous oscillator PSS plan.
+    #[pyo3(signature = (
+        f0_hint,
+        harmonics,
+        phase_unknown=None,
+        t_stop=None,
+        n_steps=4096usize,
+        kick_node=None,
+        kick_v=5e-3,
+        f0_guess=None,
+        x_init=None,
+        max_iters=60usize,
+        abs_tol_i=1e-12,
+        abs_tol_v=1e-11,
+        rel_tol_v=1e-11,
+        min_amplitude=1e-4,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_autonomous_hb_plan(
+        &self,
+        f0_hint: f64,
+        harmonics: usize,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: usize,
+        kick_node: Option<u32>,
+        kick_v: f64,
+        f0_guess: Option<f64>,
+        x_init: Option<Vec<f64>>,
+        max_iters: usize,
+        abs_tol_i: f64,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        min_amplitude: f64,
+    ) -> PyResult<PyAutonomousHbPlan> {
+        let mut cfg = AutonomousHbConfig::new(f0_hint, harmonics)
+            .with_max_iters(max_iters)
+            .with_min_amplitude(min_amplitude);
+        cfg.phase_unknown = phase_unknown;
+        cfg.abs_tol_i = abs_tol_i;
+        cfg.abs_tol_v = abs_tol_v;
+        cfg.rel_tol_v = rel_tol_v;
+        cfg.startup = match (f0_guess, x_init) {
+            (Some(f0_hz), Some(x_init)) => AutoStartup::Guess { f0_hz, x_init },
+            (None, None) => AutoStartup::TransientFft {
+                t_stop,
+                n_steps,
+                kick_node,
+                kick_v,
+            },
+            _ => return Err(value("f0_guess and x_init must both be provided for Guess startup")),
+        };
+        let plan = AutonomousHbPlan::compile(&self.net, &cfg).map_err(map_error)?;
+        Ok(PyAutonomousHbPlan { plan })
+    }
 }
 
 /// A compiled nonlinear DC / PVT plan.
@@ -3552,6 +3678,358 @@ impl PyHarmonicBalancePlan {
     }
 }
 
+/// Compiled Harmonic Balance Periodic AC (HB-PAC) plan + coupled HB→PAC adjoint.
+fn check_disjoint_slices(a: &[f64], b: &[f64]) -> PyResult<()> {
+    buffer_check::check_disjoint(&[f64_byte_range(a)], &[f64_byte_range(b)]).map_err(value)
+}
+
+#[pyclass(name = "HbPacPlan", module = "zym")]
+pub struct PyHbPacPlan {
+    plan: HbPacPlan,
+}
+
+#[pymethods]
+impl PyHbPacPlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn harmonics(&self) -> usize {
+        self.plan.num_harmonics()
+    }
+
+    #[getter]
+    fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[getter]
+    fn num_probes(&self) -> usize {
+        self.plan.probe_count()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.param_names().len()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    /// Zero-copy HB-PAC sweep into caller buffers `(out_re, out_im)`.
+    #[pyo3(signature = (params, freqs_hz, out_re, out_im, input_sideband=None))]
+    fn solve_pac_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+        out_re: &Bound<'_, PyAny>,
+        out_im: &Bound<'_, PyAny>,
+        input_sideband: Option<isize>,
+    ) -> PyResult<()> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let needed = freqs.len() * self.plan.probe_count() * self.plan.spectrum_len();
+        let out_re = output_f64_flat_mut(out_re, needed)?;
+        let out_im = output_f64_flat_mut(out_im, needed)?;
+        check_disjoint_slices(out_re, out_im)?;
+        check_adjoint_aliasing(&[out_re, out_im], &[params.as_ref(), freqs.as_ref()])?;
+        py.detach(|| match input_sideband {
+            Some(sb) => self.plan.solve_pac_with_sideband_into(&params, &freqs, sb, out_re, out_im),
+            None => self.plan.solve_pac_into(&params, &freqs, out_re, out_im),
+        })
+        .map_err(map_error)
+    }
+
+    /// Allocating convenience HB-PAC sweep returning `(re, im)` NumPy arrays.
+    #[pyo3(signature = (params, freqs_hz, input_sideband=None))]
+    fn solve_pac(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+        input_sideband: Option<isize>,
+    ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let needed = freqs.len() * self.plan.probe_count() * self.plan.spectrum_len();
+        let mut re = vec![0.0; needed];
+        let mut im = vec![0.0; needed];
+        py.detach(|| match input_sideband {
+            Some(sb) => self.plan.solve_pac_with_sideband_into(&params, &freqs, sb, &mut re, &mut im),
+            None => self.plan.solve_pac_into(&params, &freqs, &mut re, &mut im),
+        })
+        .map_err(map_error)?;
+        Ok((f64_array(py, &re)?, f64_array(py, &im)?))
+    }
+
+    /// Reciprocal Periodic Transfer Function (PXF) from all unknowns/sidebands into `out_re, out_im`.
+    #[pyo3(signature = (params, freqs_hz, probe_idx, out_sideband, out_re, out_im))]
+    fn solve_pac_pxf_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+        probe_idx: usize,
+        out_sideband: isize,
+        out_re: &Bound<'_, PyAny>,
+        out_im: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let needed = freqs.len() * self.plan.unknowns() * self.plan.spectrum_len();
+        let out_re = output_f64_flat_mut(out_re, needed)?;
+        let out_im = output_f64_flat_mut(out_im, needed)?;
+        check_disjoint_slices(out_re, out_im)?;
+        check_adjoint_aliasing(&[out_re, out_im], &[params.as_ref(), freqs.as_ref()])?;
+        py.detach(|| {
+            self.plan
+                .solve_pac_pxf_into(&params, &freqs, probe_idx, out_sideband, out_re, out_im)
+        })
+        .map_err(map_error)
+    }
+
+    /// Exact coupled HB → HB-PAC total-derivative VJP into `(out_re, out_im, out_grads)`.
+    #[pyo3(signature = (params, freqs_hz, cot_re, cot_im, out_re, out_im, out_grads, input_sideband=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pac_vjp_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+        cot_re: &Bound<'_, PyAny>,
+        cot_im: &Bound<'_, PyAny>,
+        out_re: &Bound<'_, PyAny>,
+        out_im: &Bound<'_, PyAny>,
+        out_grads: &Bound<'_, PyAny>,
+        input_sideband: Option<isize>,
+    ) -> PyResult<()> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let cot_re = input_f64s(cot_re)?;
+        let cot_im = input_f64s(cot_im)?;
+        let needed = freqs.len() * self.plan.probe_count() * self.plan.spectrum_len();
+        let n_params = self.plan.param_names().len();
+        let out_re = output_f64_flat_mut(out_re, needed)?;
+        let out_im = output_f64_flat_mut(out_im, needed)?;
+        let out_grads = output_f64_flat_mut(out_grads, n_params)?;
+        check_disjoint_slices(out_re, out_im)?;
+        check_disjoint_slices(out_re, out_grads)?;
+        check_disjoint_slices(out_im, out_grads)?;
+        check_adjoint_aliasing(
+            &[out_re, out_im, out_grads],
+            &[params.as_ref(), freqs.as_ref(), cot_re.as_ref(), cot_im.as_ref()],
+        )?;
+        py.detach(|| match input_sideband {
+            Some(sb) => self.plan.solve_pac_vjp_with_sideband_into(
+                &params, &freqs, sb, &cot_re, &cot_im, out_re, out_im, out_grads,
+            ),
+            None => self.plan.solve_pac_vjp_into(
+                &params, &freqs, &cot_re, &cot_im, out_re, out_im, out_grads,
+            ),
+        })
+        .map_err(map_error)
+    }
+}
+
+/// Extracts complex sideband `(re, im)` for `(freq_idx, probe_idx, sideband)` from HB-PAC outputs.
+#[pyfunction]
+pub fn conversion_gain(
+    re: &Bound<'_, PyAny>,
+    im: &Bound<'_, PyAny>,
+    n_probes: usize,
+    harmonics: usize,
+    freq_idx: usize,
+    probe_idx: usize,
+    sideband: isize,
+) -> PyResult<(f64, f64)> {
+    let re = input_f64s(re)?;
+    let im = input_f64s(im)?;
+    let [c_re, c_im] =
+        zym_circuit::conversion_gain(&re, &im, n_probes, harmonics, freq_idx, probe_idx, sideband);
+    Ok((c_re, c_im))
+}
+
+fn auto_summary_dict(py: Python<'_>, s: &AutonomousHbSummary) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("f_osc_hz", s.f_osc_hz)?;
+    d.set_item("omega0", s.omega0)?;
+    d.set_item("phase_unknown", s.phase_unknown)?;
+    d.set_item("iterations", s.iterations)?;
+    d.set_item("residual_inf", s.residual_inf)?;
+    d.set_item("converged", s.converged)?;
+    Ok(d.into())
+}
+
+/// Compiled Autonomous Oscillator Periodic Steady-State (PSS) plan + exact frequency/amplitude adjoints.
+#[pyclass(name = "AutonomousHbPlan", module = "zym")]
+pub struct PyAutonomousHbPlan {
+    plan: AutonomousHbPlan,
+}
+
+#[pymethods]
+impl PyAutonomousHbPlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn harmonics(&self) -> usize {
+        self.plan.harmonics()
+    }
+
+    #[getter]
+    fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[getter]
+    fn total_unknowns(&self) -> usize {
+        self.plan.total_unknowns()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.n_params()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    /// Solves the autonomous limit cycle for one parameter vector `params`, returning a result dict.
+    #[pyo3(signature = (params=None))]
+    fn solve_single(&self, py: Python<'_>, params: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let empty = [0.0f64; 0];
+        let params = match params {
+            Some(obj) => input_f64s(obj)?,
+            None => std::borrow::Cow::Borrowed(&empty[..]),
+        };
+        let res = py
+            .detach(|| self.plan.solve_single(&params))
+            .map_err(map_error)?;
+        let d = PyDict::new(py);
+        d.set_item("f_osc_hz", res.f_osc_hz)?;
+        d.set_item("omega0", res.omega0)?;
+        d.set_item("spectrum", f64_array(py, &res.spectrum)?)?;
+        d.set_item("phase_unknown", res.phase_unknown)?;
+        d.set_item("iterations", res.iterations)?;
+        d.set_item("residual_inf", res.residual_inf)?;
+        d.set_item("converged", res.converged)?;
+        Ok(d.into())
+    }
+
+    /// Solves autonomous PSS and computes exact `df_osc/dp` using 1 transpose triangular solve.
+    fn solve_freq_grad_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        out_spectrum: &Bound<'_, PyAny>,
+        out_grad: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let n_hb = self.plan.total_unknowns();
+        let n_p = self.plan.n_params();
+        let out_spectrum = output_f64_flat_mut(out_spectrum, n_hb)?;
+        let out_grad = output_f64_flat_mut(out_grad, n_p)?;
+        check_disjoint_slices(out_spectrum, out_grad)?;
+        check_adjoint_aliasing(&[out_spectrum, out_grad], &[params.as_ref()])?;
+        let summary = py
+            .detach(|| self.plan.solve_freq_grad_into(&params, out_spectrum, out_grad))
+            .map_err(map_error)?;
+        auto_summary_dict(py, &summary)
+    }
+
+    /// Solves autonomous PSS and computes exact total VJP wrt `(x_bar, f_osc_bar)`.
+    fn solve_vjp_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        x_bar: &Bound<'_, PyAny>,
+        f_osc_bar: f64,
+        out_spectrum: &Bound<'_, PyAny>,
+        out_grad: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let x_bar = input_f64s(x_bar)?;
+        let n_hb = self.plan.total_unknowns();
+        let n_p = self.plan.n_params();
+        let out_spectrum = output_f64_flat_mut(out_spectrum, n_hb)?;
+        let out_grad = output_f64_flat_mut(out_grad, n_p)?;
+        check_disjoint_slices(out_spectrum, out_grad)?;
+        check_adjoint_aliasing(&[out_spectrum, out_grad], &[params.as_ref(), x_bar.as_ref()])?;
+        let summary = py
+            .detach(|| {
+                self.plan
+                    .solve_vjp_into(&params, &x_bar, f_osc_bar, out_spectrum, out_grad)
+            })
+            .map_err(map_error)?;
+        auto_summary_dict(py, &summary)
+    }
+
+    /// Sequential warm-started tuning sweep returning number of converged corners.
+    #[pyo3(signature = (corners, n_corners, out_f_osc_hz, out_spectra=None))]
+    fn solve_sweep_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out_f_osc_hz: &Bound<'_, PyAny>,
+        out_spectra: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let corners = input_f64s(corners)?;
+        let out_f = output_f64_flat_mut(out_f_osc_hz, n_corners)?;
+        match out_spectra {
+            Some(sp_obj) => {
+                let out_sp = output_f64_flat_mut(sp_obj, n_corners * self.plan.total_unknowns())?;
+                check_disjoint_slices(out_f, out_sp)?;
+                check_adjoint_aliasing(&[out_f, out_sp], &[corners.as_ref()])?;
+                py.detach(|| {
+                    self.plan
+                        .solve_sweep_into(&corners, n_corners, out_f, Some(out_sp), None)
+                })
+                .map_err(map_error)
+            }
+            None => {
+                check_adjoint_aliasing(&[out_f], &[corners.as_ref()])?;
+                py.detach(|| {
+                    self.plan
+                        .solve_sweep_into(&corners, n_corners, out_f, None, None)
+                })
+                .map_err(map_error)
+            }
+        }
+    }
+
+    /// Sequential warm-started sweep returning both `out_f_osc_hz` and `out_grads`.
+    fn solve_sweep_freq_grad_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out_f_osc_hz: &Bound<'_, PyAny>,
+        out_grads: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let corners = input_f64s(corners)?;
+        let n_p = self.plan.n_params();
+        let out_f = output_f64_flat_mut(out_f_osc_hz, n_corners)?;
+        let out_g = output_f64_flat_mut(out_grads, n_corners * n_p)?;
+        check_disjoint_slices(out_f, out_g)?;
+        check_adjoint_aliasing(&[out_f, out_g], &[corners.as_ref()])?;
+        py.detach(|| {
+            self.plan
+                .solve_sweep_freq_grad_into(&corners, n_corners, out_f, out_g)
+        })
+        .map_err(map_error)
+    }
+}
+
 // ----------------------------------------------------------------------
 // SPICE frontend
 // ----------------------------------------------------------------------
@@ -4121,6 +4599,43 @@ impl PySpiceCircuit {
                     uic,
                 } => list.append(("tran", *t_step, *t_stop, *t_start, *uic))?,
                 SpiceAnalysis::Hb { f0, harmonics } => list.append(("hb", *f0, *harmonics))?,
+                SpiceAnalysis::HbPac {
+                    f0,
+                    harmonics,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                    input_source,
+                    input_sideband,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    list.append((
+                        "hbpac",
+                        *f0,
+                        *harmonics,
+                        kind,
+                        *n_points,
+                        *f_start,
+                        *f_stop,
+                        *input_source,
+                        *input_sideband,
+                    ))?
+                }
+                SpiceAnalysis::Pss {
+                    f0_hint,
+                    harmonics,
+                    phase_node,
+                } => list.append((
+                    "pss",
+                    *f0_hint,
+                    *harmonics,
+                    phase_node.map(|n| n.0),
+                ))?,
                 SpiceAnalysis::Noise {
                     out_p,
                     out_n,
@@ -4342,6 +4857,122 @@ impl PySpiceCircuit {
         let plan =
             zym_circuit::NonlinearTransientPlan::compile(self.net()?, config).map_err(map_error)?;
         Ok(PyNonlinearTransientPlan { plan })
+    }
+
+    /// Compiles an HB-PAC periodic small-signal frequency-conversion plan from the deck.
+    #[pyo3(signature = (
+        probes,
+        f0=None,
+        harmonics=None,
+        input_source=None,
+        input_sideband=None,
+        linear_solver="auto",
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_hb_pac_plan(
+        &mut self,
+        probes: Vec<usize>,
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        input_source: Option<usize>,
+        input_sideband: Option<isize>,
+        linear_solver: &str,
+        mode: &str,
+    ) -> PyResult<PyHbPacPlan> {
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::HbPac {
+                f0,
+                harmonics,
+                input_source,
+                input_sideband,
+                ..
+            } => Some((*f0, *harmonics, *input_source, *input_sideband)),
+            _ => None,
+        });
+        let (f0_val, harm_val, src_def, sb_def) = match (f0, harmonics, deck) {
+            (Some(f0), Some(h), _) => (f0, h, None, 0),
+            (None, None, Some(d)) => d,
+            (Some(f0), None, Some(d)) => (f0, d.1, d.2, d.3),
+            (None, Some(h), Some(d)) => (d.0, h, d.2, d.3),
+            _ => return Err(value("compile_hb_pac_plan needs f0 and harmonics or `.hbpac` directive")),
+        };
+        let hb = hb_config(
+            f0_val,
+            harm_val,
+            None,
+            linear_solver,
+            50,
+            1e-9,
+            1e-6,
+            1e-11,
+            2.0,
+            1e-12,
+            true,
+            true,
+            1e-9,
+            120,
+            mode,
+        )?;
+        let mut cfg = HbPacConfig::new(f0_val, harm_val, probes)
+            .with_input_sideband(input_sideband.unwrap_or(sb_def));
+        if let Some(src) = input_source.or(src_def) {
+            cfg = cfg.with_input_source(src);
+        }
+        cfg.hb = hb;
+        let plan = HbPacPlan::compile(self.net()?, &cfg).map_err(map_error)?;
+        Ok(PyHbPacPlan { plan })
+    }
+
+    /// Compiles an Autonomous Oscillator PSS plan from the deck.
+    #[pyo3(signature = (
+        f0_hint=None,
+        harmonics=None,
+        phase_unknown=None,
+        t_stop=None,
+        n_steps=4096usize,
+        kick_node=None,
+        kick_v=5e-3,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_autonomous_hb_plan(
+        &mut self,
+        f0_hint: Option<f64>,
+        harmonics: Option<usize>,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: usize,
+        kick_node: Option<u32>,
+        kick_v: f64,
+    ) -> PyResult<PyAutonomousHbPlan> {
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Pss {
+                f0_hint,
+                harmonics,
+                phase_node,
+            } => Some((*f0_hint, *harmonics, *phase_node)),
+            _ => None,
+        });
+        let deck_net = self.net()?;
+        let (f0_val, harm_val, phase_node_def) = match (f0_hint, harmonics, deck) {
+            (Some(f), Some(h), _) => (f, h, None),
+            (None, None, Some(d)) => d,
+            (Some(f), None, Some(d)) => (f, d.1, d.2),
+            (None, Some(h), Some(d)) => (d.0, h, d.2),
+            _ => return Err(value("compile_autonomous_hb_plan needs f0_hint and harmonics or `.pss` directive")),
+        };
+        let pu_def = phase_node_def
+            .and_then(|nid| deck_net.net().node_unknown(nid).map(|u| u as u32));
+        let mut cfg = AutonomousHbConfig::new(f0_val, harm_val);
+        cfg.phase_unknown = phase_unknown.or(pu_def);
+        cfg.startup = AutoStartup::TransientFft {
+            t_stop,
+            n_steps,
+            kick_node,
+            kick_v,
+        };
+        let plan = AutonomousHbPlan::compile(deck_net, &cfg).map_err(map_error)?;
+        Ok(PyAutonomousHbPlan { plan })
     }
 }
 

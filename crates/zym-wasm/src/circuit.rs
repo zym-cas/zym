@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
-    AcPlanConfig, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue,
-    HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, Netlist, NodeId, NoiseConfig,
-    NoisePlan, NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan,
-    SymbolicSolveConfig,
+    AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, BodeLossKind,
+    CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue, HarmonicBalancePlan, HbBatchResult, HbConfig,
+    HbLinearSolver, HbPacConfig, HbPacPlan, Netlist, NodeId, NoiseConfig, NoisePlan,
+    NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1987,6 +1987,54 @@ impl ZymNonlinearNetlist {
             HarmonicBalancePlan::compile(&self.net, &config).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymHarmonicBalancePlan { plan })
     }
+
+    /// Compiles an HB-PAC periodic small-signal frequency-conversion plan.
+    #[wasm_bindgen(js_name = compileHbPacPlan)]
+    pub fn compile_hb_pac_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        probes: &[u32],
+        input_source: Option<usize>,
+        input_sideband: Option<isize>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHbPacPlan> {
+        let hb = hb_config(f0, harmonics, &options)?;
+        let probe_vec: Vec<usize> = probes.iter().map(|&p| p as usize).collect();
+        let mut cfg = HbPacConfig::new(f0, harmonics, probe_vec)
+            .with_input_sideband(input_sideband.unwrap_or(0));
+        if let Some(src) = input_source {
+            cfg = cfg.with_input_source(src);
+        }
+        cfg.hb = hb;
+        let plan = HbPacPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHbPacPlan { plan })
+    }
+
+    /// Compiles an Autonomous Oscillator PSS plan.
+    #[wasm_bindgen(js_name = compileAutonomousHbPlan)]
+    pub fn compile_autonomous_hb_plan(
+        &self,
+        f0_hint: f64,
+        harmonics: usize,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: Option<usize>,
+        kick_node: Option<u32>,
+        kick_v: Option<f64>,
+    ) -> Result<ZymAutonomousHbPlan> {
+        let mut cfg = AutonomousHbConfig::new(f0_hint, harmonics);
+        cfg.phase_unknown = phase_unknown;
+        cfg.startup = AutoStartup::TransientFft {
+            t_stop,
+            n_steps: n_steps.unwrap_or(4096),
+            kick_node,
+            kick_v: kick_v.unwrap_or(5.0e-3),
+        };
+        let plan =
+            AutonomousHbPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymAutonomousHbPlan { plan })
+    }
 }
 
 /// A compiled nonlinear transient plan.
@@ -2948,6 +2996,187 @@ macro_rules! hb_plan_api {
 hb_plan_api!(ZymHbPlan);
 hb_plan_api!(ZymHarmonicBalancePlan);
 
+fn js_set_prop(obj: &js_sys::Object, key: &str, value: &JsValue) -> Result<()> {
+    js_sys::Reflect::set(obj, &JsValue::from_str(key), value)
+        .map_err(|_| invalid(format!("cannot set property '{key}'")))?;
+    Ok(())
+}
+
+/// Compiled Harmonic Balance Periodic AC (HB-PAC) plan.
+#[wasm_bindgen]
+pub struct ZymHbPacPlan {
+    plan: HbPacPlan,
+}
+
+#[wasm_bindgen]
+impl ZymHbPacPlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn harmonics(&self) -> usize {
+        self.plan.num_harmonics()
+    }
+
+    #[wasm_bindgen(getter, js_name = spectrumLen)]
+    pub fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[wasm_bindgen(getter, js_name = numProbes)]
+    pub fn num_probes(&self) -> usize {
+        self.plan.probe_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.param_names().len()
+    }
+
+    #[wasm_bindgen(getter, js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(js_name = solvePac)]
+    pub fn solve_pac(
+        &self,
+        params: &[f64],
+        freqs_hz: &[f64],
+        input_sideband: Option<isize>,
+    ) -> Result<JsValue> {
+        let len = freqs_hz.len() * self.plan.probe_count() * self.plan.spectrum_len();
+        let mut re = vec![0.0; len];
+        let mut im = vec![0.0; len];
+        match input_sideband {
+            Some(sb) => self
+                .plan
+                .solve_pac_with_sideband_into(params, freqs_hz, sb, &mut re, &mut im),
+            None => self.plan.solve_pac_into(params, freqs_hz, &mut re, &mut im),
+        }
+        .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "re", &f64_array(&re).into())?;
+        js_set_prop(&obj, "im", &f64_array(&im).into())?;
+        Ok(obj.into())
+    }
+
+    #[wasm_bindgen(js_name = solvePacVjp)]
+    pub fn solve_pac_vjp(
+        &self,
+        params: &[f64],
+        freqs_hz: &[f64],
+        cot_re: &[f64],
+        cot_im: &[f64],
+        input_sideband: Option<isize>,
+    ) -> Result<JsValue> {
+        let len = freqs_hz.len() * self.plan.probe_count() * self.plan.spectrum_len();
+        let mut re = vec![0.0; len];
+        let mut im = vec![0.0; len];
+        let mut grads = vec![0.0; self.plan.param_names().len()];
+        match input_sideband {
+            Some(sb) => self.plan.solve_pac_vjp_with_sideband_into(
+                params, freqs_hz, sb, cot_re, cot_im, &mut re, &mut im, &mut grads,
+            ),
+            None => self.plan.solve_pac_vjp_into(
+                params, freqs_hz, cot_re, cot_im, &mut re, &mut im, &mut grads,
+            ),
+        }
+        .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "re", &f64_array(&re).into())?;
+        js_set_prop(&obj, "im", &f64_array(&im).into())?;
+        js_set_prop(&obj, "grads", &f64_array(&grads).into())?;
+        Ok(obj.into())
+    }
+}
+
+/// Compiled Autonomous Oscillator Periodic Steady-State (PSS) plan.
+#[wasm_bindgen]
+pub struct ZymAutonomousHbPlan {
+    plan: AutonomousHbPlan,
+}
+
+#[wasm_bindgen]
+impl ZymAutonomousHbPlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn harmonics(&self) -> usize {
+        self.plan.harmonics()
+    }
+
+    #[wasm_bindgen(getter, js_name = spectrumLen)]
+    pub fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[wasm_bindgen(getter, js_name = totalUnknowns)]
+    pub fn total_unknowns(&self) -> usize {
+        self.plan.total_unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.n_params()
+    }
+
+    #[wasm_bindgen(getter, js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(js_name = solveSingle)]
+    pub fn solve_single(&self, params: &[f64]) -> Result<JsValue> {
+        let res = self
+            .plan
+            .solve_single(params)
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "fOscHz", &JsValue::from_f64(res.f_osc_hz))?;
+        js_set_prop(&obj, "omega0", &JsValue::from_f64(res.omega0))?;
+        js_set_prop(&obj, "spectrum", &f64_array(&res.spectrum).into())?;
+        js_set_prop(&obj, "phaseUnknown", &JsValue::from_f64(res.phase_unknown as f64))?;
+        js_set_prop(&obj, "iterations", &JsValue::from_f64(res.iterations as f64))?;
+        js_set_prop(&obj, "residualInf", &JsValue::from_f64(res.residual_inf))?;
+        js_set_prop(&obj, "converged", &JsValue::from_bool(res.converged))?;
+        Ok(obj.into())
+    }
+
+    #[wasm_bindgen(js_name = solveFreqGrad)]
+    pub fn solve_freq_grad(&self, params: &[f64]) -> Result<JsValue> {
+        let mut spectrum = vec![0.0; self.plan.total_unknowns()];
+        let mut grads = vec![0.0; self.plan.n_params()];
+        let s = self
+            .plan
+            .solve_freq_grad_into(params, &mut spectrum, &mut grads)
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "fOscHz", &JsValue::from_f64(s.f_osc_hz))?;
+        js_set_prop(&obj, "omega0", &JsValue::from_f64(s.omega0))?;
+        js_set_prop(&obj, "spectrum", &f64_array(&spectrum).into())?;
+        js_set_prop(&obj, "grads", &f64_array(&grads).into())?;
+        js_set_prop(&obj, "phaseUnknown", &JsValue::from_f64(s.phase_unknown as f64))?;
+        js_set_prop(&obj, "iterations", &JsValue::from_f64(s.iterations as f64))?;
+        js_set_prop(&obj, "residualInf", &JsValue::from_f64(s.residual_inf))?;
+        js_set_prop(&obj, "converged", &JsValue::from_bool(s.converged))?;
+        Ok(obj.into())
+    }
+}
+
 // ----------------------------------------------------------------------
 // SPICE frontend
 // ----------------------------------------------------------------------
@@ -3112,6 +3341,41 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*f0));
                     entry.push(&JsValue::from_f64(*harmonics as f64));
                 }
+                SpiceAnalysis::HbPac {
+                    f0,
+                    harmonics,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                    input_source,
+                    input_sideband,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    entry.push(&JsValue::from_str("hbpac"));
+                    entry.push(&JsValue::from_f64(*f0));
+                    entry.push(&JsValue::from_f64(*harmonics as f64));
+                    entry.push(&JsValue::from_str(kind));
+                    entry.push(&JsValue::from_f64(*n_points as f64));
+                    entry.push(&JsValue::from_f64(*f_start));
+                    entry.push(&JsValue::from_f64(*f_stop));
+                    entry.push(&input_source.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
+                    entry.push(&JsValue::from_f64(*input_sideband as f64));
+                }
+                SpiceAnalysis::Pss {
+                    f0_hint,
+                    harmonics,
+                    phase_node,
+                } => {
+                    entry.push(&JsValue::from_str("pss"));
+                    entry.push(&JsValue::from_f64(*f0_hint));
+                    entry.push(&JsValue::from_f64(*harmonics as f64));
+                    entry.push(&phase_node.map_or(JsValue::NULL, |n| JsValue::from_f64(n.0 as f64)));
+                }
                 SpiceAnalysis::Noise {
                     out_p,
                     out_n,
@@ -3230,6 +3494,100 @@ impl ZymSpiceCircuit {
         let plan =
             HarmonicBalancePlan::compile(net, &config).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymHarmonicBalancePlan { plan })
+    }
+
+    #[wasm_bindgen(js_name = compileHbPacPlan)]
+    pub fn compile_hb_pac_plan(
+        &self,
+        probes: &[u32],
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        input_source: Option<usize>,
+        input_sideband: Option<isize>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHbPacPlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::HbPac {
+                f0,
+                harmonics,
+                input_source,
+                input_sideband,
+                ..
+            } => Some((*f0, *harmonics, *input_source, *input_sideband)),
+            _ => None,
+        });
+        let (f0_val, harm_val, src_def, sb_def) = match (f0, harmonics, deck) {
+            (Some(f0), Some(h), _) => (f0, h, None, 0),
+            (None, None, Some(d)) => d,
+            (Some(f0), None, Some(d)) => (f0, d.1, d.2, d.3),
+            (None, Some(h), Some(d)) => (d.0, h, d.2, d.3),
+            _ => {
+                return Err(invalid(
+                    "compileHbPacPlan needs f0 and harmonics or a `.hbpac` directive",
+                ))
+            }
+        };
+        let hb = hb_config(f0_val, harm_val, &options)?;
+        let probe_vec: Vec<usize> = probes.iter().map(|&p| p as usize).collect();
+        let mut cfg = HbPacConfig::new(f0_val, harm_val, probe_vec)
+            .with_input_sideband(input_sideband.unwrap_or(sb_def));
+        if let Some(src) = input_source.or(src_def) {
+            cfg = cfg.with_input_source(src);
+        }
+        cfg.hb = hb;
+        let plan = HbPacPlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHbPacPlan { plan })
+    }
+
+    #[wasm_bindgen(js_name = compileAutonomousHbPlan)]
+    pub fn compile_autonomous_hb_plan(
+        &self,
+        f0_hint: Option<f64>,
+        harmonics: Option<usize>,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: Option<usize>,
+        kick_node: Option<u32>,
+        kick_v: Option<f64>,
+    ) -> Result<ZymAutonomousHbPlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Pss {
+                f0_hint,
+                harmonics,
+                phase_node,
+            } => {
+                let pu = phase_node.and_then(|nid| net.net().node_unknown(nid).map(|u| u as u32));
+                Some((*f0_hint, *harmonics, pu))
+            }
+            _ => None,
+        });
+        let (f0_val, harm_val, pu_def) = match (f0_hint, harmonics, deck) {
+            (Some(f), Some(h), _) => (f, h, None),
+            (None, None, Some(d)) => d,
+            (Some(f), None, Some(d)) => (f, d.1, d.2),
+            (None, Some(h), Some(d)) => (d.0, h, d.2),
+            _ => {
+                return Err(invalid(
+                    "compileAutonomousHbPlan needs f0Hint and harmonics or a `.pss` directive",
+                ))
+            }
+        };
+        let mut cfg = AutonomousHbConfig::new(f0_val, harm_val);
+        cfg.phase_unknown = phase_unknown.or(pu_def);
+        cfg.startup = AutoStartup::TransientFft {
+            t_stop,
+            n_steps: n_steps.unwrap_or(4096),
+            kick_node,
+            kick_v: kick_v.unwrap_or(5.0e-3),
+        };
+        let plan = AutonomousHbPlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymAutonomousHbPlan { plan })
     }
 }
 

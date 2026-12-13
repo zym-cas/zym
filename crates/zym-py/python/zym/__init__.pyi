@@ -885,6 +885,44 @@ class NonlinearNetlist:
         gmres_max_iters: int = ...,
         mode: str = ...,
     ) -> HarmonicBalancePlan: ...
+    def compile_hb_pac_plan(
+        self,
+        f0: float,
+        harmonics: int,
+        probes: list[int],
+        input_source: Optional[int] = ...,
+        input_sideband: int = ...,
+        n_samples: Optional[int] = ...,
+        linear_solver: str = ...,
+        max_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        abs_tol_i: float = ...,
+        max_step_v: float = ...,
+        gmin: float = ...,
+        dc_warm_start: bool = ...,
+        enable_continuation: bool = ...,
+        gmres_tol: float = ...,
+        gmres_max_iters: int = ...,
+        mode: str = ...,
+    ) -> HbPacPlan: ...
+    def compile_autonomous_hb_plan(
+        self,
+        f0_hint: float,
+        harmonics: int,
+        phase_unknown: Optional[int] = ...,
+        t_stop: Optional[float] = ...,
+        n_steps: int = ...,
+        kick_node: Optional[int] = ...,
+        kick_v: float = ...,
+        f0_guess: Optional[float] = ...,
+        x_init: Optional[list[float]] = ...,
+        max_iters: int = ...,
+        abs_tol_i: float = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        min_amplitude: float = ...,
+    ) -> AutonomousHbPlan: ...
     def compile_transient_plan(
         self,
         method: str = ...,
@@ -988,7 +1026,26 @@ class SpiceCircuit:
     def compile_transient_plan(
         self, method: str = ..., ic: str = ..., max_newton_iters: int = ...
     ) -> NonlinearTransientPlan: ...
-
+    def compile_hb_pac_plan(
+        self,
+        probes: list[int],
+        f0: Optional[float] = ...,
+        harmonics: Optional[int] = ...,
+        input_source: Optional[int] = ...,
+        input_sideband: Optional[int] = ...,
+        linear_solver: str = ...,
+        mode: str = ...,
+    ) -> HbPacPlan: ...
+    def compile_autonomous_hb_plan(
+        self,
+        f0_hint: Optional[float] = ...,
+        harmonics: Optional[int] = ...,
+        phase_unknown: Optional[int] = ...,
+        t_stop: Optional[float] = ...,
+        n_steps: int = ...,
+        kick_node: Optional[int] = ...,
+        kick_v: float = ...,
+    ) -> AutonomousHbPlan: ...
 
 def parse_spice(
     text: str,
@@ -1399,6 +1456,111 @@ class HarmonicBalancePlan:
     def reconstruct_waveform(self, spectrum: Any, probe: int) -> Any: ...
     def residual_into(self, spectrum: Any, params: Any, out: Any) -> None: ...
     def residual_inf_norm(self, spectrum: Any, params: Any) -> float: ...
+
+
+class HbPacPlan:
+    """Compiled Harmonic Balance Periodic AC (HB-PAC) plan + coupled HB→PAC adjoint."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def harmonics(self) -> int: ...
+    @property
+    def spectrum_len(self) -> int: ...
+    @property
+    def num_probes(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    def solve_pac_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        out_re: Any,
+        out_im: Any,
+        input_sideband: Optional[int] = ...,
+    ) -> None: ...
+    def solve_pac(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        input_sideband: Optional[int] = ...,
+    ) -> tuple[Any, Any]: ...
+    def solve_pac_pxf_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        probe_idx: int,
+        out_sideband: int,
+        out_re: Any,
+        out_im: Any,
+    ) -> None: ...
+    def solve_pac_vjp_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        cot_re: Any,
+        cot_im: Any,
+        out_re: Any,
+        out_im: Any,
+        out_grads: Any,
+        input_sideband: Optional[int] = ...,
+    ) -> None: ...
+
+
+def conversion_gain(
+    re: Any,
+    im: Any,
+    n_probes: int,
+    harmonics: int,
+    freq_idx: int,
+    probe_idx: int,
+    sideband: int,
+) -> tuple[float, float]: ...
+
+
+class AutonomousHbPlan:
+    """Compiled Autonomous Oscillator PSS plan + exact frequency/amplitude adjoints."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def harmonics(self) -> int: ...
+    @property
+    def spectrum_len(self) -> int: ...
+    @property
+    def total_unknowns(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    def solve_single(self, params: Any = ...) -> dict[str, Any]: ...
+    def solve_freq_grad_into(
+        self, params: Any, out_spectrum: Any, out_grad: Any
+    ) -> dict[str, Any]: ...
+    def solve_vjp_into(
+        self,
+        params: Any,
+        x_bar: Any,
+        f_osc_bar: float,
+        out_spectrum: Any,
+        out_grad: Any,
+    ) -> dict[str, Any]: ...
+    def solve_sweep_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        out_f_osc_hz: Any,
+        out_spectra: Any = ...,
+    ) -> int: ...
+    def solve_sweep_freq_grad_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        out_f_osc_hz: Any,
+        out_grads: Any,
+    ) -> int: ...
 
 
 class NoisePlan:

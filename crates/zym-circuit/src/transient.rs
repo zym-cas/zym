@@ -4945,6 +4945,73 @@ impl NonlinearTransientPlan {
         Ok((out, stats))
     }
 
+    /// Single-corner fixed-step solve starting from an explicit state vector `ic_vec`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_fixed_step_explicit(
+        &self,
+        params: &[f64],
+        ic_vec: &[f64],
+        t_stop: f64,
+        n_steps: usize,
+        probe_unknowns: &[usize],
+    ) -> Result<(Vec<f64>, TransientBatchResult), CircuitError> {
+        if params.len() < self.n_params {
+            return Err(CircuitError::Shape(format!(
+                "expected {} parameter values, got {}",
+                self.n_params,
+                params.len()
+            )));
+        }
+        if ic_vec.len() != self.n {
+            return Err(CircuitError::Shape(format!(
+                "explicit IC needs {} values, got {}",
+                self.n,
+                ic_vec.len()
+            )));
+        }
+        if !(t_stop.is_finite() && t_stop > 0.0) || n_steps == 0 {
+            return Err(CircuitError::Shape(
+                "transient stop time and step count must be positive".into(),
+            ));
+        }
+        let stride = n_steps + 1;
+        let mut out = vec![0.0f64; probe_unknowns.len() * stride];
+        let stats = BlockOut::new();
+        let scales = [CornerScale::default(); 8];
+        self.run_fixed_block(
+            RealKernel::Scalar,
+            1,
+            &params[..self.n_params],
+            1,
+            &scales,
+            0,
+            FixedIc::ExplicitCommon(ic_vec),
+            t_stop / n_steps as f64,
+            n_steps,
+            probe_unknowns,
+            &mut out,
+            &stats,
+        )?;
+        let converged = stats.converged.load(Ordering::Relaxed);
+        let failed = stats.failed.load(Ordering::Relaxed);
+        let total = stats.total_iters.load(Ordering::Relaxed);
+        Ok((
+            out,
+            TransientBatchResult {
+                corners: 1,
+                steps: n_steps,
+                blocks: 1,
+                converged,
+                failed,
+                fallback_steps: stats.fallback_steps.load(Ordering::Relaxed),
+                nan_count: stats.nan_count.load(Ordering::Relaxed),
+                total_newton_iters: total,
+                avg_newton_iters: total as f64 / n_steps.max(1) as f64,
+                max_residual: f64::from_bits(stats.max_residual_bits.load(Ordering::Relaxed)),
+            },
+        ))
+    }
+
     /// Exact discrete-adjoint VJP for a fixed-step transient batch.
     ///
     /// `d_loss_d_probes` and `out_probes` use the same layout as

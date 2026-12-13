@@ -123,6 +123,11 @@ name = "syntax"
 path = "benches/syntax.rs"
 harness = false
 
+[[bench]]
+name = "c13_pac_pss"
+path = "benches/c13_pac_pss.rs"
+harness = false
+
 [workspace.package]
 version = "0.2.1"
 edition = "2021"

@@ -1336,6 +1336,116 @@ def suite7() -> None:
     CHECKS.append(Check("S7", name, "tran v(out) L2", "rel", l2, l2, 5e-2, 5e-2))
 
 
+def _measure_osc_freq_ng(scale: np.ndarray, trace: np.ndarray) -> float:
+    n = len(scale)
+    tail = trace[n * 3 // 5 :]
+    mid = 0.5 * (float(np.min(tail)) + float(np.max(tail)))
+    crossings = []
+    start = n // 2
+    for i in range(start, n - 1):
+        v0 = trace[i] - mid
+        v1 = trace[i + 1] - mid
+        if v0 <= 0.0 < v1:
+            frac = -v0 / (v1 - v0)
+            crossings.append(float(scale[i] + frac * (scale[i + 1] - scale[i])))
+    assert len(crossings) >= 4, f"too few crossings ({len(crossings)})"
+    # Average over the last few periods for clean sub-ps frequency precision.
+    m = min(6, len(crossings) - 1)
+    return m / (crossings[-1] - crossings[-1 - m])
+
+
+def suite8() -> None:
+    import zym
+    # -- 8.1 Diode switching mixer HB-PAC vs ngspice two-tone transient FFT --
+    name = "s8_diode_mixer.cir"
+    text = deck_text(name)
+    ngt = ngspice_run(
+        name, text, ["v(if_out)"], ("tran", 1e-9, 10e-6, 0.0),
+        interp=True, override={"tmax": 2e-10},
+    )
+    sc = ngt["scale"]
+    vo = ngt["v(if_out)"]
+    # Resample the last full 1 us IF period [9 us, 10 us) onto 1000 points.
+    t_grid = np.linspace(9.0e-6, 10.0e-6, 1000, endpoint=False)
+    v_per = np.interp(t_grid, sc, vo)
+    spec_ng = np.fft.rfft(v_per) * (2.0 / len(v_per))
+    # f_IF = 1 MHz -> bin 1; upconverted f_LO + f_RF = 21 MHz -> bin 21
+    ng_down = abs(spec_ng[1]) / 1e-3
+    ng_up = abs(spec_ng[21]) / 1e-3
+
+    pac_deck = text.replace(
+        "Vrf rf 0 dc 0 sin(0 1m 11meg)", "Vrf rf 0 0"
+    ).replace(
+        ".tran 1n 10u 0 1n", ".hbpac 10meg 7 src=Vrf sb=0"
+    )
+    ckt = zym_parse(pac_deck)
+    u_if = ckt.node_id("if_out") - 1
+    pac = ckt.compile_hb_pac_plan([u_if])
+    re, im = pac.solve_pac([], np.array([11.0e6]))
+    z_down = math.hypot(*zym.conversion_gain(re, im, 1, 7, 0, 0, -1))
+    # k=+1 sideband at f_in = 11 MHz gives f_LO + f_RF = 21 MHz
+    z_up = math.hypot(*zym.conversion_gain(re, im, 1, 7, 0, 0, +1))
+    check("S8", name, "HB-PAC downconv |H_-1|", "V/V", z_down, ng_down, 1e-2, 1e-6)
+    check("S8", name, "HB-PAC upconv |H_+1|", "V/V", z_up, ng_up, 1e-2, 1e-6)
+
+    # -- 8.2 LC VCO with reverse-biased varactor: f_osc + K_VCO vs ngspice ----
+    name = "s8_lc_vco.cir"
+    text = deck_text(name)
+    ng_vco_opts = ".options reltol=1e-6 abstol=1e-12 vntol=1e-10 gmin=1e-12 method=gear itl1=500 itl4=100"
+    ngt_vco = ngspice_run(
+        name, text, ["v(vp)"], ("tran", 10e-12, 60e-9, 0.0),
+        interp=True, override={"tmax": 10e-12}, options=ng_vco_opts,
+    )
+    ng_f_vco = _measure_osc_freq_ng(ngt_vco["scale"], ngt_vco["v(vp)"])
+
+    dv = 0.02
+    sub_p = _subst_param(text, "vtune", 0.6 + dv)
+    sub_m = _subst_param(text, "vtune", 0.6 - dv)
+    ngt_p = ngspice_run(
+        "s8_lc_vco_p", sub_p, ["v(vp)"], ("tran", 10e-12, 60e-9, 0.0),
+        interp=True, override={"tmax": 10e-12}, options=ng_vco_opts,
+    )
+    ngt_m = ngspice_run(
+        "s8_lc_vco_m", sub_m, ["v(vp)"], ("tran", 10e-12, 60e-9, 0.0),
+        interp=True, override={"tmax": 10e-12}, options=ng_vco_opts,
+    )
+    ng_kvco = (
+        _measure_osc_freq_ng(ngt_p["scale"], ngt_p["v(vp)"])
+        - _measure_osc_freq_ng(ngt_m["scale"], ngt_m["v(vp)"])
+    ) / (2.0 * dv)
+
+    ckt_vco = zym_parse(text, ["vtune"])
+    u_vp = ckt_vco.node_id("vp") - 1
+    pss_vco = ckt_vco.compile_autonomous_hb_plan(
+        1.0e9, 7, phase_unknown=u_vp, t_stop=40e-9, n_steps=4096, kick_node=u_vp, kick_v=20e-3
+    )
+    spec_vco = np.zeros(pss_vco.total_unknowns, dtype=np.float64)
+    grad_vco = np.zeros(1, dtype=np.float64)
+    sum_vco = pss_vco.solve_freq_grad_into(np.array([0.6]), spec_vco, grad_vco)
+    assert sum_vco["converged"]
+    check("S8", name, "Autonomous PSS f_osc", "Hz", sum_vco["f_osc_hz"], ng_f_vco, 5e-3, 1.0)
+    _grad_check(name, "df_osc/dvtune (K_VCO)", grad_vco[0], ng_kvco, 2e-2, 1.0, suite="S8")
+
+    # -- 8.3 3-stage CMOS ring oscillator: f_osc vs ngspice transient ---------
+    name = "s8_ring_osc3.cir"
+    text = deck_text(name)
+    ngt_ring = ngspice_run(
+        name, text, ["v(n1)"], ("tran", 2e-12, 6e-9, 0.0),
+        interp=True, override={"tmax": 1e-12},
+        options=".options reltol=1e-7 abstol=1e-13 vntol=1e-11 gmin=1e-12 method=trap itl1=500 itl4=100",
+    )
+    ng_f_ring = _measure_osc_freq_ng(ngt_ring["scale"], ngt_ring["v(n1)"])
+
+    ckt_ring = zym_parse(text)
+    u_n1 = ckt_ring.node_id("n1") - 1
+    pss_ring = ckt_ring.compile_autonomous_hb_plan(
+        4.0e9, 9, phase_unknown=u_n1, t_stop=6e-9, n_steps=4096, kick_node=u_n1, kick_v=50e-3
+    )
+    res_ring = pss_ring.solve_single([])
+    assert res_ring["converged"]
+    check("S8", name, "Autonomous PSS f_osc", "Hz", res_ring["f_osc_hz"], ng_f_ring, 5e-3, 1.0)
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -1349,6 +1459,7 @@ SUITES = {
     5: suite5,
     6: suite6,
     7: suite7,
+    8: suite8,
 }
 
 

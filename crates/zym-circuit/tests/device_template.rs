@@ -2404,3 +2404,31 @@ fn harmonic_balance_device_rows_are_templated() {
         "HB device SSA must stay flat from 6 to 50 devices: {ssa:?}"
     );
 }
+
+/// Batch C13 Part 1: closing the HB charge-half templating carry-forward lets
+/// a 120-transistor multi-flavor EKV circuit compile cleanly in `< 0.5 s`
+/// (release) with `nl_charge_prog` SSA `< 5,000` (previously overflowed 65,536).
+#[test]
+fn one_hundred_twenty_transistor_hb_charge_templating_compiles_fast() {
+    use zym_circuit::hb::{HarmonicBalancePlan, HbConfig};
+
+    let _guard = TEMPLATE_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("ZYM_DEVICE_TEMPLATES", "1");
+    let net = mixed_flavor_circuit(120);
+    let t0 = std::time::Instant::now();
+    let plan = HarmonicBalancePlan::compile(&net, &HbConfig::new(1.0e7, 2)).expect("120-FET hb");
+    let elapsed = t0.elapsed();
+    std::env::remove_var("ZYM_DEVICE_TEMPLATES");
+    let (dev_ssa, chg_ssa) = plan.forward_program_ssa();
+    assert!(plan.has_templated_forward());
+    assert!(plan.has_templated_charge());
+    assert!(dev_ssa < 64, "120-FET dev SSA = {dev_ssa}");
+    assert!(chg_ssa < 5_000, "120-FET charge SSA = {chg_ssa} >= 5000");
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed.as_secs_f64() < 0.5,
+        "120-FET HB compile took {:.3}s >= 0.5s",
+        elapsed.as_secs_f64()
+    );
+    let _ = elapsed;
+}

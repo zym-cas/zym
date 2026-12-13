@@ -106,6 +106,23 @@ pub enum SpiceAnalysis {
     /// `nharm` harmonics; compile with
     /// [`NonlinearNetlist::compile_hb_plan`](crate::NonlinearNetlist::compile_hb_plan).
     Hb { f0: f64, harmonics: usize },
+    /// `.hbpac f0 nharm [dec|oct|lin npts fstart fstop] [src=Vname] [sb=k]`
+    HbPac {
+        f0: f64,
+        harmonics: usize,
+        sweep: SpiceSweep,
+        n_points: usize,
+        f_start: f64,
+        f_stop: f64,
+        input_source: Option<usize>,
+        input_sideband: isize,
+    },
+    /// `.pss f0_hint nharm [phase=node]` — autonomous oscillator periodic steady state.
+    Pss {
+        f0_hint: f64,
+        harmonics: usize,
+        phase_node: Option<NodeId>,
+    },
     /// `.noise v(out[,ref]) src dec|oct|lin npts fstart fstop`
     Noise {
         out_p: NodeId,
@@ -1197,6 +1214,153 @@ impl<'a> Parser<'a> {
                     });
                 }
                 self.analyses.push(SpiceAnalysis::Hb { f0, harmonics });
+                Ok(())
+            }
+            ".hbpac" | ".pac" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 2 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".hbpac needs `f0 nharm [dec|oct|lin n fstart fstop] [src=name] [sb=k]`"
+                            .into(),
+                    });
+                }
+                let f0 = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".hbpac f0 '{}' is not numeric", tokens[0]),
+                })?;
+                if !f0.is_finite() || f0 <= 0.0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".hbpac f0 '{}' must be finite and positive", tokens[0]),
+                    });
+                }
+                let harmonics = tokens[1].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                    line: line.number,
+                    message: format!(".hbpac nharm '{}' is not an integer", tokens[1]),
+                })?;
+                if harmonics == 0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".hbpac nharm must be at least 1".into(),
+                    });
+                }
+                let mut sweep = SpiceSweep::Lin;
+                let mut n_points = 0usize;
+                let mut f_start = 0.0f64;
+                let mut f_stop = 0.0f64;
+                let mut input_source = None;
+                let mut input_sideband = 0isize;
+                let mut idx = 2usize;
+                while idx < tokens.len() {
+                    let tok = tokens[idx].as_str();
+                    let lower = tok.to_ascii_lowercase();
+                    if lower == "dec" || lower == "oct" || lower == "lin" {
+                        sweep = match lower.as_str() {
+                            "dec" => SpiceSweep::Dec,
+                            "oct" => SpiceSweep::Oct,
+                            _ => SpiceSweep::Lin,
+                        };
+                        if idx + 3 >= tokens.len() {
+                            return Err(SpiceError::Syntax {
+                                line: line.number,
+                                message: ".hbpac sweep needs `dec|oct|lin n fstart fstop`".into(),
+                            });
+                        }
+                        n_points = tokens[idx + 1].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".hbpac npts '{}' is not an integer", tokens[idx + 1]),
+                        })?;
+                        f_start = parse_engineering(&tokens[idx + 2]).ok_or_else(|| {
+                            SpiceError::ExprParse {
+                                line: line.number,
+                                message: format!(".hbpac fstart '{}' is not numeric", tokens[idx + 2]),
+                            }
+                        })?;
+                        f_stop = parse_engineering(&tokens[idx + 3]).ok_or_else(|| {
+                            SpiceError::ExprParse {
+                                line: line.number,
+                                message: format!(".hbpac fstop '{}' is not numeric", tokens[idx + 3]),
+                            }
+                        })?;
+                        idx += 4;
+                    } else if let Some(val) = lower.strip_prefix("src=").and_then(|_| tok.split_once('=')).map(|(_, v)| v) {
+                        input_source = Some(self.sense_element(scope, line.number, val)?);
+                        idx += 1;
+                    } else if let Some(val) = lower.strip_prefix("sb=") {
+                        input_sideband = val.parse::<isize>().map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".hbpac sb '{val}' is not an integer"),
+                        })?;
+                        idx += 1;
+                    } else {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: format!("unexpected .hbpac token '{tok}'"),
+                        });
+                    }
+                }
+                self.analyses.push(SpiceAnalysis::HbPac {
+                    f0,
+                    harmonics,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                    input_source,
+                    input_sideband,
+                });
+                Ok(())
+            }
+            ".pss" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 2 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".pss needs `f0_hint nharm [phase=node]`".into(),
+                    });
+                }
+                let f0_hint = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".pss f0_hint '{}' is not numeric", tokens[0]),
+                })?;
+                if !f0_hint.is_finite() || f0_hint <= 0.0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".pss f0_hint '{}' must be finite and positive", tokens[0]),
+                    });
+                }
+                let harmonics = tokens[1].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                    line: line.number,
+                    message: format!(".pss nharm '{}' is not an integer", tokens[1]),
+                })?;
+                if harmonics == 0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".pss nharm must be at least 1".into(),
+                    });
+                }
+                let mut phase_node = None;
+                for tok in &tokens[2..] {
+                    let lower = tok.to_ascii_lowercase();
+                    if let Some((_, name)) = tok.split_once('=') {
+                        if lower.starts_with("phase=") {
+                            phase_node = Some(self.node(scope, name));
+                        } else {
+                            return Err(SpiceError::Syntax {
+                                line: line.number,
+                                message: format!("unexpected .pss option '{tok}'"),
+                            });
+                        }
+                    } else {
+                        phase_node = Some(self.node(scope, tok));
+                    }
+                }
+                self.analyses.push(SpiceAnalysis::Pss {
+                    f0_hint,
+                    harmonics,
+                    phase_node,
+                });
                 Ok(())
             }
             ".noise" => {

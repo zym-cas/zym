@@ -1,0 +1,11 @@
+* Suite 8.1: Diode switching mixer (LO 10 MHz, small RF 11 MHz)
+Vlo lo 0 dc 0.35 sin(0.35 0.35 10meg)
+Vrf rf 0 dc 0 sin(0 1m 11meg)
+Rs lo mid 50
+Rrf rf mid 1k
+D1 mid if_out DMOD
+Rl if_out 0 500
+Cl if_out 0 10p
+.model DMOD D(IS=1e-10 CJO=0.5p VJ=0.7 M=0.5 FC=0.5 TT=100p)
+.tran 1n 10u 0 1n
+.end

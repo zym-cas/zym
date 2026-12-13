@@ -1,0 +1,16 @@
+* Suite 8.3: 3-stage CMOS ring oscillator
+VDD vdd 0 1.8
+MN1 n1 n3 0 0 NM W=4u L=0.35u
+MP1 n1 n3 vdd vdd PM W=8u L=0.35u
+MN2 n2 n1 0 0 NM W=4u L=0.35u
+MP2 n2 n1 vdd vdd PM W=8u L=0.35u
+MN3 n3 n2 0 0 NM W=4u L=0.35u
+MP3 n3 n2 vdd vdd PM W=8u L=0.35u
+C1 n1 0 40f
+C2 n2 0 40f
+C3 n3 0 40f
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.03)
+.model PM PMOS(VTO=-0.45 KP=100u LAMBDA=0.03)
+.ic V(vdd)=1.8 V(n1)=1.8 V(n2)=0.0 V(n3)=0.9
+.tran 2p 10n uic
+.end

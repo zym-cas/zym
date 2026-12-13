@@ -622,6 +622,8 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNoisePlan>()?;
     m.add_class::<circuit::PyNonlinearTransientPlan>()?;
     m.add_class::<circuit::PyHarmonicBalancePlan>()?;
+    m.add_class::<circuit::PyHbPacPlan>()?;
+    m.add_class::<circuit::PyAutonomousHbPlan>()?;
     m.add_class::<circuit::PySpiceCircuit>()?;
     m.add_class::<dae::PyParamBinding>()?;
     m.add_class::<dae::PyKernelTemplateDef>()?;
@@ -679,6 +681,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_rel, m)?)?;
     m.add_function(wrap_pyfunction!(circuit::sag_simplify, m)?)?;
     m.add_function(wrap_pyfunction!(circuit::asymptotic_dominant, m)?)?;
+    m.add_function(wrap_pyfunction!(circuit::conversion_gain, m)?)?;
     m.add("CANCEL_MAX_OPS", zym_rules::CANCEL_MAX_OPS)?;
     m.add("CANCEL_MAX_TERMS", zym_rules::CANCEL_MAX_TERMS)?;
 

@@ -2231,15 +2231,39 @@ impl CoupledScratch {
 impl HessProgram {
     pub(crate) fn compile(
         netlist: &NonlinearNetlist,
-        dc: &NonlinearDcPlan,
+        _dc: &NonlinearDcPlan,
     ) -> Result<Self, CircuitError> {
         let empty = HashSet::new();
-        Self::compile_filtered(netlist, dc, &empty, &empty)
+        Self::compile_filtered(netlist, &empty, &empty)
+    }
+
+    /// Compiles the second-derivative Hessian programme directly for `netlist`,
+    /// engaging [`TemplatedHess`] above `INLINE_HESS_MAX_DEVICES` or on SSA overflow.
+    pub(crate) fn compile_for_netlist(netlist: &NonlinearNetlist) -> Result<Self, CircuitError> {
+        const INLINE_HESS_MAX_DEVICES: usize = 24;
+        let empty = HashSet::new();
+        if template_instancing_enabled()
+            && netlist.devices().len() >= TEMPLATE_MIN_DEVICES
+            && netlist.devices().len() <= INLINE_HESS_MAX_DEVICES
+        {
+            match Self::compile_filtered(netlist, &empty, &empty) {
+                Ok(inline) => Ok(inline),
+                Err(_) => {
+                    let tpl = TemplatedHess::compile_for_netlist(netlist)?;
+                    Self::compile_with_templated_netlist(netlist, tpl)
+                }
+            }
+        } else if template_instancing_enabled() && netlist.devices().len() > INLINE_HESS_MAX_DEVICES
+        {
+            let tpl = TemplatedHess::compile_for_netlist(netlist)?;
+            Self::compile_with_templated_netlist(netlist, tpl)
+        } else {
+            Self::compile_filtered(netlist, &empty, &empty)
+        }
     }
 
     fn compile_filtered(
         netlist: &NonlinearNetlist,
-        dc: &NonlinearDcPlan,
         skip_devices: &HashSet<usize>,
         skip_charges: &HashSet<usize>,
     ) -> Result<Self, CircuitError> {
@@ -2306,7 +2330,7 @@ impl HessProgram {
                         target: HessTarget::MixedCurrent {
                             device: d as u32,
                             j: j as u32,
-                            param: param_index(netlist, dc, param)?,
+                            param: param_index(netlist, param)?,
                         },
                         scale: 1.0,
                     });
@@ -2368,7 +2392,7 @@ impl HessProgram {
                         target: HessTarget::MixedCharge {
                             charge: q as u32,
                             j: j as u32,
-                            param: param_index(netlist, dc, param)?,
+                            param: param_index(netlist, param)?,
                         },
                         scale: 1.0,
                     });
@@ -2398,7 +2422,7 @@ impl HessProgram {
         }
         let mut params_by_symbol: HashMap<u32, u32> = HashMap::new();
         for (_, &sym) in params.iter().enumerate() {
-            params_by_symbol.insert(sym.0, param_index(netlist, dc, sym)?);
+            params_by_symbol.insert(sym.0, param_index(netlist, sym)?);
         }
         let mut seen = std::collections::HashSet::new();
         let mut inputs: Vec<HessInput> = Vec::new();
@@ -2455,11 +2479,19 @@ impl HessProgram {
     /// `cbd`/`cbs` not emitted by per-shape templates).
     pub(crate) fn compile_with_templated(
         netlist: &NonlinearNetlist,
-        dc: &NonlinearDcPlan,
+        _dc: &NonlinearDcPlan,
+        tpl: Option<TemplatedHess>,
+    ) -> Result<Self, CircuitError> {
+        Self::compile_with_templated_netlist(netlist, tpl)
+    }
+
+    pub(crate) fn compile_with_templated_netlist(
+        netlist: &NonlinearNetlist,
         tpl: Option<TemplatedHess>,
     ) -> Result<Self, CircuitError> {
         let Some(t) = tpl else {
-            return Self::compile(netlist, dc);
+            let empty = HashSet::new();
+            return Self::compile_filtered(netlist, &empty, &empty);
         };
         let covered_devices: HashSet<usize> = t
             .shape_instances
@@ -2477,7 +2509,7 @@ impl HessProgram {
                     .flatten()
             })
             .collect();
-        let mut res = Self::compile_filtered(netlist, dc, &covered_devices, &covered_charges)?;
+        let mut res = Self::compile_filtered(netlist, &covered_devices, &covered_charges)?;
         let n_tpl = t.outputs.len();
         let n_res = res.n_outs;
         let mut combined_entries = Vec::with_capacity(n_tpl + n_res);
@@ -2686,11 +2718,7 @@ fn add_value_deriv(deriv: ValueDeriv, weight: f64, params: &[f64], grads: &mut [
     }
 }
 
-fn param_index(
-    netlist: &NonlinearNetlist,
-    _dc: &NonlinearDcPlan,
-    sym: SymbolId,
-) -> Result<u32, CircuitError> {
+fn param_index(netlist: &NonlinearNetlist, sym: SymbolId) -> Result<u32, CircuitError> {
     netlist
         .param_lookup(sym)
         .map(|i| i as u32)
@@ -2936,6 +2964,12 @@ impl TemplatedHess {
     pub(crate) fn compile(
         netlist: &NonlinearNetlist,
         _dc: &NonlinearDcPlan,
+    ) -> Result<Option<Self>, CircuitError> {
+        Self::compile_for_netlist(netlist)
+    }
+
+    pub(crate) fn compile_for_netlist(
+        netlist: &NonlinearNetlist,
     ) -> Result<Option<Self>, CircuitError> {
         let set = crate::device_template::collect_ekv_templates(netlist);
         if !set.active {

@@ -1010,6 +1010,9 @@ pub struct TemplateBody {
     /// `NonlinearDcPlan` fuses today — one row per `(device, charge, port)` —
     /// which is `O(#devices)` and overflows past ~120 devices.
     pub first_charge: Vec<(u32, u32, ExprId)>,
+    /// `(charge_slot, slot_k, dQ/dslot_k)` for every intrinsic charge and
+    /// active slot, in `charge_indices` order.
+    pub first_charge_slot: Vec<(u32, u32, ExprId)>,
     /// Slot-symbolic noise sources `(white, flicker)` of this shape.
     ///
     /// `NoisePlan` differentiates each source PSD wrt every parameter, which is
@@ -1146,14 +1149,21 @@ pub fn build_body_owned(
     }
     let state_charge = charge_rows;
     let mixed_charge = charge_mixed_rows;
-    // First-order `dQ/dv_j` rows, in the same (charge, port) order the inline
-    // programme emits them.
+    // First-order `dQ/dv_j` and `dQ/dslot_k` rows, in the same (charge, port)
+    // / (charge, slot) order.
     let mut first_charge: Vec<(u32, u32, ExprId)> = Vec::new();
+    let mut first_charge_slot: Vec<(u32, u32, ExprId)> = Vec::new();
     for (ci, (_, qexpr)) in intrinsic.iter().enumerate() {
         for j in 0..n_ports {
             let d = simplify_fast(arena, diff(arena, *qexpr, port_syms[j]));
             if d != ExprId::ZERO {
                 first_charge.push((ci as u32, j as u32, d));
+            }
+        }
+        for &slot in active_slots {
+            let d = simplify_fast(arena, diff(arena, *qexpr, slot_syms[slot as usize]));
+            if d != ExprId::ZERO {
+                first_charge_slot.push((ci as u32, slot, d));
             }
         }
     }
@@ -1190,6 +1200,7 @@ pub fn build_body_owned(
             first_slot,
             charge_values: charge_value_exprs,
             first_charge,
+            first_charge_slot,
             noise_sources,
             owner: std::sync::Arc::clone(&owned),
         },
@@ -1361,6 +1372,7 @@ pub(crate) fn build_templated_charge(
         let exprs: Vec<ExprId> = body.first_charge.iter().map(|(_, _, e)| *e).collect();
         if exprs.is_empty() {
             programs.push(crate::adjoint::AdjointProgram::empty());
+            value_programs.push(crate::adjoint::AdjointProgram::empty());
             continue;
         }
         let mut inputs: Vec<SymbolId> = (0..3)
@@ -1651,6 +1663,11 @@ pub(crate) struct TemplatedForward {
     /// `(shape, local, inst, out)`: which dense fused-output slot a shape row
     /// fills. Dense slots not listed here keep their inline expression.
     pub rows: Vec<(u32, u32, u32, u32)>,
+    /// CSR offsets `[shape][inst_pos..inst_pos+1]` into `inst_rows[shape]`,
+    /// avoiding `O(N^2)` linear scans over `rows` in the sampled HB loop.
+    pub inst_row_off: Vec<Vec<u32>>,
+    /// `(local, dense_out)` pairs grouped by `(shape, inst_pos)`.
+    pub inst_rows: Vec<Vec<(u32, u32)>>,
 }
 
 /// Builds the per-shape forward programmes and their dense output map.
@@ -1690,6 +1707,9 @@ pub(crate) fn build_templated_forward(
     let mut slots: Vec<Vec<ParamBinding>> = vec![Vec::new(); n_devs];
     let mut rows: Vec<(u32, u32, u32, u32)> = Vec::new();
 
+    let mut inst_row_off: Vec<Vec<u32>> = Vec::with_capacity(bodies.len());
+    let mut inst_rows: Vec<Vec<(u32, u32)>> = Vec::with_capacity(bodies.len());
+
     // Dense slot of `(device, port)`; `None` means "not in the programme".
     // `u32::MAX` rows are unowned and skipped.
     let find = |dev: u32, port: Option<u32>| -> Option<u32> {
@@ -1718,6 +1738,8 @@ pub(crate) fn build_templated_forward(
             crate::adjoint::AdjointProgram::compile(arena, &[], &exprs, &inputs, false).ok()?;
         programs.push(program);
 
+        let mut s_off = vec![0u32];
+        let mut s_rows: Vec<(u32, u32)> = Vec::new();
         for inst in set
             .instances
             .iter()
@@ -1737,8 +1759,12 @@ pub(crate) fn build_templated_forward(
                     continue;
                 };
                 rows.push((shape as u32, local as u32, dev as u32, out));
+                s_rows.push((local as u32, out));
             }
+            s_off.push(s_rows.len() as u32);
         }
+        inst_row_off.push(s_off);
+        inst_rows.push(s_rows);
     }
     if std::env::var("ZYM_TFW").is_ok() {
         eprintln!(
@@ -1757,6 +1783,8 @@ pub(crate) fn build_templated_forward(
         ports,
         slots,
         rows,
+        inst_row_off,
+        inst_rows,
     })
 }
 
@@ -1997,20 +2025,21 @@ pub(crate) fn eval_forward_rows(
                     }
                 }
                 program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
-                for &(row_shape, local, row_inst, dense) in &forward.rows {
-                    if row_shape != shape as u32 {
-                        continue;
+                let s_off = &forward.inst_row_off[shape];
+                let s_rows = &forward.inst_rows[shape];
+                for l in 0..inst_w {
+                    let pos = lane0 + l;
+                    if pos >= insts.len() {
+                        break;
                     }
-                    let Some(lane) = insts[lane0..(lane0 + inst_w).min(insts.len())]
-                        .iter()
-                        .position(|&i| i == row_inst)
-                    else {
-                        continue;
-                    };
-                    let src = local as usize * inst_w + lane;
-                    let dst = dense as usize * w + case;
-                    if src < scratch.outs.len() && dst < out.len() {
-                        out[dst] = scratch.outs[src];
+                    let lo = s_off[pos] as usize;
+                    let hi = s_off[pos + 1] as usize;
+                    for &(local, dense) in &s_rows[lo..hi] {
+                        let src = local as usize * inst_w + l;
+                        let dst = dense as usize * w + case;
+                        if src < scratch.outs.len() && dst < out.len() {
+                            out[dst] = scratch.outs[src];
+                        }
                     }
                 }
             }
@@ -2097,21 +2126,900 @@ pub(crate) fn eval_forward_rows_sampled(
                     }
                 }
                 program.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
-                for &(row_shape, local, row_inst, dense) in &forward.rows {
-                    if row_shape != shape as u32 {
-                        continue;
+                let s_off = &forward.inst_row_off[shape];
+                let s_rows = &forward.inst_rows[shape];
+                for l in 0..inst_w {
+                    let pos = lane0 + l;
+                    if pos >= insts.len() {
+                        break;
                     }
-                    let Some(l) = insts[lane0..(lane0 + inst_w).min(insts.len())]
-                        .iter()
-                        .position(|&i| i == row_inst)
-                    else {
+                    let lo = s_off[pos] as usize;
+                    let hi = s_off[pos + 1] as usize;
+                    for &(local, dense) in &s_rows[lo..hi] {
+                        let src = local as usize * inst_w + l;
+                        let dst = (dense as usize * m + q) * w + lane;
+                        if src < scratch.outs.len() && dst < out.len() {
+                            out[dst] = scratch.outs[src];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Metadata for one templated EKV extrinsic bulk junction (`CBD` / `CBS`).
+#[derive(Clone, Debug)]
+struct HbJunctionMeta {
+    charge_idx: usize,
+    ports: [NodeId; 2],
+    /// `[cjo, vj, m, fc]` bindings.
+    bindings: [ParamBinding; 4],
+}
+
+/// Runtime instance descriptor for one templated EKV bulk junction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HbJunctionInst {
+    pub ports: [NodeId; 2],
+    pub bindings: [ParamBinding; 4],
+    pub val_out: u32,
+    pub deriv_out: u32,
+}
+
+fn clamp_junction_bindings(
+    cjo: ParamBinding,
+    vj: ParamBinding,
+    m: ParamBinding,
+    fc: ParamBinding,
+) -> [ParamBinding; 4] {
+    let vj = match vj {
+        ParamBinding::Const(v) => ParamBinding::Const(v.clamp(1e-12, f64::MAX)),
+        other => other,
+    };
+    let fc = match fc {
+        ParamBinding::Const(v) => ParamBinding::Const(v.clamp(0.0, 0.95)),
+        other => other,
+    };
+    [cjo, vj, m, fc]
+}
+
+fn collect_ekv_junctions(
+    netlist: &NonlinearNetlist,
+    skip_devices: &[bool],
+) -> Vec<HbJunctionMeta> {
+    let mut out = Vec::new();
+    if !crate::dc_ac_adjoint::template_instancing_enabled() {
+        return out;
+    }
+    let set = collect_ekv_templates(netlist);
+    if !set.active {
+        return out;
+    }
+    let mut inst_by_dev: HashMap<usize, &TemplateInstance> =
+        HashMap::with_capacity(set.instances.len());
+    for inst in &set.instances {
+        inst_by_dev.insert(inst.device, inst);
+    }
+    let charges = netlist.charges();
+    for record in netlist.mos_devices() {
+        if record.kind != crate::ekv::MosKind::Ekv {
+            continue;
+        }
+        if !skip_devices.get(record.device).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(inst) = inst_by_dev.get(&record.device) else {
+            continue;
+        };
+        let mj = inst.slots[ekv_slot::MJ];
+        if matches!(mj, ParamBinding::Const(v) if (v - 1.0).abs() <= 1e-6) {
+            continue;
+        }
+        let cbd_cjo = inst.slots[ekv_slot::CBD];
+        let cbs_cjo = inst.slots[ekv_slot::CBS];
+        let pb = inst.slots[ekv_slot::PB];
+        let fc = inst.slots[ekv_slot::FC];
+        let cbd_port = if record.polarity.is_pmos() {
+            (record.d, record.b)
+        } else {
+            (record.b, record.d)
+        };
+        let cbs_port = if record.polarity.is_pmos() {
+            (record.s, record.b)
+        } else {
+            (record.b, record.s)
+        };
+        let mut used_cbd = false;
+        for &qi in &record.charges {
+            if Some(qi) == record.gate_charge
+                || Some(qi) == record.drain_charge
+                || Some(qi) == record.source_charge
+            {
+                continue;
+            }
+            let Some(chg) = charges.get(qi) else {
+                continue;
+            };
+            if chg.ports.len() != 1 {
+                continue;
+            }
+            let p0 = chg.ports[0];
+            if chg.out_p != p0.0 || chg.out_n != p0.1 {
+                continue;
+            }
+            let cjo = if cbd_port == cbs_port {
+                if !used_cbd && !matches!(cbd_cjo, ParamBinding::Const(v) if v == 0.0) {
+                    used_cbd = true;
+                    cbd_cjo
+                } else {
+                    cbs_cjo
+                }
+            } else if p0 == cbd_port && !used_cbd {
+                used_cbd = true;
+                cbd_cjo
+            } else if p0 == cbs_port {
+                cbs_cjo
+            } else {
+                continue;
+            };
+            out.push(HbJunctionMeta {
+                charge_idx: qi,
+                ports: [p0.0, p0.1],
+                bindings: clamp_junction_bindings(cjo, pb, mj, fc),
+            });
+        }
+    }
+    out
+}
+
+fn build_junction_template_programs(
+) -> Option<(crate::adjoint::AdjointProgram, crate::adjoint::AdjointProgram)> {
+    use zym_rules::{diff, simplify_fast};
+    let mut jnet = NonlinearNetlist::new();
+    let p = jnet.node("p");
+    let n = jnet.node("n");
+    let cjo_s = jnet.param("cjo");
+    let vj_s = jnet.param("vj");
+    let m_s = jnet.param("m");
+    let fc_s = jnet.param("fc");
+    let qi = jnet
+        .add_junction_cap(
+            p,
+            n,
+            ElemValue::Sym(cjo_s),
+            ElemValue::Sym(vj_s),
+            ElemValue::Sym(m_s),
+            ElemValue::Sym(fc_s),
+        )
+        .ok()?;
+    let q_expr = jnet.charges()[qi].charge;
+    let arena = jnet.arena();
+    let port0 = jnet.port_symbol(0);
+    let dq_dvd = simplify_fast(arena, diff(arena, q_expr, port0));
+    let dq_dcjo = simplify_fast(arena, diff(arena, q_expr, cjo_s));
+    let dq_dvj = simplify_fast(arena, diff(arena, q_expr, vj_s));
+    let dq_dm = simplify_fast(arena, diff(arena, q_expr, m_s));
+    let dq_dfc = simplify_fast(arena, diff(arena, q_expr, fc_s));
+    let inputs = [port0, cjo_s, vj_s, m_s, fc_s];
+    let fwd = crate::adjoint::AdjointProgram::compile(arena, &[], &[q_expr, dq_dvd], &inputs, false)
+        .ok()?;
+    let part = crate::adjoint::AdjointProgram::compile(
+        arena,
+        &[],
+        &[dq_dcjo, dq_dvj, dq_dm, dq_dfc],
+        &inputs,
+        false,
+    )
+    .ok()?;
+    Some((fwd, part))
+}
+
+/// Intrinsic EKV charges (`gate`, `drain`, `source`) and extrinsic bulk
+/// junction charges (`CBD`, `CBS`) that can be routed through
+/// [`HbTemplatedCharge`], leaving non-EKV charges inline.
+pub(crate) fn templated_charge_flags(
+    netlist: &NonlinearNetlist,
+    skip_devices: &[bool],
+) -> Vec<bool> {
+    let mut flags = vec![false; netlist.charges().len()];
+    if !crate::dc_ac_adjoint::template_instancing_enabled() {
+        return flags;
+    }
+    let set = collect_ekv_templates(netlist);
+    if !set.active {
+        return flags;
+    }
+    for record in netlist.mos_devices() {
+        if record.kind != crate::ekv::MosKind::Ekv {
+            continue;
+        }
+        if !skip_devices.get(record.device).copied().unwrap_or(false) {
+            continue;
+        }
+        if netlist.ekv_values_of(record.device).is_none() {
+            continue;
+        }
+        for idx in [
+            record.gate_charge,
+            record.drain_charge,
+            record.source_charge,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(charge) = netlist.charges().get(idx) {
+                if charge.ports.len() <= 3 {
+                    flags[idx] = true;
+                }
+            }
+        }
+    }
+    for j in collect_ekv_junctions(netlist, skip_devices) {
+        flags[j.charge_idx] = true;
+    }
+    flags
+}
+
+/// Sampled Harmonic Balance charge-half programme (`Q_g/Q_d/Q_s`,
+/// `Q_bd/Q_bs`, and `dQ/dv_j`) grouped per `(shape, instance)` for
+/// `O(M * N_dev)` zero-alloc evaluation.
+#[derive(Clone)]
+pub(crate) struct HbTemplatedCharge {
+    pub inner: Option<crate::dc_nonlinear::TemplatedCharge>,
+    /// `[shape][inst_pos..inst_pos+1]` offsets into `val_entries[shape]`.
+    pub val_off: Vec<Vec<u32>>,
+    /// `(local_value_out, global_tout_row)`.
+    pub val_entries: Vec<Vec<(u32, u32)>>,
+    /// `[shape][inst_pos..inst_pos+1]` offsets into `deriv_entries[shape]`.
+    pub deriv_off: Vec<Vec<u32>>,
+    /// `(local_deriv_out, global_tout_row)`.
+    pub deriv_entries: Vec<Vec<(u32, u32)>>,
+    /// 1-shape template for EKV extrinsic bulk junctions (`[Q, dQ/dvd]`).
+    pub junction_fwd: Option<crate::adjoint::AdjointProgram>,
+    pub junction_instances: Vec<HbJunctionInst>,
+}
+
+/// Builds [`HbTemplatedCharge`] for HB's charge half.
+///
+/// `charge_owner[o]` is `(charge_idx, port_idx)` for each `dQ/dv` row inside
+/// `nl_charge_prog`, or `(u32::MAX, u32::MAX)` for `Q` value rows; `charge_offset`
+/// is `nl_charge_offset`; `charge_value_outs[q]` is the global `tout` row of
+/// `Q_q`.
+pub(crate) fn build_hb_templated_charge(
+    netlist: &NonlinearNetlist,
+    skip_devices: &[bool],
+    charge_owner: &[(u32, u32)],
+    charge_offset: usize,
+    charge_value_outs: &[u32],
+) -> Option<HbTemplatedCharge> {
+    let inner = build_templated_charge(netlist, charge_owner.len(), charge_owner);
+    let mut val_off = Vec::new();
+    let mut val_entries = Vec::new();
+    let mut deriv_off = Vec::new();
+    let mut deriv_entries = Vec::new();
+
+    if let Some(ref inner_ref) = inner {
+        let n_shapes = inner_ref.programs.len();
+        val_off.reserve(n_shapes);
+        val_entries.reserve(n_shapes);
+        deriv_off.reserve(n_shapes);
+        deriv_entries.reserve(n_shapes);
+        for shape in 0..n_shapes {
+            let insts = &inner_ref.shape_instances[shape];
+            let mut vo = vec![0u32];
+            let mut ve: Vec<(u32, u32)> = Vec::new();
+            let mut doff = vec![0u32];
+            let mut de: Vec<(u32, u32)> = Vec::new();
+            for &inst in insts {
+                for &(rs, local, ri, charge) in &inner_ref.value_rows {
+                    if rs == shape as u32 && ri == inst {
+                        if let Some(&global_row) = charge_value_outs.get(charge as usize) {
+                            ve.push((local, global_row));
+                        }
+                    }
+                }
+                vo.push(ve.len() as u32);
+                for row in &inner_ref.rows {
+                    if row.shape == shape as u32 && row.inst == inst {
+                        de.push((row.local, charge_offset as u32 + row.out));
+                    }
+                }
+                doff.push(de.len() as u32);
+            }
+            val_off.push(vo);
+            val_entries.push(ve);
+            deriv_off.push(doff);
+            deriv_entries.push(de);
+        }
+    }
+
+    let j_metas = collect_ekv_junctions(netlist, skip_devices);
+    let mut junction_instances = Vec::with_capacity(j_metas.len());
+    let junction_fwd = if !j_metas.is_empty() {
+        let (fwd, _) = build_junction_template_programs()?;
+        for meta in j_metas {
+            let val_out = charge_value_outs[meta.charge_idx];
+            let local_deriv = charge_owner
+                .iter()
+                .position(|&(c, p)| c == meta.charge_idx as u32 && p == 0)?;
+            junction_instances.push(HbJunctionInst {
+                ports: meta.ports,
+                bindings: meta.bindings,
+                val_out,
+                deriv_out: charge_offset as u32 + local_deriv as u32,
+            });
+        }
+        Some(fwd)
+    } else {
+        None
+    };
+
+    let has_intrinsic = !val_entries.iter().all(|v| v.is_empty())
+        || !deriv_entries.iter().all(|v| v.is_empty());
+    if !has_intrinsic && junction_instances.is_empty() {
+        return None;
+    }
+
+    Some(HbTemplatedCharge {
+        inner: if has_intrinsic { inner } else { None },
+        val_off,
+        val_entries,
+        deriv_off,
+        deriv_entries,
+        junction_fwd,
+        junction_instances,
+    })
+}
+
+/// Evaluates [`HbTemplatedCharge`] over `m` HB time samples for one corner `lane`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_hb_charge_rows_sampled(
+    tpl: &HbTemplatedCharge,
+    node_row: &[u32],
+    vt: &[f64],
+    m: usize,
+    w: usize,
+    lane: usize,
+    params: &[f64],
+    n_params: usize,
+    scratch: &mut ForwardEvalScratch,
+    out: &mut [f64],
+) -> Result<(), crate::CircuitError> {
+    use ekv_slot::COUNT;
+    let kernel = crate::dc_simd::RealKernel::Scalar;
+    let inst_w = kernel.width().max(1);
+    let n_in = 3 + COUNT;
+    if scratch.vars.len() < n_in * inst_w {
+        scratch.vars.resize(n_in * inst_w, 0.0);
+    }
+    scratch.var_ptrs.clear();
+    for i in 0..n_in {
+        let p = unsafe { scratch.vars.as_ptr().add(i * inst_w) };
+        scratch.var_ptrs.push(p);
+    }
+
+    if let Some(inner) = &tpl.inner {
+        for shape in 0..inner.programs.len() {
+            let deriv_prog = &inner.programs[shape];
+            let val_prog = &inner.value_programs[shape];
+            let n_deriv_out = deriv_prog.output_count();
+            let n_val_out = val_prog.output_count();
+            if n_deriv_out == 0 && n_val_out == 0 {
+                continue;
+            }
+            let insts = &inner.shape_instances[shape];
+            if insts.is_empty() {
+                continue;
+            }
+            let need_outs = n_deriv_out.max(n_val_out);
+            if scratch.outs.len() < need_outs * inst_w {
+                scratch.outs.resize(need_outs * inst_w, 0.0);
+            }
+            let vo = &tpl.val_off[shape];
+            let ve = &tpl.val_entries[shape];
+            let doff = &tpl.deriv_off[shape];
+            let de = &tpl.deriv_entries[shape];
+
+            for q in 0..m {
+                for lane0 in (0..insts.len()).step_by(inst_w) {
+                    for l in 0..inst_w {
+                        let inst = *insts
+                            .get(lane0 + l)
+                            .unwrap_or_else(|| insts.last().unwrap());
+                        let ports = inner.ports[inst as usize];
+                        let at = |node: NodeId| -> f64 {
+                            match node_row.get(node.0 as usize) {
+                                Some(&row) if row != u32::MAX => {
+                                    let src = (row as usize * m + q) * w + lane;
+                                    vt.get(src).copied().unwrap_or(0.0)
+                                }
+                                _ => 0.0,
+                            }
+                        };
+                        scratch.vars[l] = at(ports[0][0]) - at(ports[0][1]);
+                        scratch.vars[inst_w + l] = at(ports[1][0]) - at(ports[1][1]);
+                        scratch.vars[2 * inst_w + l] = at(ports[2][0]) - at(ports[2][1]);
+                        let bindings = &inner.slots[inst as usize];
+                        let row = lane * n_params;
+                        for k in 0..COUNT {
+                            scratch.vars[(3 + k) * inst_w + l] = match bindings.get(k) {
+                                Some(b) => b.resolve(&params[row..row + n_params]),
+                                None => 0.0,
+                            };
+                        }
+                    }
+                    if n_val_out > 0 {
+                        scratch.out_ptrs.clear();
+                        for k in 0..n_val_out {
+                            scratch
+                                .out_ptrs
+                                .push(unsafe { scratch.outs.as_mut_ptr().add(k * inst_w) });
+                        }
+                        val_prog.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
+                        for l in 0..inst_w {
+                            let pos = lane0 + l;
+                            if pos >= insts.len() {
+                                break;
+                            }
+                            let lo = vo[pos] as usize;
+                            let hi = vo[pos + 1] as usize;
+                            for &(local, global_row) in &ve[lo..hi] {
+                                let src = local as usize * inst_w + l;
+                                let dst = (global_row as usize * m + q) * w + lane;
+                                if src < scratch.outs.len() && dst < out.len() {
+                                    out[dst] = scratch.outs[src];
+                                }
+                            }
+                        }
+                    }
+                    if n_deriv_out > 0 {
+                        scratch.out_ptrs.clear();
+                        for k in 0..n_deriv_out {
+                            scratch
+                                .out_ptrs
+                                .push(unsafe { scratch.outs.as_mut_ptr().add(k * inst_w) });
+                        }
+                        deriv_prog.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
+                        for l in 0..inst_w {
+                            let pos = lane0 + l;
+                            if pos >= insts.len() {
+                                break;
+                            }
+                            let lo = doff[pos] as usize;
+                            let hi = doff[pos + 1] as usize;
+                            for &(local, global_row) in &de[lo..hi] {
+                                let src = local as usize * inst_w + l;
+                                let dst = (global_row as usize * m + q) * w + lane;
+                                if src < scratch.outs.len() && dst < out.len() {
+                                    out[dst] = scratch.outs[src];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(jfwd) = &tpl.junction_fwd {
+        let j_in = 5usize;
+        if scratch.vars.len() < j_in {
+            scratch.vars.resize(j_in, 0.0);
+        }
+        if scratch.outs.len() < 2 {
+            scratch.outs.resize(2, 0.0);
+        }
+        scratch.var_ptrs.clear();
+        for i in 0..j_in {
+            scratch.var_ptrs.push(unsafe { scratch.vars.as_ptr().add(i) });
+        }
+        scratch.out_ptrs.clear();
+        for i in 0..2 {
+            scratch.out_ptrs.push(unsafe { scratch.outs.as_mut_ptr().add(i) });
+        }
+        let prow = &params[lane * n_params..(lane + 1) * n_params];
+        for j in &tpl.junction_instances {
+            for k in 0..4 {
+                scratch.vars[1 + k] = j.bindings[k].resolve(prow);
+            }
+            for q in 0..m {
+                let at = |node: NodeId| -> f64 {
+                    match node_row.get(node.0 as usize) {
+                        Some(&row) if row != u32::MAX => {
+                            let src = (row as usize * m + q) * w + lane;
+                            vt.get(src).copied().unwrap_or(0.0)
+                        }
+                        _ => 0.0,
+                    }
+                };
+                scratch.vars[0] = at(j.ports[0]) - at(j.ports[1]);
+                jfwd.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, 1)?;
+                out[(j.val_out as usize * m + q) * w + lane] = scratch.outs[0];
+                out[(j.deriv_out as usize * m + q) * w + lane] = scratch.outs[1];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Templated HB parameter partials (`dI/dp`, intrinsic `dQ/dp`, and
+/// extrinsic bulk junction `dQ/dp`) grouped per `(shape, instance)` so 120-FET
+/// HB adjoints stay `O(#shapes)` in SSA ops and zero-allocation at runtime.
+#[derive(Clone)]
+pub(crate) struct TemplatedHbPartials {
+    pub cur_programs: Vec<crate::adjoint::AdjointProgram>,
+    pub chg_programs: Vec<crate::adjoint::AdjointProgram>,
+    pub shape_instances: Vec<Vec<u32>>,
+    pub ports: Vec<[[NodeId; 2]; 3]>,
+    pub slots: Vec<Vec<ParamBinding>>,
+    /// `[shape][inst_pos..inst_pos+1]` offsets into `cur_entries[shape]`.
+    pub cur_off: Vec<Vec<u32>>,
+    /// `(local_out, param_idx, scale, spec_idx)`.
+    pub cur_entries: Vec<Vec<(u32, u32, f64, u32)>>,
+    /// `[shape][inst_pos..inst_pos+1]` offsets into `chg_entries[shape]`.
+    pub chg_off: Vec<Vec<u32>>,
+    /// `(local_out, param_idx, scale, spec_idx)`.
+    pub chg_entries: Vec<Vec<(u32, u32, f64, u32)>>,
+    pub junction_prog: Option<crate::adjoint::AdjointProgram>,
+    /// `(ports, bindings, spec_idx, [(local_out, param, scale)])`.
+    pub junction_rows: Vec<(HbJunctionInst, u32, Vec<(u32, u32, f64)>)>,
+    /// Source-index mask (`0..n_devs + n_charges`) covered by this plan.
+    pub covered_sources: Vec<bool>,
+}
+
+/// Builds [`TemplatedHbPartials`] for templated EKV devices, intrinsic charges,
+/// and extrinsic bulk junction charges.
+pub(crate) fn build_templated_hb_partials(
+    netlist: &NonlinearNetlist,
+    skip_devices: &[bool],
+    skip_charges: &[bool],
+) -> Option<TemplatedHbPartials> {
+    if !crate::dc_ac_adjoint::template_instancing_enabled() {
+        return None;
+    }
+    let set = collect_ekv_templates(netlist);
+    if !set.active {
+        return None;
+    }
+    let mut bodies: Vec<TemplateBody> = Vec::with_capacity(set.templates.len());
+    for t in &set.templates {
+        let inst = set
+            .instances
+            .iter()
+            .find(|i| i.template == bodies.len() as u32)?;
+        let values = netlist.ekv_values_of(inst.device)?;
+        let body =
+            build_template_body(netlist, &values, t.key.feature_mask, &t.active_slots).ok()?;
+        bodies.push(body);
+    }
+    if bodies.len() != set.templates.len() {
+        return None;
+    }
+
+    let n_devs = netlist.devices().len();
+    let n_charges = netlist.charges().len();
+    let mut covered_sources = vec![false; n_devs + n_charges];
+    let mut cur_programs = Vec::with_capacity(bodies.len());
+    let mut chg_programs = Vec::with_capacity(bodies.len());
+    let mut shape_instances: Vec<Vec<u32>> = vec![Vec::new(); bodies.len()];
+    let mut ports: Vec<[[NodeId; 2]; 3]> = vec![[[NodeId(0); 2]; 3]; n_devs];
+    let mut slots: Vec<Vec<ParamBinding>> = vec![Vec::new(); n_devs];
+    let mut cur_off = Vec::with_capacity(bodies.len());
+    let mut cur_entries = Vec::with_capacity(bodies.len());
+    let mut chg_off = Vec::with_capacity(bodies.len());
+    let mut chg_entries = Vec::with_capacity(bodies.len());
+
+    for (shape, body) in bodies.iter().enumerate() {
+        let arena = body.owner.arena();
+        let mut inputs: Vec<SymbolId> = (0..3)
+            .map(|j| arena.symbol(&NonlinearNetlist::port_symbol_name(j)))
+            .collect();
+        for k in 0..ekv_slot::COUNT {
+            inputs.push(arena.symbol(&slot_symbol_name(k)));
+        }
+
+        let cur_prog = if body.first_slot.is_empty() {
+            crate::adjoint::AdjointProgram::empty()
+        } else {
+            let exprs: Vec<ExprId> = body.first_slot.iter().map(|(_, e)| *e).collect();
+            crate::adjoint::AdjointProgram::compile(arena, &[], &exprs, &inputs, false).ok()?
+        };
+        let chg_prog = if body.first_charge_slot.is_empty() {
+            crate::adjoint::AdjointProgram::empty()
+        } else {
+            let exprs: Vec<ExprId> = body.first_charge_slot.iter().map(|(_, _, e)| *e).collect();
+            crate::adjoint::AdjointProgram::compile(arena, &[], &exprs, &inputs, false).ok()?
+        };
+        cur_programs.push(cur_prog);
+        chg_programs.push(chg_prog);
+
+        let mut co = vec![0u32];
+        let mut ce: Vec<(u32, u32, f64, u32)> = Vec::new();
+        let mut qo = vec![0u32];
+        let mut qe: Vec<(u32, u32, f64, u32)> = Vec::new();
+
+        for inst in set
+            .instances
+            .iter()
+            .filter(|i| i.template as usize == shape)
+        {
+            let dev = inst.device;
+            let [d, g, s, b] = inst.nodes;
+            ports[dev] = [[g, b], [s, b], [d, b]];
+            slots[dev] = inst.slots.clone();
+            shape_instances[shape].push(dev as u32);
+
+            if skip_devices.get(dev).copied().unwrap_or(false) {
+                covered_sources[dev] = true;
+                for (local, &(slot, _)) in body.first_slot.iter().enumerate() {
+                    if let Some((param, scale)) = inst.slots[slot as usize].param_derivative() {
+                        ce.push((local as u32, param, scale, dev as u32));
+                    }
+                }
+            }
+            co.push(ce.len() as u32);
+
+            let real: Vec<usize> = netlist
+                .mos_devices()
+                .iter()
+                .find(|r| r.device == dev)
+                .map(|r| {
+                    [r.gate_charge, r.drain_charge, r.source_charge]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for &chg in &real {
+                if skip_charges.get(chg).copied().unwrap_or(false) {
+                    covered_sources[n_devs + chg] = true;
+                }
+            }
+            if !real.is_empty() {
+                for (local, &(ci, slot, _)) in body.first_charge_slot.iter().enumerate() {
+                    let Some(&chg) = real.get(ci as usize) else {
                         continue;
                     };
-                    let src = local as usize * inst_w + l;
-                    let dst = (dense as usize * m + q) * w + lane;
-                    if src < scratch.outs.len() && dst < out.len() {
-                        out[dst] = scratch.outs[src];
+                    if !skip_charges.get(chg).copied().unwrap_or(false) {
+                        continue;
                     }
+                    if let Some((param, scale)) = inst.slots[slot as usize].param_derivative() {
+                        qe.push((local as u32, param, scale, (n_devs + chg) as u32));
+                    }
+                }
+            }
+            qo.push(qe.len() as u32);
+        }
+        cur_off.push(co);
+        cur_entries.push(ce);
+        chg_off.push(qo);
+        chg_entries.push(qe);
+    }
+
+    let j_metas = collect_ekv_junctions(netlist, skip_devices);
+    let mut junction_rows = Vec::new();
+    let junction_prog = if !j_metas.is_empty() {
+        let (_, jpart) = build_junction_template_programs()?;
+        for meta in j_metas {
+            if !skip_charges.get(meta.charge_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            covered_sources[n_devs + meta.charge_idx] = true;
+            let mut prows = Vec::new();
+            for (local, b) in meta.bindings.iter().enumerate() {
+                if let Some((param, scale)) = b.param_derivative() {
+                    prows.push((local as u32, param, scale));
+                }
+            }
+            if !prows.is_empty() {
+                junction_rows.push((
+                    HbJunctionInst {
+                        ports: meta.ports,
+                        bindings: meta.bindings,
+                        val_out: 0,
+                        deriv_out: 0,
+                    },
+                    (n_devs + meta.charge_idx) as u32,
+                    prows,
+                ));
+            }
+        }
+        if junction_rows.is_empty() {
+            None
+        } else {
+            Some(jpart)
+        }
+    } else {
+        None
+    };
+
+    if !covered_sources.iter().any(|&b| b) {
+        return None;
+    }
+
+    Some(TemplatedHbPartials {
+        cur_programs,
+        chg_programs,
+        shape_instances,
+        ports,
+        slots,
+        cur_off,
+        cur_entries,
+        chg_off,
+        chg_entries,
+        junction_prog,
+        junction_rows,
+        covered_sources,
+    })
+}
+
+/// Evaluates [`TemplatedHbPartials`] over `m` HB time samples for one corner `lane`,
+/// accumulating `-w_nl * dR/dp` into `grad`. Zero heap allocations after warm-up.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_hb_partials_sampled_into(
+    tpl: &TemplatedHbPartials,
+    node_row: &[u32],
+    vt: &[f64],
+    m: usize,
+    w: usize,
+    lane: usize,
+    params: &[f64],
+    n_params: usize,
+    w_nl: &[f64],
+    scratch: &mut ForwardEvalScratch,
+    grad: &mut [f64],
+) -> Result<(), crate::CircuitError> {
+    use ekv_slot::COUNT;
+    let kernel = crate::dc_simd::RealKernel::Scalar;
+    let inst_w = kernel.width().max(1);
+    let n_in = 3 + COUNT;
+    if scratch.vars.len() < n_in * inst_w {
+        scratch.vars.resize(n_in * inst_w, 0.0);
+    }
+    scratch.var_ptrs.clear();
+    for i in 0..n_in {
+        scratch
+            .var_ptrs
+            .push(unsafe { scratch.vars.as_ptr().add(i * inst_w) });
+    }
+
+    for shape in 0..tpl.cur_programs.len() {
+        let cur_prog = &tpl.cur_programs[shape];
+        let chg_prog = &tpl.chg_programs[shape];
+        let n_cur_out = cur_prog.output_count();
+        let n_chg_out = chg_prog.output_count();
+        let ce = &tpl.cur_entries[shape];
+        let qe = &tpl.chg_entries[shape];
+        let run_cur = n_cur_out > 0 && !ce.is_empty();
+        let run_chg = n_chg_out > 0 && !qe.is_empty();
+        if !run_cur && !run_chg {
+            continue;
+        }
+        let insts = &tpl.shape_instances[shape];
+        if insts.is_empty() {
+            continue;
+        }
+        let need_outs = n_cur_out.max(n_chg_out);
+        if scratch.outs.len() < need_outs * inst_w {
+            scratch.outs.resize(need_outs * inst_w, 0.0);
+        }
+        let co = &tpl.cur_off[shape];
+        let qo = &tpl.chg_off[shape];
+
+        for q in 0..m {
+            for lane0 in (0..insts.len()).step_by(inst_w) {
+                for l in 0..inst_w {
+                    let inst = *insts
+                        .get(lane0 + l)
+                        .unwrap_or_else(|| insts.last().unwrap());
+                    let ports = tpl.ports[inst as usize];
+                    let at = |node: NodeId| -> f64 {
+                        match node_row.get(node.0 as usize) {
+                            Some(&row) if row != u32::MAX => {
+                                let src = (row as usize * m + q) * w + lane;
+                                vt.get(src).copied().unwrap_or(0.0)
+                            }
+                            _ => 0.0,
+                        }
+                    };
+                    scratch.vars[l] = at(ports[0][0]) - at(ports[0][1]);
+                    scratch.vars[inst_w + l] = at(ports[1][0]) - at(ports[1][1]);
+                    scratch.vars[2 * inst_w + l] = at(ports[2][0]) - at(ports[2][1]);
+                    let bindings = &tpl.slots[inst as usize];
+                    let row = lane * n_params;
+                    for k in 0..COUNT {
+                        scratch.vars[(3 + k) * inst_w + l] = match bindings.get(k) {
+                            Some(b) => b.resolve(&params[row..row + n_params]),
+                            None => 0.0,
+                        };
+                    }
+                }
+                if run_cur {
+                    scratch.out_ptrs.clear();
+                    for k in 0..n_cur_out {
+                        scratch
+                            .out_ptrs
+                            .push(unsafe { scratch.outs.as_mut_ptr().add(k * inst_w) });
+                    }
+                    cur_prog.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
+                    for l in 0..inst_w {
+                        let pos = lane0 + l;
+                        if pos >= insts.len() {
+                            break;
+                        }
+                        let lo = co[pos] as usize;
+                        let hi = co[pos + 1] as usize;
+                        for &(local, param, scale, spec) in &ce[lo..hi] {
+                            let val = scratch.outs[local as usize * inst_w + l];
+                            let wt = w_nl[(spec as usize * m + q) * w + lane];
+                            grad[param as usize * w + lane] -= wt * val * scale;
+                        }
+                    }
+                }
+                if run_chg {
+                    scratch.out_ptrs.clear();
+                    for k in 0..n_chg_out {
+                        scratch
+                            .out_ptrs
+                            .push(unsafe { scratch.outs.as_mut_ptr().add(k * inst_w) });
+                    }
+                    chg_prog.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
+                    for l in 0..inst_w {
+                        let pos = lane0 + l;
+                        if pos >= insts.len() {
+                            break;
+                        }
+                        let lo = qo[pos] as usize;
+                        let hi = qo[pos + 1] as usize;
+                        for &(local, param, scale, spec) in &qe[lo..hi] {
+                            let val = scratch.outs[local as usize * inst_w + l];
+                            let wt = w_nl[(spec as usize * m + q) * w + lane];
+                            grad[param as usize * w + lane] -= wt * val * scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(jprog) = &tpl.junction_prog {
+        let j_in = 5usize;
+        if scratch.vars.len() < j_in {
+            scratch.vars.resize(j_in, 0.0);
+        }
+        if scratch.outs.len() < 4 {
+            scratch.outs.resize(4, 0.0);
+        }
+        scratch.var_ptrs.clear();
+        for i in 0..j_in {
+            scratch.var_ptrs.push(unsafe { scratch.vars.as_ptr().add(i) });
+        }
+        scratch.out_ptrs.clear();
+        for i in 0..4 {
+            scratch.out_ptrs.push(unsafe { scratch.outs.as_mut_ptr().add(i) });
+        }
+        let prow = &params[lane * n_params..(lane + 1) * n_params];
+        for (j, spec, prows) in &tpl.junction_rows {
+            for k in 0..4 {
+                scratch.vars[1 + k] = j.bindings[k].resolve(prow);
+            }
+            for q in 0..m {
+                let at = |node: NodeId| -> f64 {
+                    match node_row.get(node.0 as usize) {
+                        Some(&row) if row != u32::MAX => {
+                            let src = (row as usize * m + q) * w + lane;
+                            vt.get(src).copied().unwrap_or(0.0)
+                        }
+                        _ => 0.0,
+                    }
+                };
+                scratch.vars[0] = at(j.ports[0]) - at(j.ports[1]);
+                jprog.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, 1)?;
+                let wt = w_nl[(*spec as usize * m + q) * w + lane];
+                for &(local, param, scale) in prows {
+                    let val = scratch.outs[local as usize];
+                    grad[param as usize * w + lane] -= wt * val * scale;
                 }
             }
         }

@@ -38,8 +38,10 @@ pub mod device_template;
 pub mod ekv;
 mod freq_contract;
 pub mod hb;
+pub mod hb_auto;
 pub mod hb_fft;
 mod hb_kernels;
+pub mod hb_pac;
 pub mod netlist;
 pub mod noise;
 pub mod sag;
@@ -150,7 +152,11 @@ pub use hb::{
     harmonic_dbm, harmonic_mag_phase, thd, HarmonicBalancePlan, HbBatchResult, HbConfig,
     HbLinearSolver,
 };
+pub use hb_auto::{
+    AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary,
+};
 pub use hb_fft::{default_samples, minimal_samples, RealFftPlan};
+pub use hb_pac::{conversion_gain, HbPacConfig, HbPacPlan};
 pub use netlist::{
     BranchId, ElemValue, Element, MutualInductance, Netlist, NodeId, Subcircuit, GND,
 };
