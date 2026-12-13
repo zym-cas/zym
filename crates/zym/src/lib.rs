@@ -153,12 +153,14 @@ pub use zym_circuit::MutualInductance;
 /// Unified SIMD backend selection shared by the AC/DC/transient/MNA engines.
 pub use zym_circuit::SimdMode;
 /// Compiled lockstep harmonic balance (periodic steady state), HB-PAC frequency
-/// conversion, and Autonomous Oscillator PSS with exact adjoints.
+/// conversion, Autonomous Oscillator PSS, cyclostationary HB-PNOISE, and PPV phase noise
+/// with exact adjoints.
 pub use zym_circuit::{
     conversion_gain, default_samples, harmonic_dbm, harmonic_mag_phase, minimal_samples, thd,
     AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary,
-    HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan,
-    RealFftPlan,
+    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult,
+    AutonomousPnoiseSummary, HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver,
+    HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, HbPnoiseResult, RealFftPlan,
 };
 /// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
 pub use zym_circuit::{

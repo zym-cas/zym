@@ -624,6 +624,8 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyHarmonicBalancePlan>()?;
     m.add_class::<circuit::PyHbPacPlan>()?;
     m.add_class::<circuit::PyAutonomousHbPlan>()?;
+    m.add_class::<circuit::PyHbPnoisePlan>()?;
+    m.add_class::<circuit::PyAutonomousPnoisePlan>()?;
     m.add_class::<circuit::PySpiceCircuit>()?;
     m.add_class::<dae::PyParamBinding>()?;
     m.add_class::<dae::PyKernelTemplateDef>()?;

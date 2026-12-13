@@ -923,6 +923,54 @@ class NonlinearNetlist:
         rel_tol_v: float = ...,
         min_amplitude: float = ...,
     ) -> AutonomousHbPlan: ...
+    def compile_hb_pnoise_plan(
+        self,
+        f0: float,
+        harmonics: int,
+        out_p: int,
+        out_n: int = ...,
+        output_sideband: int = ...,
+        input_source: Optional[int] = ...,
+        input_sideband: int = ...,
+        image_sideband: Optional[int] = ...,
+        r_source: Optional[float] = ...,
+        r_source_element: Optional[int] = ...,
+        temp_k: float = ...,
+        f_floor: float = ...,
+        n_samples: Optional[int] = ...,
+        linear_solver: str = ...,
+        max_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        abs_tol_i: float = ...,
+        max_step_v: float = ...,
+        gmin: float = ...,
+        dc_warm_start: bool = ...,
+        enable_continuation: bool = ...,
+        gmres_tol: float = ...,
+        gmres_max_iters: int = ...,
+        mode: str = ...,
+    ) -> HbPnoisePlan: ...
+    def compile_autonomous_pnoise_plan(
+        self,
+        f0_hint: float,
+        harmonics: int,
+        phase_unknown: Optional[int] = ...,
+        t_stop: Optional[float] = ...,
+        n_steps: int = ...,
+        kick_node: Optional[int] = ...,
+        kick_v: float = ...,
+        f0_guess: Optional[float] = ...,
+        x_init: Optional[list[float]] = ...,
+        max_iters: int = ...,
+        abs_tol_i: float = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        min_amplitude: float = ...,
+        temp_k: float = ...,
+        f_floor: float = ...,
+        supply_sources: Optional[list[int]] = ...,
+    ) -> AutonomousPnoisePlan: ...
     def compile_transient_plan(
         self,
         method: str = ...,
@@ -1046,6 +1094,37 @@ class SpiceCircuit:
         kick_node: Optional[int] = ...,
         kick_v: float = ...,
     ) -> AutonomousHbPlan: ...
+    def pnoise_frequencies(self) -> Optional[list[float]]: ...
+    def compile_hb_pnoise_plan(
+        self,
+        out_p: Optional[int] = ...,
+        out_n: Optional[int] = ...,
+        f0: Optional[float] = ...,
+        harmonics: Optional[int] = ...,
+        output_sideband: Optional[int] = ...,
+        input_source: Optional[int] = ...,
+        input_sideband: Optional[int] = ...,
+        image_sideband: Optional[int] = ...,
+        r_source: Optional[float] = ...,
+        r_source_element: Optional[int] = ...,
+        temp_k: float = ...,
+        f_floor: float = ...,
+        linear_solver: str = ...,
+        mode: str = ...,
+    ) -> HbPnoisePlan: ...
+    def compile_autonomous_pnoise_plan(
+        self,
+        f0_hint: Optional[float] = ...,
+        harmonics: Optional[int] = ...,
+        phase_unknown: Optional[int] = ...,
+        t_stop: Optional[float] = ...,
+        n_steps: int = ...,
+        kick_node: Optional[int] = ...,
+        kick_v: float = ...,
+        temp_k: float = ...,
+        f_floor: float = ...,
+        supply_sources: Optional[list[int]] = ...,
+    ) -> AutonomousPnoisePlan: ...
 
 def parse_spice(
     text: str,
@@ -1560,6 +1639,117 @@ class AutonomousHbPlan:
         n_corners: int,
         out_f_osc_hz: Any,
         out_grads: Any,
+    ) -> int: ...
+
+
+class HbPnoisePlan:
+    """Compiled driven cyclostationary HB-PNOISE plan + O(1) coupled HB->PNOISE adjoint."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def harmonics(self) -> int: ...
+    @property
+    def spectrum_len(self) -> int: ...
+    @property
+    def num_samples(self) -> int: ...
+    @property
+    def fundamental(self) -> float: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_noise_sources(self) -> int: ...
+    @property
+    def device_names(self) -> list[str]: ...
+    def solve_single(self, params: Any, freqs_hz: Any) -> dict[str, Any]: ...
+    def solve_pnoise_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        out_psd: Any,
+        *,
+        out_nf_ssb_db: Any = ...,
+        out_nf_dsb_db: Any = ...,
+        out_gain_re: Any = ...,
+        out_gain_im: Any = ...,
+        out_device_psd: Any = ...,
+    ) -> float: ...
+    def solve_pnoise_vjp_into(
+        self,
+        params: Any,
+        freqs_hz: Any,
+        psd_cot: Any,
+        out_psd: Any,
+        out_grads: Any,
+        *,
+        rms_cot: float = ...,
+        nf_ssb_db_cot: Any = ...,
+        nf_dsb_db_cot: Any = ...,
+        out_nf_ssb_db: Any = ...,
+        out_nf_dsb_db: Any = ...,
+    ) -> float: ...
+
+
+class AutonomousPnoisePlan:
+    """Compiled Autonomous Oscillator PPV Phase-Noise plan + exact O(1) adjoint."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def harmonics(self) -> int: ...
+    @property
+    def spectrum_len(self) -> int: ...
+    @property
+    def total_unknowns(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_noise_sources(self) -> int: ...
+    @property
+    def device_names(self) -> list[str]: ...
+    def solve_single(self, params: Any, offsets_hz: Any) -> dict[str, Any]: ...
+    def solve_into(
+        self,
+        params: Any,
+        offsets_hz: Any,
+        out_spectrum: Any,
+        out_pn_linear: Any,
+        *,
+        out_dbc: Any = ...,
+        out_white_dbc: Any = ...,
+        out_flicker_dbc: Any = ...,
+        out_fom_db: Any = ...,
+        out_device_pn: Any = ...,
+    ) -> dict[str, Any]: ...
+    def solve_pnoise_vjp_into(
+        self,
+        params: Any,
+        offsets_hz: Any,
+        pn_linear_cot: Any,
+        out_spectrum: Any,
+        out_pn_linear: Any,
+        out_grads: Any,
+        *,
+        dbc_cot: Any = ...,
+        fom_cot: Any = ...,
+        f_osc_cot: float = ...,
+        x_bar: Any = ...,
+        out_dbc: Any = ...,
+        out_fom_db: Any = ...,
+    ) -> dict[str, Any]: ...
+    def solve_sweep_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        offsets_hz: Any,
+        out_f_osc_hz: Any,
+        out_dbc: Any,
+        *,
+        out_fom_db: Any = ...,
     ) -> int: ...
 
 

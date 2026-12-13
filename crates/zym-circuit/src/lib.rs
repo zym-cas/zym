@@ -39,9 +39,11 @@ pub mod ekv;
 mod freq_contract;
 pub mod hb;
 pub mod hb_auto;
+pub mod hb_auto_pnoise;
 pub mod hb_fft;
 mod hb_kernels;
 pub mod hb_pac;
+pub mod hb_pnoise;
 pub mod netlist;
 pub mod noise;
 pub mod sag;
@@ -155,8 +157,12 @@ pub use hb::{
 pub use hb_auto::{
     AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary,
 };
+pub use hb_auto_pnoise::{
+    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult, AutonomousPnoiseSummary,
+};
 pub use hb_fft::{default_samples, minimal_samples, RealFftPlan};
 pub use hb_pac::{conversion_gain, HbPacConfig, HbPacPlan};
+pub use hb_pnoise::{HbPnoiseConfig, HbPnoisePlan, HbPnoiseResult};
 pub use netlist::{
     BranchId, ElemValue, Element, MutualInductance, Netlist, NodeId, Subcircuit, GND,
 };

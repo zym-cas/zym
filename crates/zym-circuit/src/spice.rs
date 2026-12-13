@@ -123,6 +123,22 @@ pub enum SpiceAnalysis {
         harmonics: usize,
         phase_node: Option<NodeId>,
     },
+    /// `.pnoise v(out[,ref]) dec|oct|lin npts fstart fstop [sb=k] [src=Vname] [insb=l] [imgsb=m] [rs=val]`
+    /// or `.pnoise [auto|osc] dec|oct|lin npts fstart fstop`
+    Pnoise {
+        autonomous: bool,
+        out_p: NodeId,
+        out_n: NodeId,
+        output_sideband: isize,
+        input_source: Option<usize>,
+        input_sideband: isize,
+        image_sideband: Option<isize>,
+        r_source: Option<f64>,
+        sweep: SpiceSweep,
+        n_points: usize,
+        f_start: f64,
+        f_stop: f64,
+    },
     /// `.noise v(out[,ref]) src dec|oct|lin npts fstart fstop`
     Noise {
         out_p: NodeId,
@@ -188,32 +204,24 @@ impl SpiceCircuit {
                 ..
             } = *analysis
             {
-                let mut out = Vec::new();
-                if n_points == 0 || !(f_start > 0.0) || !(f_stop > 0.0) {
-                    return Some(out);
-                }
-                match sweep {
-                    SpiceSweep::Dec => {
-                        let count = ((f_stop / f_start).log10() * n_points as f64).floor() as usize;
-                        for k in 0..=count {
-                            out.push(f_start * 10f64.powf(k as f64 / n_points as f64));
-                        }
-                    }
-                    SpiceSweep::Oct => {
-                        let count = ((f_stop / f_start).log2() * n_points as f64).floor() as usize;
-                        for k in 0..=count {
-                            out.push(f_start * 2f64.powf(k as f64 / n_points as f64));
-                        }
-                    }
-                    SpiceSweep::Lin => {
-                        let step = (f_stop - f_start) / n_points as f64;
-                        let count = ((f_stop - f_start) / step).floor() as usize;
-                        for k in 0..=count {
-                            out.push(f_start + step * k as f64);
-                        }
-                    }
-                }
-                return Some(out);
+                return Some(expand_sweep_frequencies(sweep, n_points, f_start, f_stop));
+            }
+        }
+        None
+    }
+
+    /// Frequencies / offsets of the first `.pnoise` directive, in Hz.
+    pub fn pnoise_frequencies(&self) -> Option<Vec<f64>> {
+        for analysis in &self.analyses {
+            if let SpiceAnalysis::Pnoise {
+                sweep,
+                n_points,
+                f_start,
+                f_stop,
+                ..
+            } = *analysis
+            {
+                return Some(expand_sweep_frequencies(sweep, n_points, f_start, f_stop));
             }
         }
         None
@@ -239,6 +247,40 @@ impl SpiceCircuit {
             .find(|(n, _)| *n == key)
             .map(|&(_, v)| v)
     }
+}
+
+fn expand_sweep_frequencies(
+    sweep: SpiceSweep,
+    n_points: usize,
+    f_start: f64,
+    f_stop: f64,
+) -> Vec<f64> {
+    let mut out = Vec::new();
+    if n_points == 0 || !(f_start > 0.0) || !(f_stop > 0.0) {
+        return out;
+    }
+    match sweep {
+        SpiceSweep::Dec => {
+            let count = ((f_stop / f_start).log10() * n_points as f64).floor() as usize;
+            for k in 0..=count {
+                out.push(f_start * 10f64.powf(k as f64 / n_points as f64));
+            }
+        }
+        SpiceSweep::Oct => {
+            let count = ((f_stop / f_start).log2() * n_points as f64).floor() as usize;
+            for k in 0..=count {
+                out.push(f_start * 2f64.powf(k as f64 / n_points as f64));
+            }
+        }
+        SpiceSweep::Lin => {
+            let step = (f_stop - f_start) / n_points as f64;
+            let count = ((f_stop - f_start) / step).floor() as usize;
+            for k in 0..=count {
+                out.push(f_start + step * k as f64);
+            }
+        }
+    }
+    out
 }
 
 /// Every failure mode of the SPICE frontend.
@@ -1360,6 +1402,115 @@ impl<'a> Parser<'a> {
                     f0_hint,
                     harmonics,
                     phase_node,
+                });
+                Ok(())
+            }
+            ".pnoise" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 4 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".pnoise needs `[v(out[,ref])|auto] dec|oct|lin n fstart fstop ...`"
+                            .into(),
+                    });
+                }
+                let t0_low = tokens[0].to_ascii_lowercase();
+                let (autonomous, out_p, out_n, sweep_idx) = if t0_low == "auto" || t0_low == "osc" {
+                    (true, GND, GND, 1usize)
+                } else if t0_low == "dec" || t0_low == "oct" || t0_low == "lin" {
+                    (true, GND, GND, 0usize)
+                } else {
+                    let (op, on) = self.parse_voltage_probe(scope, line.number, &tokens[0])?;
+                    (false, op, on, 1usize)
+                };
+                if sweep_idx + 3 >= tokens.len() {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".pnoise sweep needs `dec|oct|lin n fstart fstop`".into(),
+                    });
+                }
+                let sweep = match tokens[sweep_idx].to_ascii_lowercase().as_str() {
+                    "dec" => SpiceSweep::Dec,
+                    "oct" => SpiceSweep::Oct,
+                    "lin" => SpiceSweep::Lin,
+                    other => {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".pnoise sweep kind '{other}' must be dec, oct or lin"),
+                        })
+                    }
+                };
+                let n_points = tokens[sweep_idx + 1].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                    line: line.number,
+                    message: format!(".pnoise point count '{}' is not an integer", tokens[sweep_idx + 1]),
+                })?;
+                let f_start = parse_engineering(&tokens[sweep_idx + 2]).ok_or_else(|| {
+                    SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".pnoise fstart '{}' is not numeric", tokens[sweep_idx + 2]),
+                    }
+                })?;
+                let f_stop = parse_engineering(&tokens[sweep_idx + 3]).ok_or_else(|| {
+                    SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".pnoise fstop '{}' is not numeric", tokens[sweep_idx + 3]),
+                    }
+                })?;
+                if !(f_start.is_finite() && f_stop.is_finite() && f_start > 0.0 && f_stop > 0.0) {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".pnoise frequencies must be finite and positive".into(),
+                    });
+                }
+                let mut output_sideband = 0isize;
+                let mut input_source = None;
+                let mut input_sideband = 0isize;
+                let mut image_sideband = None;
+                let mut r_source = None;
+                for tok in &tokens[sweep_idx + 4..] {
+                    let lower = tok.to_ascii_lowercase();
+                    if let Some(val) = lower.strip_prefix("sb=") {
+                        output_sideband = val.parse::<isize>().map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".pnoise sb '{val}' is not an integer"),
+                        })?;
+                    } else if let Some(val) = lower.strip_prefix("insb=") {
+                        input_sideband = val.parse::<isize>().map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".pnoise insb '{val}' is not an integer"),
+                        })?;
+                    } else if let Some(val) = lower.strip_prefix("imgsb=") {
+                        image_sideband = Some(val.parse::<isize>().map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".pnoise imgsb '{val}' is not an integer"),
+                        })?);
+                    } else if let Some(val) = lower.strip_prefix("src=").and_then(|_| tok.split_once('=')).map(|(_, v)| v) {
+                        input_source = Some(self.sense_element(scope, line.number, val)?);
+                    } else if let Some(val) = lower.strip_prefix("rs=").and_then(|_| tok.split_once('=')).map(|(_, v)| v) {
+                        r_source = Some(parse_engineering(val).ok_or_else(|| SpiceError::ExprParse {
+                            line: line.number,
+                            message: format!(".pnoise rs '{val}' is not numeric"),
+                        })?);
+                    } else {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: format!("unexpected .pnoise option '{tok}'"),
+                        });
+                    }
+                }
+                self.analyses.push(SpiceAnalysis::Pnoise {
+                    autonomous,
+                    out_p,
+                    out_n,
+                    output_sideband,
+                    input_source,
+                    input_sideband,
+                    image_sideband,
+                    r_source,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
                 });
                 Ok(())
             }

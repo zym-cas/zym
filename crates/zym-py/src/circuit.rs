@@ -7,9 +7,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
     AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbSummary,
-    BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan, HbBatchResult,
-    HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan, Netlist, NodeId, NoiseConfig, NoisePlan,
-    NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseSummary, BodeLossKind,
+    CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan, HbBatchResult, HbConfig,
+    HbLinearSolver, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, Netlist, NodeId,
+    NoiseConfig, NoisePlan, NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan,
+    SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -2014,6 +2016,162 @@ impl PyNonlinearNetlist {
         };
         let plan = AutonomousHbPlan::compile(&self.net, &cfg).map_err(map_error)?;
         Ok(PyAutonomousHbPlan { plan })
+    }
+
+    /// Compiles a driven cyclostationary HB-PNOISE plan.
+    #[pyo3(signature = (
+        f0,
+        harmonics,
+        out_p,
+        out_n=0u32,
+        output_sideband=0isize,
+        input_source=None,
+        input_sideband=0isize,
+        image_sideband=None,
+        r_source=None,
+        r_source_element=None,
+        temp_k=300.15,
+        f_floor=1e-3,
+        n_samples=None,
+        linear_solver="auto",
+        max_iters=50usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        abs_tol_i=1e-11,
+        max_step_v=2.0,
+        gmin=1e-12,
+        dc_warm_start=true,
+        enable_continuation=true,
+        gmres_tol=1e-9,
+        gmres_max_iters=120usize,
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_hb_pnoise_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        out_p: u32,
+        out_n: u32,
+        output_sideband: isize,
+        input_source: Option<usize>,
+        input_sideband: isize,
+        image_sideband: Option<isize>,
+        r_source: Option<f64>,
+        r_source_element: Option<usize>,
+        temp_k: f64,
+        f_floor: f64,
+        n_samples: Option<usize>,
+        linear_solver: &str,
+        max_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        enable_continuation: bool,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyHbPnoisePlan> {
+        let hb = hb_config(
+            f0,
+            harmonics,
+            n_samples,
+            linear_solver,
+            max_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            dc_warm_start,
+            enable_continuation,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let mut cfg = HbPnoiseConfig::new(f0, harmonics, NodeId(out_p), NodeId(out_n))
+            .with_hb_config(hb)
+            .with_output_sideband(output_sideband)
+            .with_temp_k(temp_k)
+            .with_f_floor(f_floor);
+        cfg.input_source = input_source;
+        cfg.input_sideband = input_sideband;
+        cfg.image_sideband = image_sideband;
+        cfg.r_source = r_source;
+        cfg.r_source_element = r_source_element;
+        let plan = HbPnoisePlan::compile(&self.net, &cfg).map_err(map_error)?;
+        Ok(PyHbPnoisePlan { plan })
+    }
+
+    /// Compiles an autonomous oscillator PPV phase-noise plan.
+    #[pyo3(signature = (
+        f0_hint,
+        harmonics,
+        phase_unknown=None,
+        t_stop=None,
+        n_steps=4096usize,
+        kick_node=None,
+        kick_v=5e-3,
+        f0_guess=None,
+        x_init=None,
+        max_iters=60usize,
+        abs_tol_i=1e-12,
+        abs_tol_v=1e-11,
+        rel_tol_v=1e-11,
+        min_amplitude=1e-4,
+        temp_k=300.15,
+        f_floor=1e-3,
+        supply_sources=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_autonomous_pnoise_plan(
+        &self,
+        f0_hint: f64,
+        harmonics: usize,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: usize,
+        kick_node: Option<u32>,
+        kick_v: f64,
+        f0_guess: Option<f64>,
+        x_init: Option<Vec<f64>>,
+        max_iters: usize,
+        abs_tol_i: f64,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        min_amplitude: f64,
+        temp_k: f64,
+        f_floor: f64,
+        supply_sources: Option<Vec<usize>>,
+    ) -> PyResult<PyAutonomousPnoisePlan> {
+        let mut auto_cfg = AutonomousHbConfig::new(f0_hint, harmonics)
+            .with_max_iters(max_iters)
+            .with_min_amplitude(min_amplitude);
+        auto_cfg.phase_unknown = phase_unknown;
+        auto_cfg.abs_tol_i = abs_tol_i;
+        auto_cfg.abs_tol_v = abs_tol_v;
+        auto_cfg.rel_tol_v = rel_tol_v;
+        auto_cfg.startup = match (f0_guess, x_init) {
+            (Some(f0_hz), Some(x_init)) => AutoStartup::Guess { f0_hz, x_init },
+            (None, None) => AutoStartup::TransientFft {
+                t_stop,
+                n_steps,
+                kick_node,
+                kick_v,
+            },
+            _ => return Err(value("f0_guess and x_init must both be provided for Guess startup")),
+        };
+        let mut cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
+            .with_temp_k(temp_k)
+            .with_f_floor(f_floor);
+        if let Some(sups) = supply_sources {
+            cfg = cfg.with_supply_sources(sups);
+        }
+        let plan = AutonomousPnoisePlan::compile(&self.net, &cfg).map_err(map_error)?;
+        Ok(PyAutonomousPnoisePlan { plan })
     }
 }
 
@@ -4030,6 +4188,531 @@ impl PyAutonomousHbPlan {
     }
 }
 
+fn auto_pnoise_summary_dict(py: Python<'_>, s: &AutonomousPnoiseSummary) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("f_osc_hz", s.hb.f_osc_hz)?;
+    d.set_item("omega0", s.hb.omega0)?;
+    d.set_item("phase_unknown", s.hb.phase_unknown)?;
+    d.set_item("iterations", s.hb.iterations)?;
+    d.set_item("residual_inf", s.hb.residual_inf)?;
+    d.set_item("converged", s.hb.converged)?;
+    d.set_item("ppv_norm_c", s.ppv_norm_c)?;
+    d.set_item("f_corner_1f3_hz", s.f_corner_1f3_hz)?;
+    d.set_item("p_dc_w", s.p_dc_w)?;
+    d.set_item("ppv_null_residual", s.ppv_null_residual)?;
+    d.set_item("biortho_error", s.biortho_error)?;
+    Ok(d.into())
+}
+
+/// Compiled driven cyclostationary HB-PNOISE plan + O(1) coupled HB->PNOISE adjoint.
+#[pyclass(name = "HbPnoisePlan", module = "zym")]
+pub struct PyHbPnoisePlan {
+    plan: HbPnoisePlan,
+}
+
+#[pymethods]
+impl PyHbPnoisePlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn harmonics(&self) -> usize {
+        self.plan.num_harmonics()
+    }
+
+    #[getter]
+    fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[getter]
+    fn num_samples(&self) -> usize {
+        self.plan.num_samples()
+    }
+
+    #[getter]
+    fn fundamental(&self) -> f64 {
+        self.plan.fundamental()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn num_noise_sources(&self) -> usize {
+        self.plan.num_noise_sources()
+    }
+
+    #[getter]
+    fn device_names(&self) -> Vec<String> {
+        self.plan
+            .device_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Forward HB-PNOISE returning a full result dict.
+    #[pyo3(signature = (params, freqs_hz))]
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let res = py
+            .detach(|| self.plan.solve_single(&params, &freqs))
+            .map_err(map_error)?;
+        let d = PyDict::new(py);
+        d.set_item("freqs_hz", f64_array(py, &res.freqs_hz)?)?;
+        d.set_item("out_psd", f64_array(py, &res.out_psd)?)?;
+        d.set_item("out_rms", res.out_rms)?;
+        d.set_item("nf_ssb_db", f64_array(py, &res.nf_ssb_db)?)?;
+        d.set_item("nf_dsb_db", f64_array(py, &res.nf_dsb_db)?)?;
+        d.set_item("gain_re", f64_array(py, &res.gain_re)?)?;
+        d.set_item("gain_im", f64_array(py, &res.gain_im)?)?;
+        d.set_item("device_psd", f64_array(py, &res.device_psd)?)?;
+        d.set_item("device_names", res.device_names)?;
+        Ok(d.into())
+    }
+
+    /// Zero-allocation forward HB-PNOISE sweep into preallocated NumPy buffers.
+    #[pyo3(signature = (
+        params,
+        freqs_hz,
+        out_psd,
+        *,
+        out_nf_ssb_db=None,
+        out_nf_dsb_db=None,
+        out_gain_re=None,
+        out_gain_im=None,
+        out_device_psd=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pnoise_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+        out_psd: &Bound<'_, PyAny>,
+        out_nf_ssb_db: Option<&Bound<'_, PyAny>>,
+        out_nf_dsb_db: Option<&Bound<'_, PyAny>>,
+        out_gain_re: Option<&Bound<'_, PyAny>>,
+        out_gain_im: Option<&Bound<'_, PyAny>>,
+        out_device_psd: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<f64> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let nf = freqs.len();
+        let n_src = self.plan.num_noise_sources();
+        let out_psd = output_f64_flat_mut(out_psd, nf)?;
+        let mut ssb_dummy = [];
+        let out_ssb = match out_nf_ssb_db {
+            Some(b) => output_f64_flat_mut(b, nf)?,
+            None => &mut ssb_dummy,
+        };
+        let mut dsb_dummy = [];
+        let out_dsb = match out_nf_dsb_db {
+            Some(b) => output_f64_flat_mut(b, nf)?,
+            None => &mut dsb_dummy,
+        };
+        let mut gr_dummy = [];
+        let out_gr = match out_gain_re {
+            Some(b) => output_f64_flat_mut(b, nf)?,
+            None => &mut gr_dummy,
+        };
+        let mut gi_dummy = [];
+        let out_gi = match out_gain_im {
+            Some(b) => output_f64_flat_mut(b, nf)?,
+            None => &mut gi_dummy,
+        };
+        let out_dev = match out_device_psd {
+            Some(b) => Some(output_f64_flat_mut(b, nf * n_src)?),
+            None => None,
+        };
+        py.detach(|| {
+            self.plan.solve_pnoise_into(
+                &params,
+                &freqs,
+                out_psd,
+                out_ssb,
+                out_dsb,
+                out_gr,
+                out_gi,
+                out_dev,
+            )
+        })
+        .map_err(map_error)
+    }
+
+    /// Exact coupled HB->PNOISE total-derivative VJP into preallocated NumPy buffers.
+    #[pyo3(signature = (
+        params,
+        freqs_hz,
+        psd_cot,
+        out_psd,
+        out_grads,
+        *,
+        rms_cot=0.0,
+        nf_ssb_db_cot=None,
+        nf_dsb_db_cot=None,
+        out_nf_ssb_db=None,
+        out_nf_dsb_db=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pnoise_vjp_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        freqs_hz: &Bound<'_, PyAny>,
+        psd_cot: &Bound<'_, PyAny>,
+        out_psd: &Bound<'_, PyAny>,
+        out_grads: &Bound<'_, PyAny>,
+        rms_cot: f64,
+        nf_ssb_db_cot: Option<&Bound<'_, PyAny>>,
+        nf_dsb_db_cot: Option<&Bound<'_, PyAny>>,
+        out_nf_ssb_db: Option<&Bound<'_, PyAny>>,
+        out_nf_dsb_db: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<f64> {
+        let params = input_f64s(params)?;
+        let freqs = input_f64s(freqs_hz)?;
+        let psd_cot = input_f64s(psd_cot)?;
+        let ssb_cot = match nf_ssb_db_cot {
+            Some(b) => Some(input_f64s(b)?),
+            None => None,
+        };
+        let dsb_cot = match nf_dsb_db_cot {
+            Some(b) => Some(input_f64s(b)?),
+            None => None,
+        };
+        let nf = freqs.len();
+        let n_p = self.plan.param_count();
+        let out_psd = output_f64_flat_mut(out_psd, nf)?;
+        let out_grads = output_f64_flat_mut(out_grads, n_p)?;
+        check_disjoint_slices(out_psd, out_grads)?;
+        let mut ssb_dummy = [];
+        let out_ssb = match out_nf_ssb_db {
+            Some(b) => output_f64_flat_mut(b, nf)?,
+            None => &mut ssb_dummy,
+        };
+        let mut dsb_dummy = [];
+        let out_dsb = match out_nf_dsb_db {
+            Some(b) => output_f64_flat_mut(b, nf)?,
+            None => &mut dsb_dummy,
+        };
+        py.detach(|| {
+            self.plan.solve_pnoise_vjp_into(
+                &params,
+                &freqs,
+                &psd_cot,
+                rms_cot,
+                ssb_cot.as_deref(),
+                dsb_cot.as_deref(),
+                out_psd,
+                out_ssb,
+                out_dsb,
+                out_grads,
+            )
+        })
+        .map_err(map_error)
+    }
+}
+
+/// Compiled Autonomous Oscillator PPV Phase-Noise plan + exact O(1) adjoint.
+#[pyclass(name = "AutonomousPnoisePlan", module = "zym")]
+pub struct PyAutonomousPnoisePlan {
+    plan: AutonomousPnoisePlan,
+}
+
+#[pymethods]
+impl PyAutonomousPnoisePlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn harmonics(&self) -> usize {
+        self.plan.harmonics()
+    }
+
+    #[getter]
+    fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[getter]
+    fn total_unknowns(&self) -> usize {
+        self.plan.total_unknowns()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.n_params()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn num_noise_sources(&self) -> usize {
+        self.plan.num_noise_sources()
+    }
+
+    #[getter]
+    fn device_names(&self) -> Vec<String> {
+        self.plan
+            .device_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Solves autonomous PSS + PPV phase noise for one parameter vector and offset grid.
+    #[pyo3(signature = (params, offsets_hz))]
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        offsets_hz: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let offsets = input_f64s(offsets_hz)?;
+        let res = py
+            .detach(|| self.plan.solve_single(&params, &offsets))
+            .map_err(map_error)?;
+        let d = PyDict::new(py);
+        d.set_item("f_osc_hz", res.summary.hb.f_osc_hz)?;
+        d.set_item("omega0", res.summary.hb.omega0)?;
+        d.set_item("phase_unknown", res.summary.hb.phase_unknown)?;
+        d.set_item("iterations", res.summary.hb.iterations)?;
+        d.set_item("residual_inf", res.summary.hb.residual_inf)?;
+        d.set_item("converged", res.summary.hb.converged)?;
+        d.set_item("ppv_norm_c", res.summary.ppv_norm_c)?;
+        d.set_item("f_corner_1f3_hz", res.summary.f_corner_1f3_hz)?;
+        d.set_item("p_dc_w", res.summary.p_dc_w)?;
+        d.set_item("ppv_null_residual", res.summary.ppv_null_residual)?;
+        d.set_item("biortho_error", res.summary.biortho_error)?;
+        d.set_item("spectrum", f64_array(py, &res.spectrum)?)?;
+        d.set_item("offsets_hz", f64_array(py, &res.offsets_hz)?)?;
+        d.set_item("pn_linear", f64_array(py, &res.pn_linear)?)?;
+        d.set_item("dbc_per_hz", f64_array(py, &res.dbc_per_hz)?)?;
+        d.set_item("white_dbc_per_hz", f64_array(py, &res.white_dbc_per_hz)?)?;
+        d.set_item("flicker_dbc_per_hz", f64_array(py, &res.flicker_dbc_per_hz)?)?;
+        d.set_item("fom_db", f64_array(py, &res.fom_db)?)?;
+        d.set_item("device_pn", f64_array(py, &res.device_pn)?)?;
+        d.set_item("device_names", res.device_names)?;
+        Ok(d.into())
+    }
+
+    /// Zero-allocation forward PPV solve into preallocated NumPy buffers.
+    #[pyo3(signature = (
+        params,
+        offsets_hz,
+        out_spectrum,
+        out_pn_linear,
+        *,
+        out_dbc=None,
+        out_white_dbc=None,
+        out_flicker_dbc=None,
+        out_fom_db=None,
+        out_device_pn=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        offsets_hz: &Bound<'_, PyAny>,
+        out_spectrum: &Bound<'_, PyAny>,
+        out_pn_linear: &Bound<'_, PyAny>,
+        out_dbc: Option<&Bound<'_, PyAny>>,
+        out_white_dbc: Option<&Bound<'_, PyAny>>,
+        out_flicker_dbc: Option<&Bound<'_, PyAny>>,
+        out_fom_db: Option<&Bound<'_, PyAny>>,
+        out_device_pn: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let offsets = input_f64s(offsets_hz)?;
+        let n_hb = self.plan.total_unknowns();
+        let noff = offsets.len();
+        let n_src = self.plan.num_noise_sources();
+        let out_sp = output_f64_flat_mut(out_spectrum, n_hb)?;
+        let out_lin = output_f64_flat_mut(out_pn_linear, noff)?;
+        check_disjoint_slices(out_sp, out_lin)?;
+        let mut dbc_dummy = [];
+        let out_dbc = match out_dbc {
+            Some(b) => output_f64_flat_mut(b, noff)?,
+            None => &mut dbc_dummy,
+        };
+        let mut wdbc_dummy = [];
+        let out_wdbc = match out_white_dbc {
+            Some(b) => output_f64_flat_mut(b, noff)?,
+            None => &mut wdbc_dummy,
+        };
+        let mut fdbc_dummy = [];
+        let out_fdbc = match out_flicker_dbc {
+            Some(b) => output_f64_flat_mut(b, noff)?,
+            None => &mut fdbc_dummy,
+        };
+        let mut fom_dummy = [];
+        let out_fom = match out_fom_db {
+            Some(b) => output_f64_flat_mut(b, noff)?,
+            None => &mut fom_dummy,
+        };
+        let out_dev = match out_device_pn {
+            Some(b) => Some(output_f64_flat_mut(b, noff * n_src)?),
+            None => None,
+        };
+        let s = py
+            .detach(|| {
+                self.plan.solve_into(
+                    &params,
+                    &offsets,
+                    out_sp,
+                    out_lin,
+                    out_dbc,
+                    out_wdbc,
+                    out_fdbc,
+                    out_fom,
+                    out_dev,
+                )
+            })
+            .map_err(map_error)?;
+        auto_pnoise_summary_dict(py, &s)
+    }
+
+    /// Exact O(1) autonomous PPV phase-noise & FoM VJP into preallocated NumPy buffers.
+    #[pyo3(signature = (
+        params,
+        offsets_hz,
+        pn_linear_cot,
+        out_spectrum,
+        out_pn_linear,
+        out_grads,
+        *,
+        dbc_cot=None,
+        fom_cot=None,
+        f_osc_cot=0.0,
+        x_bar=None,
+        out_dbc=None,
+        out_fom_db=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pnoise_vjp_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        offsets_hz: &Bound<'_, PyAny>,
+        pn_linear_cot: &Bound<'_, PyAny>,
+        out_spectrum: &Bound<'_, PyAny>,
+        out_pn_linear: &Bound<'_, PyAny>,
+        out_grads: &Bound<'_, PyAny>,
+        dbc_cot: Option<&Bound<'_, PyAny>>,
+        fom_cot: Option<&Bound<'_, PyAny>>,
+        f_osc_cot: f64,
+        x_bar: Option<&Bound<'_, PyAny>>,
+        out_dbc: Option<&Bound<'_, PyAny>>,
+        out_fom_db: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = input_f64s(params)?;
+        let offsets = input_f64s(offsets_hz)?;
+        let pn_lin_cot = input_f64s(pn_linear_cot)?;
+        let dbc_c = match dbc_cot {
+            Some(b) => Some(input_f64s(b)?),
+            None => None,
+        };
+        let fom_c = match fom_cot {
+            Some(b) => Some(input_f64s(b)?),
+            None => None,
+        };
+        let xb_c = match x_bar {
+            Some(b) => Some(input_f64s(b)?),
+            None => None,
+        };
+        let n_hb = self.plan.total_unknowns();
+        let noff = offsets.len();
+        let n_p = self.plan.n_params();
+        let out_sp = output_f64_flat_mut(out_spectrum, n_hb)?;
+        let out_lin = output_f64_flat_mut(out_pn_linear, noff)?;
+        let out_g = output_f64_flat_mut(out_grads, n_p)?;
+        check_disjoint_slices(out_sp, out_lin)?;
+        check_disjoint_slices(out_sp, out_g)?;
+        check_disjoint_slices(out_lin, out_g)?;
+        let mut dbc_dummy = [];
+        let out_dbc = match out_dbc {
+            Some(b) => output_f64_flat_mut(b, noff)?,
+            None => &mut dbc_dummy,
+        };
+        let mut fom_dummy = [];
+        let out_fom = match out_fom_db {
+            Some(b) => output_f64_flat_mut(b, noff)?,
+            None => &mut fom_dummy,
+        };
+        let s = py
+            .detach(|| {
+                self.plan.solve_pnoise_vjp_into(
+                    &params,
+                    &offsets,
+                    &pn_lin_cot,
+                    dbc_c.as_deref(),
+                    fom_c.as_deref(),
+                    f_osc_cot,
+                    xb_c.as_deref(),
+                    out_sp,
+                    out_lin,
+                    out_dbc,
+                    out_fom,
+                    out_g,
+                )
+            })
+            .map_err(map_error)?;
+        auto_pnoise_summary_dict(py, &s)
+    }
+
+    /// Sequential warm-started tuning sweep returning converged count.
+    #[pyo3(signature = (corners, n_corners, offsets_hz, out_f_osc_hz, out_dbc, *, out_fom_db=None))]
+    fn solve_sweep_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        offsets_hz: &Bound<'_, PyAny>,
+        out_f_osc_hz: &Bound<'_, PyAny>,
+        out_dbc: &Bound<'_, PyAny>,
+        out_fom_db: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let corners = input_f64s(corners)?;
+        let offsets = input_f64s(offsets_hz)?;
+        let noff = offsets.len();
+        let out_f = output_f64_flat_mut(out_f_osc_hz, n_corners)?;
+        let out_d = output_f64_flat_mut(out_dbc, n_corners * noff)?;
+        check_disjoint_slices(out_f, out_d)?;
+        let out_fm = match out_fom_db {
+            Some(b) => Some(output_f64_flat_mut(b, n_corners * noff)?),
+            None => None,
+        };
+        py.detach(|| {
+            self.plan
+                .solve_sweep_into(&corners, n_corners, &offsets, out_f, out_d, out_fm)
+        })
+        .map_err(map_error)
+    }
+}
+
 // ----------------------------------------------------------------------
 // SPICE frontend
 // ----------------------------------------------------------------------
@@ -4636,6 +5319,40 @@ impl PySpiceCircuit {
                     *harmonics,
                     phase_node.map(|n| n.0),
                 ))?,
+                SpiceAnalysis::Pnoise {
+                    autonomous,
+                    out_p,
+                    out_n,
+                    output_sideband,
+                    input_source,
+                    input_sideband,
+                    image_sideband,
+                    r_source,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    list.append((
+                        "pnoise",
+                        *autonomous,
+                        (out_p.0, out_n.0),
+                        *output_sideband,
+                        *input_source,
+                        *input_sideband,
+                        *image_sideband,
+                        *r_source,
+                        kind,
+                        *n_points,
+                        *f_start,
+                        *f_stop,
+                    ))?
+                }
                 SpiceAnalysis::Noise {
                     out_p,
                     out_n,
@@ -4973,6 +5690,182 @@ impl PySpiceCircuit {
         };
         let plan = AutonomousHbPlan::compile(deck_net, &cfg).map_err(map_error)?;
         Ok(PyAutonomousHbPlan { plan })
+    }
+
+    /// Frequencies / offsets of the first `.pnoise` directive, in Hz.
+    fn pnoise_frequencies(&self) -> Option<Vec<f64>> {
+        let c = zym_circuit::spice::SpiceCircuit {
+            title: String::new(),
+            netlist: NonlinearNetlist::new(),
+            node_map: Vec::new(),
+            param_defaults: Vec::new(),
+            initial_conditions: Vec::new(),
+            analyses: self.analyses.clone(),
+        };
+        c.pnoise_frequencies()
+    }
+
+    /// Compiles a driven HB-PNOISE plan from `.hb`/`.hbpac`/`.pnoise` directives.
+    #[pyo3(signature = (
+        out_p=None,
+        out_n=None,
+        f0=None,
+        harmonics=None,
+        output_sideband=None,
+        input_source=None,
+        input_sideband=None,
+        image_sideband=None,
+        r_source=None,
+        r_source_element=None,
+        temp_k=300.15,
+        f_floor=1e-3,
+        linear_solver="auto",
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_hb_pnoise_plan(
+        &mut self,
+        out_p: Option<u32>,
+        out_n: Option<u32>,
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        output_sideband: Option<isize>,
+        input_source: Option<usize>,
+        input_sideband: Option<isize>,
+        image_sideband: Option<isize>,
+        r_source: Option<f64>,
+        r_source_element: Option<usize>,
+        temp_k: f64,
+        f_floor: f64,
+        linear_solver: &str,
+        mode: &str,
+    ) -> PyResult<PyHbPnoisePlan> {
+        let hb_def = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
+            zym_circuit::spice::SpiceAnalysis::HbPac { f0, harmonics, .. } => Some((*f0, *harmonics)),
+            _ => None,
+        });
+        let (f0_val, harm_val) = match (f0, harmonics, hb_def) {
+            (Some(f), Some(h), _) => (f, h),
+            (None, None, Some(d)) => d,
+            (Some(f), None, Some(d)) => (f, d.1),
+            (None, Some(h), Some(d)) => (d.0, h),
+            _ => return Err(value("compile_hb_pnoise_plan needs f0 and harmonics or `.hb`/`.hbpac`")),
+        };
+        let pn_def = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Pnoise {
+                out_p,
+                out_n,
+                output_sideband,
+                input_source,
+                input_sideband,
+                image_sideband,
+                r_source,
+                ..
+            } => Some((*out_p, *out_n, *output_sideband, *input_source, *input_sideband, *image_sideband, *r_source)),
+            _ => None,
+        });
+        let (op_def, on_def, osb_def, isrc_def, isb_def, imgsb_def, rs_def) = match pn_def {
+            Some(d) => d,
+            None => (NodeId(1), NodeId(0), 0, None, 0, None, None),
+        };
+        let hb = hb_config(
+            f0_val,
+            harm_val,
+            None,
+            linear_solver,
+            50,
+            1e-9,
+            1e-6,
+            1e-11,
+            2.0,
+            1e-12,
+            true,
+            true,
+            1e-9,
+            120,
+            mode,
+        )?;
+        let mut cfg = HbPnoiseConfig::new(
+            f0_val,
+            harm_val,
+            out_p.map_or(op_def, NodeId),
+            out_n.map_or(on_def, NodeId),
+        )
+        .with_hb_config(hb)
+        .with_output_sideband(output_sideband.unwrap_or(osb_def))
+        .with_temp_k(temp_k)
+        .with_f_floor(f_floor);
+        cfg.input_source = input_source.or(isrc_def);
+        cfg.input_sideband = input_sideband.unwrap_or(isb_def);
+        cfg.image_sideband = image_sideband.or(imgsb_def);
+        cfg.r_source = r_source.or(rs_def);
+        cfg.r_source_element = r_source_element;
+        let plan = HbPnoisePlan::compile(self.net()?, &cfg).map_err(map_error)?;
+        Ok(PyHbPnoisePlan { plan })
+    }
+
+    /// Compiles an autonomous oscillator PPV phase-noise plan from `.pss` directive.
+    #[pyo3(signature = (
+        f0_hint=None,
+        harmonics=None,
+        phase_unknown=None,
+        t_stop=None,
+        n_steps=4096usize,
+        kick_node=None,
+        kick_v=5e-3,
+        temp_k=300.15,
+        f_floor=1e-3,
+        supply_sources=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_autonomous_pnoise_plan(
+        &mut self,
+        f0_hint: Option<f64>,
+        harmonics: Option<usize>,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: usize,
+        kick_node: Option<u32>,
+        kick_v: f64,
+        temp_k: f64,
+        f_floor: f64,
+        supply_sources: Option<Vec<usize>>,
+    ) -> PyResult<PyAutonomousPnoisePlan> {
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Pss {
+                f0_hint,
+                harmonics,
+                phase_node,
+            } => Some((*f0_hint, *harmonics, *phase_node)),
+            _ => None,
+        });
+        let deck_net = self.net()?;
+        let (f0_val, harm_val, phase_node_def) = match (f0_hint, harmonics, deck) {
+            (Some(f), Some(h), _) => (f, h, None),
+            (None, None, Some(d)) => d,
+            (Some(f), None, Some(d)) => (f, d.1, d.2),
+            (None, Some(h), Some(d)) => (d.0, h, d.2),
+            _ => return Err(value("compile_autonomous_pnoise_plan needs f0_hint and harmonics or `.pss` directive")),
+        };
+        let pu_def = phase_node_def
+            .and_then(|nid| deck_net.net().node_unknown(nid).map(|u| u as u32));
+        let mut auto_cfg = AutonomousHbConfig::new(f0_val, harm_val);
+        auto_cfg.phase_unknown = phase_unknown.or(pu_def);
+        auto_cfg.startup = AutoStartup::TransientFft {
+            t_stop,
+            n_steps,
+            kick_node,
+            kick_v,
+        };
+        let mut cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
+            .with_temp_k(temp_k)
+            .with_f_floor(f_floor);
+        if let Some(sups) = supply_sources {
+            cfg = cfg.with_supply_sources(sups);
+        }
+        let plan = AutonomousPnoisePlan::compile(deck_net, &cfg).map_err(map_error)?;
+        Ok(PyAutonomousPnoisePlan { plan })
     }
 }
 

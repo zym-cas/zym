@@ -9,9 +9,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use zym_circuit::{
-    AutoStartup, AutonomousHbConfig, AutonomousHbPlan, EkvMosValues, ElemValue,
-    HarmonicBalancePlan, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan, MosPolarity,
-    NonlinearNetlist, GND,
+    AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousPnoiseConfig,
+    AutonomousPnoisePlan, EkvMosValues, ElemValue, HarmonicBalancePlan, HbConfig, HbLinearSolver,
+    HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, MosPolarity, NonlinearNetlist, GND,
 };
 use zym_core::{ExprId, RegionKind};
 
@@ -369,9 +369,626 @@ fn bench_autonomous_vco_and_ring() {
     );
 }
 
+fn bench_hb_pnoise(harmonics: usize) {
+    let mut net = NonlinearNetlist::new();
+    let f_lo = 10.0e6;
+    let n_lo = net.node("n_lo");
+    let n_bias = net.node("n_bias");
+    let n_gate = net.node("n_gate");
+    let n_rf = net.node("n_rf");
+    let n_rf_l = net.node("n_rf_l");
+    let n_drain = net.node("n_drain");
+    let n_if = net.node("n_if");
+
+    let r_s = net.param("r_s");
+    let c_if = net.param("c_if");
+    let l_rf = net.param("l_rf");
+    let w_s = net.param("w");
+    let w_e = net.arena().intern_sym(RegionKind::Base, w_s);
+    let v_lo_s = net.param("v_lo");
+    let v_lo_e = net.arena().intern_sym(RegionKind::Base, v_lo_s);
+    let v_bias_s = net.param("v_bias");
+    let kf_s = net.param("kf");
+    let kf_e = net.arena().intern_sym(RegionKind::Base, kf_s);
+    let ntnoi_s = net.param("ntnoi");
+    let ntnoi_e = net.arena().intern_sym(RegionKind::Base, ntnoi_s);
+
+    net.add_vsrc(n_bias, GND, ElemValue::Sym(v_bias_s));
+    net.add_vsrc_sine_expr(n_lo, n_bias, ExprId::ZERO, v_lo_e, f_lo);
+    net.add_resistor(n_lo, n_gate, 50.0);
+
+    let rf_src = net.add_vsrc(n_rf, GND, 0.35);
+    net.add_resistor(n_rf, n_rf_l, 50.0);
+    net.add_inductor(n_rf_l, n_drain, ElemValue::Sym(l_rf));
+    net.add_capacitor(n_drain, GND, 5.0e-12);
+
+    let mut ekv = EkvMosValues::new();
+    ekv.polarity = MosPolarity::Nmos;
+    ekv.w = ElemValue::Expr(w_e);
+    ekv.l = 0.5e-6.into();
+    ekv.kp = 2.0e-4.into();
+    ekv.vto = 0.45.into();
+    ekv.cox = 8.5e-3.into();
+    ekv.cbd = 4.0e-15.into();
+    ekv.cbs = 4.0e-15.into();
+    ekv.kf = ElemValue::Expr(kf_e);
+    ekv.af = 1.0.into();
+    ekv.ef = 1.2;
+    ekv.ntnoi = ElemValue::Expr(ntnoi_e);
+    net.add_ekv_mos_values(n_drain, n_gate, GND, GND, &ekv)
+        .unwrap();
+
+    net.add_diode_with_cap(
+        n_drain,
+        n_if,
+        net.arena().rat(RegionKind::Base, 1, 10_000_000_000),
+        net.arena().rat(RegionKind::Base, 25852, 1_000_000),
+        net.arena().rat(RegionKind::Base, 4, 10_000_000_000_000),
+        net.arena().rat(RegionKind::Base, 7, 10),
+        net.arena().rat(RegionKind::Base, 1, 2),
+        net.arena().rat(RegionKind::Base, 1, 2),
+        net.arena().rat(RegionKind::Base, 1, 10_000_000_000),
+    )
+    .unwrap();
+    net.add_resistor(n_if, GND, ElemValue::Sym(r_s));
+    net.add_capacitor(n_if, GND, ElemValue::Sym(c_if));
+
+    let cfg = HbPnoiseConfig::new(f_lo, harmonics, n_if, GND)
+        .with_input_port(rf_src, -1, 50.0)
+        .with_image_sideband(1);
+    let plan = HbPnoisePlan::compile(&net, &cfg).unwrap();
+    let base: Vec<f64> = plan
+        .param_names()
+        .iter()
+        .map(|s| match s.as_str() {
+            "r_s" => 500.0,
+            "c_if" => 20.0e-12,
+            "l_rf" => 2.0e-6,
+            "w" => 25.0e-6,
+            "v_lo" => 0.30,
+            "v_bias" => 0.60,
+            "kf" => 2.0e-23,
+            "ntnoi" => 1.5,
+            _ => unreachable!("unexpected {s}"),
+        })
+        .collect();
+
+    let n_freqs = 64usize;
+    let freqs: Vec<f64> = (0..n_freqs)
+        .map(|i| 1.0e5 * (3.0e6f64 / 1.0e5).powf(i as f64 / (n_freqs - 1) as f64))
+        .collect();
+    let mut out_psd = vec![0.0; n_freqs];
+    let mut out_ssb = vec![0.0; n_freqs];
+    let mut out_dsb = vec![0.0; n_freqs];
+    let mut grads = vec![0.0; base.len()];
+    let psd_cot = vec![1.0; n_freqs];
+    let ssb_cot = vec![0.5; n_freqs];
+
+    // Warmup
+    plan.solve_pnoise_into(
+        &base,
+        &freqs,
+        &mut out_psd,
+        &mut out_ssb,
+        &mut out_dsb,
+        &mut [],
+        &mut [],
+        None,
+    )
+    .unwrap();
+    plan.solve_pnoise_vjp_into(
+        &base,
+        &freqs,
+        &psd_cot,
+        0.5,
+        Some(&ssb_cot),
+        None,
+        &mut out_psd,
+        &mut out_ssb,
+        &mut out_dsb,
+        &mut grads,
+    )
+    .unwrap();
+
+    let reps = 20usize;
+    let t0 = Instant::now();
+    for _ in 0..reps {
+        black_box(
+            plan.solve_pnoise_into(
+                &base,
+                &freqs,
+                &mut out_psd,
+                &mut out_ssb,
+                &mut out_dsb,
+                &mut [],
+                &mut [],
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let fwd_ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..reps {
+        black_box(
+            plan.solve_pnoise_vjp_into(
+                &base,
+                &freqs,
+                &psd_cot,
+                0.5,
+                Some(&ssb_cot),
+                None,
+                &mut out_psd,
+                &mut out_ssb,
+                &mut out_dsb,
+                &mut grads,
+            )
+            .unwrap(),
+        );
+    }
+    let vjp_ms = t1.elapsed().as_secs_f64() * 1e3 / reps as f64;
+    let fd5_ms = 32.0 * fwd_ms;
+    println!(
+        "[C13+.1] RF Mixer HB-PNOISE (H={harmonics}, 64 freqs, 8 params): fwd={fwd_ms:.3} ms, coupled_vjp={vjp_ms:.3} ms (ratio={:.2}x, 5pt-FD est={fd5_ms:.1} ms, speedup={:.1}x)",
+        vjp_ms / fwd_ms,
+        fd5_ms / vjp_ms
+    );
+}
+
+fn bench_autonomous_pnoise_vco_and_ring() {
+    let n_off = 32usize;
+    let offsets: Vec<f64> = (0..n_off)
+        .map(|i| 1.0e3 * (1.0e8f64 / 1.0e3).powf(i as f64 / (n_off - 1) as f64))
+        .collect();
+    let pn_cot = vec![0.0; n_off];
+    let dbc_cot = vec![1.0 / n_off as f64; n_off];
+    let fom_cot = vec![0.5 / n_off as f64; n_off];
+
+    // 1. Cross-coupled EKV LC VCO (H=7, 8 params, 32 offsets, 64-pt sweep)
+    {
+        let mut net = NonlinearNetlist::new();
+        let vdd = net.node("vdd");
+        let vtune = net.node("vtune");
+        let vp = net.node("vp");
+        let vn = net.node("vn");
+
+        let l_sym = net.param("l_val");
+        let rt_sym = net.param("r_tank");
+        let cjo_sym = net.param("cjo");
+        let cjo_e = net.arena().intern_sym(RegionKind::Base, cjo_sym);
+        let w_sym = net.param("w_mos");
+        let w_e = net.arena().intern_sym(RegionKind::Base, w_sym);
+        let vdd_sym = net.param("vdd_val");
+        let vt_sym = net.param("vtune_val");
+        let kf_sym = net.param("kf");
+        let kf_e = net.arena().intern_sym(RegionKind::Base, kf_sym);
+        let nt_sym = net.param("ntnoi");
+        let nt_e = net.arena().intern_sym(RegionKind::Base, nt_sym);
+
+        let vdd_src = net.add_vsrc(vdd, GND, ElemValue::Sym(vdd_sym));
+        net.add_vsrc(vtune, GND, ElemValue::Sym(vt_sym));
+        net.add_inductor(vdd, vp, ElemValue::Sym(l_sym));
+        net.add_inductor(vdd, vn, ElemValue::Sym(l_sym));
+        net.add_resistor(vdd, vp, ElemValue::Sym(rt_sym));
+        net.add_resistor(vdd, vn, ElemValue::Sym(rt_sym));
+        net.add_capacitor(vp, GND, 1.5e-12);
+        net.add_capacitor(vn, GND, 1.5e-12);
+        let is_d = net.arena().rat(RegionKind::Base, 1, 1_000_000_000_000_000);
+        let nvt_d = net.arena().rat(RegionKind::Base, 25852, 1_000_000);
+        let vj_d = net.arena().rat(RegionKind::Base, 7, 10);
+        let mj_d = net.arena().rat(RegionKind::Base, 1, 2);
+        let fc_d = net.arena().rat(RegionKind::Base, 1, 2);
+        let tt_d = net.arena().rat(RegionKind::Base, 1, 100_000_000_000);
+        net.add_diode_with_cap(vtune, vp, is_d, nvt_d, cjo_e, vj_d, mj_d, fc_d, tt_d)
+            .unwrap();
+        net.add_diode_with_cap(vtune, vn, is_d, nvt_d, cjo_e, vj_d, mj_d, fc_d, tt_d)
+            .unwrap();
+
+        let mut nmos = EkvMosValues::new();
+        nmos.polarity = MosPolarity::Nmos;
+        nmos.w = ElemValue::Expr(w_e);
+        nmos.l = 0.5e-6.into();
+        nmos.kp = 2.0e-4.into();
+        nmos.vto = 0.45.into();
+        nmos.cox = 8.5e-3.into();
+        nmos.cbd = 4.0e-15.into();
+        nmos.cbs = 4.0e-15.into();
+        nmos.kf = ElemValue::Expr(kf_e);
+        nmos.af = 1.0.into();
+        nmos.ef = 1.15;
+        nmos.ntnoi = ElemValue::Expr(nt_e);
+        net.add_ekv_mos_values(vp, vn, GND, GND, &nmos).unwrap();
+        net.add_ekv_mos_values(vn, vp, GND, GND, &nmos).unwrap();
+
+        let u_vp = net.net().node_unknown(vp).unwrap() as u32;
+        let mut cfg = AutonomousPnoiseConfig::new(1.0e9, 7)
+            .with_phase_unknown(u_vp)
+            .with_supply_sources(vec![vdd_src]);
+        cfg.auto.startup = AutoStartup::TransientFft {
+            t_stop: Some(40.0e-9),
+            n_steps: 4096,
+            kick_node: Some(u_vp),
+            kick_v: 20.0e-3,
+        };
+        let cold = AutonomousPnoisePlan::compile(&net, &cfg).unwrap();
+        let base: Vec<f64> = cold
+            .param_names()
+            .iter()
+            .map(|s| match s.as_str() {
+                "l_val" => 8.0e-9,
+                "r_tank" => 1.2e3,
+                "cjo" => 2.0e-12,
+                "w_mos" => 35.0e-6,
+                "vdd_val" => 1.2,
+                "vtune_val" => 0.6,
+                "kf" => 1.0e-23,
+                "ntnoi" => 1.5,
+                _ => unreachable!(),
+            })
+            .collect();
+        let seed = cold.solve_single(&base, &offsets).unwrap();
+
+        let mut warm_cfg = cfg;
+        warm_cfg.auto.startup = AutoStartup::Guess {
+            f0_hz: seed.summary.hb.f_osc_hz * 1.01,
+            x_init: seed.spectrum.clone(),
+        };
+        let warm = AutonomousPnoisePlan::compile(&net, &warm_cfg).unwrap();
+        let mut spec = vec![0.0; warm.total_unknowns()];
+        let mut pn_lin = vec![0.0; n_off];
+        let mut dbc = vec![0.0; n_off];
+        let mut w_dbc = vec![0.0; n_off];
+        let mut fl_dbc = vec![0.0; n_off];
+        let mut fom = vec![0.0; n_off];
+        let mut grads = vec![0.0; base.len()];
+
+        // Warmup
+        warm.solve_into(
+            &base,
+            &offsets,
+            &mut spec,
+            &mut pn_lin,
+            &mut dbc,
+            &mut w_dbc,
+            &mut fl_dbc,
+            &mut fom,
+            None,
+        )
+        .unwrap();
+        warm.solve_pnoise_vjp_into(
+            &base,
+            &offsets,
+            &pn_cot,
+            Some(&dbc_cot),
+            Some(&fom_cot),
+            1.0e-9,
+            None,
+            &mut spec,
+            &mut pn_lin,
+            &mut dbc,
+            &mut fom,
+            &mut grads,
+        )
+        .unwrap();
+
+        let reps = 80usize;
+        let t_f0 = Instant::now();
+        for r in 0..reps {
+            let mut p = base.clone();
+            p[0] = base[0] * (1.0 + 0.001 * ((r % 2) as f64 + 1.0));
+            black_box(
+                warm.solve_into(
+                    &p,
+                    &offsets,
+                    &mut spec,
+                    &mut pn_lin,
+                    &mut dbc,
+                    &mut w_dbc,
+                    &mut fl_dbc,
+                    &mut fom,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        let warm_fwd_ms = t_f0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        let t_v0 = Instant::now();
+        for r in 0..reps {
+            let mut p = base.clone();
+            p[0] = base[0] * (1.0 + 0.001 * ((r % 2) as f64 + 1.0));
+            black_box(
+                warm.solve_pnoise_vjp_into(
+                    &p,
+                    &offsets,
+                    &pn_cot,
+                    Some(&dbc_cot),
+                    Some(&fom_cot),
+                    1.0e-9,
+                    None,
+                    &mut spec,
+                    &mut pn_lin,
+                    &mut dbc,
+                    &mut fom,
+                    &mut grads,
+                )
+                .unwrap(),
+            );
+        }
+        let warm_vjp_ms = t_v0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        // Cached-LU VJP only (same params)
+        warm.solve_into(
+            &base,
+            &offsets,
+            &mut spec,
+            &mut pn_lin,
+            &mut dbc,
+            &mut w_dbc,
+            &mut fl_dbc,
+            &mut fom,
+            None,
+        )
+        .unwrap();
+        let t_c0 = Instant::now();
+        for _ in 0..reps {
+            black_box(
+                warm.solve_pnoise_vjp_into(
+                    &base,
+                    &offsets,
+                    &pn_cot,
+                    Some(&dbc_cot),
+                    Some(&fom_cot),
+                    1.0e-9,
+                    None,
+                    &mut spec,
+                    &mut pn_lin,
+                    &mut dbc,
+                    &mut fom,
+                    &mut grads,
+                )
+                .unwrap(),
+            );
+        }
+        let cached_vjp_ms = t_c0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        // 64-pt V_tune phase-noise sweep
+        let n_pts = 64usize;
+        let vt_idx = warm.param_names().iter().position(|s| s == "vtune_val").unwrap();
+        let mut corners = Vec::with_capacity(n_pts * base.len());
+        for i in 0..n_pts {
+            let mut row = base.clone();
+            row[vt_idx] = 0.1 + 0.8 * (i as f64) / ((n_pts - 1) as f64);
+            corners.extend_from_slice(&row);
+        }
+        let mut f_sw = vec![0.0; n_pts];
+        let mut dbc_sw = vec![0.0; n_pts * n_off];
+        let mut fom_sw = vec![0.0; n_pts * n_off];
+        warm.solve_sweep_into(&corners, n_pts, &offsets, &mut f_sw, &mut dbc_sw, Some(&mut fom_sw))
+            .unwrap();
+        let t_s0 = Instant::now();
+        for _ in 0..10 {
+            black_box(
+                warm.solve_sweep_into(
+                    &corners,
+                    n_pts,
+                    &offsets,
+                    &mut f_sw,
+                    &mut dbc_sw,
+                    Some(&mut fom_sw),
+                )
+                .unwrap(),
+            );
+        }
+        let sw_ms = t_s0.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+        println!(
+            "[C13+.2] LC VCO Autonomous PPV (H=7, 32 offsets, 8 params): warm_fwd={warm_fwd_ms:.3} ms, warm_vjp={warm_vjp_ms:.3} ms (ratio={:.2}x), cachedLU_vjp={cached_vjp_ms:.3} ms, 64-pt V_tune sweep={sw_ms:.2} ms",
+            warm_vjp_ms / warm_fwd_ms
+        );
+    }
+
+    // 2. 5-stage CMOS EKV Ring Oscillator (H=7, 4 params, 32 offsets)
+    {
+        let mut net = NonlinearNetlist::new();
+        let vdd_s = net.param("vdd_val");
+        let wn_s = net.param("w_n");
+        let wn_e = net.arena().intern_sym(RegionKind::Base, wn_s);
+        let kf_s = net.param("kf");
+        let kf_e = net.arena().intern_sym(RegionKind::Base, kf_s);
+        let nt_s = net.param("ntnoi");
+        let nt_e = net.arena().intern_sym(RegionKind::Base, nt_s);
+
+        let vdd = net.node("vdd");
+        let vdd_src = net.add_vsrc(vdd, GND, ElemValue::Sym(vdd_s));
+        let nodes: Vec<_> = (0..5).map(|i| net.node(&format!("n{i}"))).collect();
+
+        let mut nmos = EkvMosValues::new();
+        nmos.polarity = MosPolarity::Nmos;
+        nmos.w = ElemValue::Expr(wn_e);
+        nmos.l = 0.5e-6.into();
+        nmos.kp = 2.0e-4.into();
+        nmos.vto = 0.40.into();
+        nmos.cox = 8.5e-3.into();
+        nmos.cbd = 4.0e-15.into();
+        nmos.cbs = 4.0e-15.into();
+        nmos.kf = ElemValue::Expr(kf_e);
+        nmos.ntnoi = ElemValue::Expr(nt_e);
+
+        let mut pmos = nmos.clone();
+        pmos.polarity = MosPolarity::Pmos;
+        pmos.w = 12.0e-6.into();
+        pmos.kp = 1.2e-4.into();
+
+        for i in 0..5 {
+            let inp = nodes[i];
+            let out = nodes[(i + 1) % 5];
+            net.add_ekv_mos_values(out, inp, GND, GND, &nmos).unwrap();
+            net.add_ekv_mos_values(out, inp, vdd, vdd, &pmos).unwrap();
+            net.add_capacitor(out, GND, 40.0e-15);
+        }
+
+        let u0 = net.net().node_unknown(nodes[0]).unwrap() as u32;
+        let mut cfg = AutonomousPnoiseConfig::new(2.0e9, 7)
+            .with_phase_unknown(u0)
+            .with_supply_sources(vec![vdd_src]);
+        cfg.auto.startup = AutoStartup::TransientFft {
+            t_stop: Some(8.0e-9),
+            n_steps: 4096,
+            kick_node: Some(u0),
+            kick_v: 50.0e-3,
+        };
+        let cold = AutonomousPnoisePlan::compile(&net, &cfg).unwrap();
+        let base: Vec<f64> = cold
+            .param_names()
+            .iter()
+            .map(|s| match s.as_str() {
+                "vdd_val" => 1.8,
+                "w_n" => 6.0e-6,
+                "kf" => 1.0e-23,
+                "ntnoi" => 1.4,
+                _ => unreachable!(),
+            })
+            .collect();
+        let seed = cold.solve_single(&base, &offsets).unwrap();
+
+        let mut warm_cfg = cfg;
+        warm_cfg.auto.startup = AutoStartup::Guess {
+            f0_hz: seed.summary.hb.f_osc_hz * 1.01,
+            x_init: seed.spectrum.clone(),
+        };
+        let warm = AutonomousPnoisePlan::compile(&net, &warm_cfg).unwrap();
+        let mut spec = vec![0.0; warm.total_unknowns()];
+        let mut pn_lin = vec![0.0; n_off];
+        let mut dbc = vec![0.0; n_off];
+        let mut w_dbc = vec![0.0; n_off];
+        let mut fl_dbc = vec![0.0; n_off];
+        let mut fom = vec![0.0; n_off];
+        let mut grads = vec![0.0; base.len()];
+
+        warm.solve_into(
+            &base,
+            &offsets,
+            &mut spec,
+            &mut pn_lin,
+            &mut dbc,
+            &mut w_dbc,
+            &mut fl_dbc,
+            &mut fom,
+            None,
+        )
+        .unwrap();
+        warm.solve_pnoise_vjp_into(
+            &base,
+            &offsets,
+            &pn_cot,
+            Some(&dbc_cot),
+            Some(&fom_cot),
+            0.0,
+            None,
+            &mut spec,
+            &mut pn_lin,
+            &mut dbc,
+            &mut fom,
+            &mut grads,
+        )
+        .unwrap();
+
+        let reps = 40usize;
+        let t_f0 = Instant::now();
+        for r in 0..reps {
+            let mut p = base.clone();
+            p[0] = base[0] * (1.0 + 0.001 * ((r % 2) as f64 + 1.0));
+            black_box(
+                warm.solve_into(
+                    &p,
+                    &offsets,
+                    &mut spec,
+                    &mut pn_lin,
+                    &mut dbc,
+                    &mut w_dbc,
+                    &mut fl_dbc,
+                    &mut fom,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        let warm_fwd_ms = t_f0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        let t_v0 = Instant::now();
+        for r in 0..reps {
+            let mut p = base.clone();
+            p[0] = base[0] * (1.0 + 0.001 * ((r % 2) as f64 + 1.0));
+            black_box(
+                warm.solve_pnoise_vjp_into(
+                    &p,
+                    &offsets,
+                    &pn_cot,
+                    Some(&dbc_cot),
+                    Some(&fom_cot),
+                    0.0,
+                    None,
+                    &mut spec,
+                    &mut pn_lin,
+                    &mut dbc,
+                    &mut fom,
+                    &mut grads,
+                )
+                .unwrap(),
+            );
+        }
+        let warm_vjp_ms = t_v0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        warm.solve_into(
+            &base,
+            &offsets,
+            &mut spec,
+            &mut pn_lin,
+            &mut dbc,
+            &mut w_dbc,
+            &mut fl_dbc,
+            &mut fom,
+            None,
+        )
+        .unwrap();
+        let t_c0 = Instant::now();
+        for _ in 0..reps {
+            black_box(
+                warm.solve_pnoise_vjp_into(
+                    &base,
+                    &offsets,
+                    &pn_cot,
+                    Some(&dbc_cot),
+                    Some(&fom_cot),
+                    0.0,
+                    None,
+                    &mut spec,
+                    &mut pn_lin,
+                    &mut dbc,
+                    &mut fom,
+                    &mut grads,
+                )
+                .unwrap(),
+            );
+        }
+        let cached_vjp_ms = t_c0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+
+        println!(
+            "[C13+.3] 5-Stage CMOS EKV Ring PPV (H=7, f_osc={:.2} MHz, 32 offsets, 4 params): warm_fwd={warm_fwd_ms:.3} ms, warm_vjp={warm_vjp_ms:.3} ms (ratio={:.2}x), cachedLU_vjp={cached_vjp_ms:.3} ms",
+            seed.summary.hb.f_osc_hz * 1e-6,
+            warm_vjp_ms / warm_fwd_ms
+        );
+    }
+}
+
 fn main() {
     bench_120_fet_hb_compile();
     bench_hb_pac(7);
     bench_hb_pac(15);
     bench_autonomous_vco_and_ring();
+    bench_hb_pnoise(7);
+    bench_hb_pnoise(15);
+    bench_autonomous_pnoise_vco_and_ring();
 }

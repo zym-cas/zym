@@ -1641,6 +1641,114 @@ pub(crate) fn build_templated_noise_partials(
     })
 }
 
+/// Per-shape forward noise-PSD value programmes (`[white, flicker]` per shape).
+///
+/// Mirrors [`TemplatedNoisePartials`] so 50–120 FET EKV circuits never hit the
+/// `u16` SSA cap during cyclostationary HB-PNOISE or PPV phase-noise evaluation.
+#[derive(Clone)]
+pub(crate) struct TemplatedNoiseValues {
+    /// One programme per shape outputting `[white]` (len 1) or `[white, flicker]` (len 2).
+    pub programs: Vec<crate::adjoint::AdjointProgram>,
+    /// Whether shape's programme outputs flicker at slot 1.
+    pub has_flicker: Vec<bool>,
+    /// `[shape]` device indices, ascending.
+    pub shape_instances: Vec<Vec<u32>>,
+    /// `[device]` port node pairs `[(g,b),(s,b),(d,b)]`.
+    pub ports: Vec<[[NodeId; 2]; 3]>,
+    /// `[device]` card bindings in `ekv_slot` order.
+    pub slots: Vec<Vec<ParamBinding>>,
+    /// `[device]` noise-source index (`None` for non-templated devices).
+    pub device_source: Vec<Option<u32>>,
+}
+
+/// Builds per-shape forward noise value programmes `(white, flicker)` for EKV devices.
+pub(crate) fn build_templated_noise_values(
+    netlist: &NonlinearNetlist,
+    source_of_device: &[Option<u32>],
+) -> Option<TemplatedNoiseValues> {
+    let set = collect_ekv_templates(netlist);
+    if !set.active {
+        return None;
+    }
+    let mut bodies: Vec<TemplateBody> = Vec::with_capacity(set.templates.len());
+    for t in &set.templates {
+        let inst = set
+            .instances
+            .iter()
+            .find(|i| i.template == bodies.len() as u32)?;
+        let values = netlist.ekv_values_of(inst.device)?;
+        let body =
+            build_template_body(netlist, &values, t.key.feature_mask, &t.active_slots).ok()?;
+        bodies.push(body);
+    }
+    if bodies.len() != set.templates.len() {
+        return None;
+    }
+
+    let n_devs = netlist.devices().len();
+    let mut programs = Vec::with_capacity(bodies.len());
+    let mut has_flicker = Vec::with_capacity(bodies.len());
+    let mut shape_instances: Vec<Vec<u32>> = vec![Vec::new(); bodies.len()];
+    let mut ports: Vec<[[NodeId; 2]; 3]> = vec![[[NodeId(0); 2]; 3]; n_devs];
+    let mut slots: Vec<Vec<ParamBinding>> = vec![Vec::new(); n_devs];
+    let mut device_source: Vec<Option<u32>> = vec![None; n_devs];
+    let mut any = false;
+
+    for (shape, body) in bodies.iter().enumerate() {
+        let Some(&(white, flicker)) = body.noise_sources.first() else {
+            programs.push(crate::adjoint::AdjointProgram::empty());
+            has_flicker.push(false);
+            continue;
+        };
+        let arena = body.owner.arena();
+        let mut inputs: Vec<SymbolId> = (0..3)
+            .map(|j| arena.symbol(&NonlinearNetlist::port_symbol_name(j)))
+            .collect();
+        for k in 0..ekv_slot::COUNT {
+            inputs.push(arena.symbol(&slot_symbol_name(k)));
+        }
+        let has_fl = flicker != ExprId::ZERO;
+        let exprs: Vec<ExprId> = if has_fl {
+            vec![white, flicker]
+        } else {
+            vec![white]
+        };
+        let program =
+            crate::adjoint::AdjointProgram::compile(arena, &[], &exprs, &inputs, false).ok()?;
+        programs.push(program);
+        has_flicker.push(has_fl);
+
+        for inst in set
+            .instances
+            .iter()
+            .filter(|i| i.template as usize == shape)
+        {
+            let dev = inst.device;
+            let Some(Some(source)) = source_of_device.get(dev) else {
+                continue;
+            };
+            let [d, g, s, b] = inst.nodes;
+            ports[dev] = [[g, b], [s, b], [d, b]];
+            slots[dev] = inst.slots.clone();
+            shape_instances[shape].push(dev as u32);
+            device_source[dev] = Some(*source);
+            any = true;
+        }
+    }
+
+    if !any {
+        return None;
+    }
+    Some(TemplatedNoiseValues {
+        programs,
+        has_flicker,
+        shape_instances,
+        ports,
+        slots,
+        device_source,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Templated forward (residual + Jacobian) programme
 // ---------------------------------------------------------------------------

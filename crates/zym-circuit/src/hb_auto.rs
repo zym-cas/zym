@@ -167,45 +167,45 @@ pub struct AutonomousHbResult {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct LinAutoSlot {
-    coeff: u32,
-    slot: u32,
-    mult: f64,
+pub(crate) struct LinAutoSlot {
+    pub(crate) coeff: u32,
+    pub(crate) slot: u32,
+    pub(crate) mult: f64,
 }
 
-struct AutoWorker {
-    cached_plan_id: u64,
-    cached_valid: bool,
-    cached_params: Vec<f64>,
-    cached_omega0: f64,
-    cached_phase_u: usize,
-    cached_beta: f64,
-    cached_iters: usize,
-    cached_res_inf: f64,
+pub(crate) struct AutoWorker {
+    pub(crate) cached_plan_id: u64,
+    pub(crate) cached_valid: bool,
+    pub(crate) cached_params: Vec<f64>,
+    pub(crate) cached_omega0: f64,
+    pub(crate) cached_phase_u: usize,
+    pub(crate) cached_beta: f64,
+    pub(crate) cached_iters: usize,
+    pub(crate) cached_res_inf: f64,
     ic_vec: Vec<f64>,
     all_probes: Vec<usize>,
     omega_buf: Vec<f64>,
-    lin_coeff: Vec<f64>,
+    pub(crate) lin_coeff: Vec<f64>,
     b_dc: Vec<f64>,
-    x: Vec<f64>,
+    pub(crate) x: Vec<f64>,
     x_trial: Vec<f64>,
-    x_bar_local: Vec<f64>,
-    vt: Vec<f64>,
-    tout: Vec<f64>,
+    pub(crate) x_bar_local: Vec<f64>,
+    pub(crate) vt: Vec<f64>,
+    pub(crate) tout: Vec<f64>,
     r: Vec<f64>,
     r_trial: Vec<f64>,
-    j_omega: Vec<f64>,
+    pub(crate) j_omega: Vec<f64>,
     j_omega_trial: Vec<f64>,
-    vals: Vec<f64>,
-    vals_orig: Vec<f64>,
-    inv: Vec<f64>,
+    pub(crate) vals: Vec<f64>,
+    pub(crate) vals_orig: Vec<f64>,
+    pub(crate) inv: Vec<f64>,
     rhs: Vec<f64>,
     y1: Vec<f64>,
     y2: Vec<f64>,
     z1: Vec<f64>,
-    z2: Vec<f64>,
+    pub(crate) z2: Vec<f64>,
     dx: Vec<f64>,
-    tmp: Vec<f64>,
+    pub(crate) tmp: Vec<f64>,
     spec: Vec<f64>,
     g0: Vec<f64>,
     gc: Vec<f64>,
@@ -214,7 +214,7 @@ struct AutoWorker {
 }
 
 impl AutoWorker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cached_plan_id: 0,
             cached_valid: false,
@@ -310,7 +310,7 @@ impl AutoWorker {
     }
 
     #[inline]
-    fn matches_cache(&self, plan_id: u64, params: &[f64]) -> bool {
+    pub(crate) fn matches_cache(&self, plan_id: u64, params: &[f64]) -> bool {
         self.cached_valid
             && self.cached_plan_id == plan_id
             && self.cached_params.len() >= params.len()
@@ -588,6 +588,21 @@ impl AutonomousHbPlan {
 
     pub fn param_names(&self) -> &[String] {
         self.hb.param_names()
+    }
+
+    #[inline]
+    pub(crate) fn hb_plan(&self) -> &HarmonicBalancePlan {
+        &self.hb
+    }
+
+    #[inline]
+    pub(crate) fn auto_lu(&self) -> &LuTables {
+        &self.auto_lu
+    }
+
+    #[inline]
+    pub(crate) fn plan_id(&self) -> u64 {
+        self.plan_id
     }
 
     #[inline]
@@ -899,7 +914,7 @@ impl AutonomousHbPlan {
 
     /// Core zero-alloc autonomous Newton solver operating inside `wk`.
     #[allow(clippy::too_many_arguments)]
-    fn solve_core(
+    pub(crate) fn solve_core(
         &self,
         params: &[f64],
         init_omega0: f64,
@@ -1180,7 +1195,7 @@ impl AutonomousHbPlan {
         })
     }
 
-    fn ensure_worker_buffers(&self, wk: &mut AutoWorker) {
+    pub(crate) fn ensure_worker_buffers(&self, wk: &mut AutoWorker) {
         wk.ensure(
             self.n,
             self.n_hb,
@@ -1541,7 +1556,74 @@ impl AutonomousHbPlan {
         }
     }
 
-    fn compute_vjp_from_cached(
+    /// Solves into `wk` reusing either the exact cache or optionally warm-starting from `wk.cached_omega0`.
+    pub(crate) fn solve_into_worker(
+        &self,
+        params: &[f64],
+        warm_from_cache: bool,
+        wk: &mut AutoWorker,
+    ) -> Result<AutonomousHbSummary, CircuitError> {
+        self.ensure_worker_buffers(wk);
+        if wk.matches_cache(self.plan_id, params) {
+            return Ok(AutonomousHbSummary {
+                f_osc_hz: wk.cached_omega0 / TAU,
+                omega0: wk.cached_omega0,
+                phase_unknown: wk.cached_phase_u as u32,
+                iterations: wk.cached_iters,
+                residual_inf: wk.cached_res_inf,
+                converged: true,
+            });
+        }
+        if warm_from_cache && wk.cached_valid && wk.cached_plan_id == self.plan_id {
+            if let Ok(summary) = self.solve_core(params, wk.cached_omega0, wk.cached_phase_u, wk) {
+                if summary.converged {
+                    return Ok(summary);
+                }
+            }
+        }
+        let (init_omega0, phase_u) = match &self.cfg.startup {
+            AutoStartup::TransientFft {
+                t_stop,
+                n_steps,
+                kick_node,
+                kick_v,
+            } => self.startup_transient_fft(params, *t_stop, *n_steps, *kick_node, *kick_v, wk)?,
+            AutoStartup::Guess { f0_hz, x_init } => {
+                wk.x[..self.n_hb].copy_from_slice(x_init);
+                let phase_u = match self.cfg.phase_unknown {
+                    Some(u) => u as usize,
+                    None => self.pick_dominant_node(&wk.x[..self.n_hb]),
+                };
+                (TAU * *f0_hz, phase_u)
+            }
+        };
+        self.solve_core(params, init_omega0, phase_u, wk)
+    }
+
+    pub(crate) fn solve_with_guess_into_worker(
+        &self,
+        params: &[f64],
+        f0_guess_hz: f64,
+        x_init: &[f64],
+        phase_unknown: Option<u32>,
+        wk: &mut AutoWorker,
+    ) -> Result<AutonomousHbSummary, CircuitError> {
+        self.ensure_worker_buffers(wk);
+        wk.x[..self.n_hb].copy_from_slice(x_init);
+        let phase_u = match phase_unknown.or(self.cfg.phase_unknown) {
+            Some(u) => {
+                let uu = u as usize;
+                if uu >= self.n {
+                    return Err(CircuitError::Shape("phase_unknown out of range".into()));
+                }
+                uu
+            }
+            None => self.pick_dominant_node(&wk.x[..self.n_hb]),
+        };
+        self.solve_core(params, TAU * f0_guess_hz, phase_u, wk)
+    }
+
+    pub(crate) fn compute_vjp_from_cached(
         &self,
         params: &[f64],
         use_x_bar_local: Option<bool>,

@@ -126,7 +126,7 @@ pub fn conversion_gain(
 // ----------------------------------------------------------------------
 
 #[derive(Clone)]
-struct ComplexFftPlan {
+pub(crate) struct ComplexFftPlan {
     m: usize,
     bitrev: Vec<u32>,
     tw_cos: Vec<f64>,
@@ -134,7 +134,7 @@ struct ComplexFftPlan {
 }
 
 impl ComplexFftPlan {
-    fn new(m: usize) -> Self {
+    pub(crate) fn new(m: usize) -> Self {
         debug_assert!(m.is_power_of_two() && m >= 2);
         let bits = m.trailing_zeros();
         let mut bitrev = vec![0u32; m];
@@ -161,7 +161,7 @@ impl ComplexFftPlan {
     /// * `inverse == false`: `X[q] = sum_n x[n] exp(-j 2 pi n q / M)`
     /// * `inverse == true`:  `X[q] = sum_n x[n] exp(+j 2 pi n q / M)`
     #[inline]
-    fn transform_unscaled(&self, buf: &mut [[f64; 2]], inverse: bool) {
+    pub(crate) fn transform_unscaled(&self, buf: &mut [[f64; 2]], inverse: bool) {
         let m = self.m;
         debug_assert!(buf.len() >= m);
         for (i, &r) in self.bitrev.iter().enumerate() {
@@ -271,12 +271,12 @@ pub struct HbPacPlan {
 
 /// Per-thread scratch for [`HbPacPlan`]. Grown once per shape, reused forever.
 #[derive(Default)]
-struct PacWorker {
+pub(crate) struct PacWorker {
     // Captured converged HB state
-    x_star: Vec<f64>,
-    vt: Vec<f64>,
-    tout: Vec<f64>,
-    lin_coeff: Vec<f64>,
+    pub(crate) x_star: Vec<f64>,
+    pub(crate) vt: Vec<f64>,
+    pub(crate) tout: Vec<f64>,
+    pub(crate) lin_coeff: Vec<f64>,
     // Fourier conversion coefficients `G_r / C_r` for `r in -2H..=2H`
     g0: Vec<f64>,
     gc: Vec<f64>,
@@ -288,9 +288,9 @@ struct PacWorker {
     inv_pivots: Vec<[f64; 2]>,
     rhs_perm: Vec<[f64; 2]>,
     x_perm: Vec<[f64; 2]>,
-    x_sol: Vec<[f64; 2]>,
+    pub(crate) x_sol: Vec<[f64; 2]>,
     adj_perm: Vec<[f64; 2]>,
-    adj_sol: Vec<[f64; 2]>,
+    pub(crate) adj_sol: Vec<[f64; 2]>,
     // GMRES complex scratch
     pre_vals: Vec<[f64; 2]>,
     pre_inv: Vec<[f64; 2]>,
@@ -313,12 +313,12 @@ struct PacWorker {
     x_hat: Vec<[f64; 2]>,
     mu_hat: Vec<[f64; 2]>,
     mu_reac_hat: Vec<[f64; 2]>,
-    w_g: Vec<f64>,
-    w_c: Vec<f64>,
-    x_time_full: Vec<f64>,
+    pub(crate) w_g: Vec<f64>,
+    pub(crate) w_c: Vec<f64>,
+    pub(crate) x_time_full: Vec<f64>,
     params_m: Vec<f64>,
     hess_out: Vec<f64>,
-    v_bar_time: Vec<f64>,
+    pub(crate) v_bar_time: Vec<f64>,
     x_bar: Vec<f64>,
     spec_tmp: Vec<f64>,
 }
@@ -458,18 +458,18 @@ impl PacWorker {
 }
 
 #[inline(always)]
-fn cmul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+pub(crate) fn cmul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
 }
 
 #[inline(always)]
-fn cmul_conj(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+pub(crate) fn cmul_conj(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     // conj(a) * b
     [a[0] * b[0] + a[1] * b[1], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline(always)]
-fn cdiv(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+pub(crate) fn cdiv(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     let den = b[0] * b[0] + b[1] * b[1];
     if den == 0.0 {
         return [0.0, 0.0];
@@ -478,7 +478,7 @@ fn cdiv(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] * b[0] + a[1] * b[1]) * inv, (a[1] * b[0] - a[0] * b[1]) * inv]
 }
 
-fn resolve_input_source(netlist: &NonlinearNetlist, explicit: Option<usize>) -> Result<Vec<(u32, f64)>, CircuitError> {
+pub(crate) fn resolve_input_source(netlist: &NonlinearNetlist, explicit: Option<usize>) -> Result<Vec<(u32, f64)>, CircuitError> {
     let elements = netlist.net().elements();
     let wave_elems: HashSet<usize> = netlist.waveforms().iter().map(|&(idx, _)| idx).collect();
 
@@ -817,6 +817,26 @@ impl HbPacPlan {
         &self.hb
     }
 
+    #[inline]
+    pub(crate) fn cfft(&self) -> &ComplexFftPlan {
+        &self.cfft
+    }
+
+    #[inline]
+    pub(crate) fn b_in(&self) -> &[(u32, f64)] {
+        &self.b_in
+    }
+
+    #[inline]
+    pub(crate) fn n_dev_ports(&self) -> usize {
+        self.n_dev_ports
+    }
+
+    #[inline]
+    pub(crate) fn n_chg_ports(&self) -> usize {
+        self.n_chg_ports
+    }
+
     fn check_args(
         &self,
         params: &[f64],
@@ -843,7 +863,7 @@ impl HbPacPlan {
         Ok(())
     }
 
-    fn compute_deriv_ffts(&self, wk: &mut PacWorker) {
+    pub(crate) fn compute_deriv_ffts(&self, wk: &mut PacWorker) {
         let fft = self.hb.fft_scalar();
         let m = self.m;
         let h = self.h;
@@ -866,7 +886,7 @@ impl HbPacPlan {
         }
     }
 
-    fn build_static_matrix(&self, wk: &mut PacWorker) {
+    pub(crate) fn build_static_matrix(&self, wk: &mut PacWorker) {
         let Some(lu) = &self.pac_lu else {
             return;
         };
@@ -897,7 +917,7 @@ impl HbPacPlan {
         }
     }
 
-    fn stamp_and_factor_at_omega(&self, omega_in: f64, wk: &mut PacWorker) -> Result<(), CircuitError> {
+    pub(crate) fn stamp_and_factor_at_omega(&self, omega_in: f64, wk: &mut PacWorker) -> Result<(), CircuitError> {
         if let Some(lu) = &self.pac_lu {
             let n_slots = lu.plan.n_slots;
             wk.vals[..n_slots].copy_from_slice(&wk.vals_static[..n_slots]);
@@ -1479,7 +1499,74 @@ impl HbPacPlan {
         }
     }
 
-    fn ensure_worker_for_self(&self, wk: &mut PacWorker) {
+    pub(crate) fn solve_forward_rhs_into(
+        &self,
+        omega_in: f64,
+        rhs_orig: &[[f64; 2]],
+        wk: &mut PacWorker,
+    ) -> Result<(), CircuitError> {
+        let n_pac = self.n_pac;
+        if let Some(lu) = &self.pac_lu {
+            for (i, &r) in lu.plan.row_perm.iter().enumerate() {
+                wk.rhs_perm[i] = rhs_orig[r];
+            }
+            lu.plan.solve_factored_complex_perm_csr_into(
+                &wk.vals[..lu.plan.n_slots],
+                &wk.inv_pivots[..n_pac],
+                &lu.u_off,
+                &lu.u_col,
+                &lu.u_slot,
+                &mut wk.rhs_perm[..n_pac],
+                &mut wk.x_perm[..n_pac],
+            );
+            for (i, &c) in lu.plan.col_perm.iter().enumerate() {
+                wk.x_sol[c] = wk.x_perm[i];
+            }
+            return Ok(());
+        }
+        wk.adj_perm[..n_pac].copy_from_slice(&rhs_orig[..n_pac]);
+        self.run_gmres_complex(omega_in, false, wk)
+    }
+
+    pub(crate) fn solve_transpose_rhs_into(
+        &self,
+        omega_in: f64,
+        rhs_orig: &[[f64; 2]],
+        wk: &mut PacWorker,
+    ) -> Result<(), CircuitError> {
+        let n_pac = self.n_pac;
+        if let Some(lu) = &self.pac_lu {
+            for (i, &c) in lu.plan.col_perm.iter().enumerate() {
+                wk.adj_perm[i] = rhs_orig[c];
+            }
+            self.solve_transpose_direct(wk);
+            return Ok(());
+        }
+        wk.adj_perm[..n_pac].copy_from_slice(&rhs_orig[..n_pac]);
+        self.run_gmres_complex(omega_in, true, wk)
+    }
+
+    pub(crate) fn solve_hb_and_prepare(
+        &self,
+        params: &[f64],
+        wk: &mut PacWorker,
+    ) -> Result<(), CircuitError> {
+        let converged = self.hb.solve_single_and_capture_state(
+            params,
+            &mut wk.x_star[..self.n_pac],
+            &mut wk.vt,
+            &mut wk.tout,
+            &mut wk.lin_coeff,
+        )?;
+        if !converged {
+            return Err(CircuitError::Singular);
+        }
+        self.compute_deriv_ffts(wk);
+        self.build_static_matrix(wk);
+        Ok(())
+    }
+
+    pub(crate) fn ensure_worker_for_self(&self, wk: &mut PacWorker) {
         let n_slots = self.pac_lu.as_ref().map_or(0, |t| t.plan.n_slots);
         let pre_slots = self.pac_pre.as_ref().map_or(0, |p| p.tables.plan.n_slots);
         wk.ensure(
@@ -1689,6 +1776,328 @@ impl HbPacPlan {
         )
     }
 
+    /// Contracts `-Re(mu^T dJ_PAC/dp w)` at `omega_in`: accumulates direct linear/reactive/mutual
+    /// parameter sensitivities into `out_grads`, and nonlinear time-domain weights into `wk.w_g`/`wk.w_c`.
+    /// Reads `mu` from `wk.adj_sol` and `w` from `wk.x_sol`.
+    pub(crate) fn contract_mu_w_at_omega(
+        &self,
+        params: &[f64],
+        omega_in: f64,
+        wk: &mut PacWorker,
+        out_grads: &mut [f64],
+    ) {
+        let (k, m, h) = (self.k, self.m, self.h);
+        let inv_m = 1.0 / m as f64;
+        let n_devs = self.dev_port_of_spec.len();
+        let n_params = self.hb.param_count();
+
+        if n_params > 0 {
+            for pl in self.hb.param_lin() {
+                let rb = pl.row as usize * k;
+                let cb = pl.col as usize * k;
+                let mut acc = 0.0f64;
+                if !pl.reactive {
+                    for s in 0..k {
+                        let mu = wk.adj_sol[rb + s];
+                        let x = wk.x_sol[cb + s];
+                        acc += mu[0] * x[0] - mu[1] * x[1];
+                    }
+                    for deriv in &pl.derivs {
+                        let dval = param_deriv_factor(deriv, params);
+                        out_grads[deriv.param as usize] -= pl.sign * acc * dval;
+                    }
+                } else {
+                    for s in 0..k {
+                        let w_s = omega_in + (s as isize - h as isize) as f64 * self.omega0;
+                        let mu = wk.adj_sol[rb + s];
+                        let x = wk.x_sol[cb + s];
+                        acc += w_s * (mu[0] * x[1] + mu[1] * x[0]);
+                    }
+                    for deriv in &pl.derivs {
+                        let dval = param_deriv_factor(deriv, params);
+                        out_grads[deriv.param as usize] += pl.sign * acc * dval;
+                    }
+                }
+            }
+            for mutual in self.hb.mutual_lin() {
+                let mut slots = [(0u32, 0u8); 6];
+                let n_slots = mutual_param_slots(mutual, &mut slots);
+                if n_slots == 0 {
+                    continue;
+                }
+                let kk = resolve_lin(mutual.k, params);
+                let la = resolve_lin(mutual.la, params);
+                let lb = resolve_lin(mutual.lb, params);
+                let lin_stamps = self.hb.lin_stamps();
+                for &coeff_idx in &[mutual.coeff_ab, mutual.coeff_ba] {
+                    let stamp = &lin_stamps[coeff_idx as usize];
+                    let rb = stamp.row as usize * k;
+                    let cb = stamp.col as usize * k;
+                    let mut acc = 0.0f64;
+                    for s in 0..k {
+                        let w_s = omega_in + (s as isize - h as isize) as f64 * self.omega0;
+                        let mu = wk.adj_sol[rb + s];
+                        let x = wk.x_sol[cb + s];
+                        acc += w_s * (mu[0] * x[1] + mu[1] * x[0]);
+                    }
+                    for &(param, kind) in &slots[..n_slots] {
+                        let factor = match kind {
+                            0 => (la * lb).max(0.0).sqrt(),
+                            1 => 0.5 * kk * (lb / la).max(0.0).sqrt(),
+                            _ => 0.5 * kk * (la / lb).max(0.0).sqrt(),
+                        };
+                        // Stamp sign is -1 (`-j omega M`), so `-Re(mu * (-j omega dM) * X) = -acc * dM/dp`
+                        out_grads[param as usize] -= acc * factor;
+                    }
+                }
+            }
+        }
+
+        if !self.hb.nl_specs().is_empty() {
+            for (pos, &u) in self.active_nl_unknowns.iter().enumerate() {
+                let buf = &mut wk.fft_buf[..m];
+                buf.fill([0.0, 0.0]);
+                for s in 0..k {
+                    let ks = s as isize - h as isize;
+                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    buf[bin] = wk.x_sol[u as usize * k + s];
+                }
+                self.cfft.transform_unscaled(buf, true);
+                wk.x_hat[pos * m..(pos + 1) * m].copy_from_slice(buf);
+
+                buf.fill([0.0, 0.0]);
+                for s in 0..k {
+                    let ks = s as isize - h as isize;
+                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    buf[bin] = wk.adj_sol[u as usize * k + s];
+                }
+                self.cfft.transform_unscaled(buf, false);
+                wk.mu_hat[pos * m..(pos + 1) * m].copy_from_slice(buf);
+
+                if self.active_is_charge_row[pos] {
+                    buf.fill([0.0, 0.0]);
+                    for s in 0..k {
+                        let ks = s as isize - h as isize;
+                        let w_s = omega_in + ks as f64 * self.omega0;
+                        let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                        let mu = wk.adj_sol[u as usize * k + s];
+                        buf[bin] = [-w_s * mu[1], w_s * mu[0]];
+                    }
+                    self.cfft.transform_unscaled(buf, false);
+                    wk.mu_reac_hat[pos * m..(pos + 1) * m].copy_from_slice(buf);
+                }
+            }
+
+            for (si, spec) in self.hb.nl_specs().iter().enumerate() {
+                let mu_arr = if spec.reactive {
+                    &wk.mu_reac_hat
+                } else {
+                    &wk.mu_hat
+                };
+                for (ji, port) in spec.ports.iter().enumerate() {
+                    let w_dst = if !spec.reactive {
+                        let slot = self.dev_port_of_spec[si][ji] as usize;
+                        &mut wk.w_g[slot * m..(slot + 1) * m]
+                    } else {
+                        let slot = self.chg_port_of_spec[si - n_devs][ji] as usize;
+                        &mut wk.w_c[slot * m..(slot + 1) * m]
+                    };
+                    for &(row, sign) in &spec.rows {
+                        let rpos = self.active_nl_pos[row as usize] as usize * m;
+                        let s_inv_m = sign * inv_m;
+                        match (port.cp_unk, port.cn_unk) {
+                            (Some(cp), Some(cn)) => {
+                                let pa = self.active_nl_pos[cp as usize] as usize * m;
+                                let pb = self.active_nl_pos[cn as usize] as usize * m;
+                                for q in 0..m {
+                                    let mr = mu_arr[rpos + q][0];
+                                    let mi = mu_arr[rpos + q][1];
+                                    let xr = wk.x_hat[pa + q][0] - wk.x_hat[pb + q][0];
+                                    let xi = wk.x_hat[pa + q][1] - wk.x_hat[pb + q][1];
+                                    w_dst[q] -= s_inv_m * (mr * xr - mi * xi);
+                                }
+                            }
+                            (Some(cp), None) => {
+                                let pa = self.active_nl_pos[cp as usize] as usize * m;
+                                for q in 0..m {
+                                    let mr = mu_arr[rpos + q][0];
+                                    let mi = mu_arr[rpos + q][1];
+                                    let xr = wk.x_hat[pa + q][0];
+                                    let xi = wk.x_hat[pa + q][1];
+                                    w_dst[q] -= s_inv_m * (mr * xr - mi * xi);
+                                }
+                            }
+                            (None, Some(cn)) => {
+                                let pb = self.active_nl_pos[cn as usize] as usize * m;
+                                for q in 0..m {
+                                    let mr = mu_arr[rpos + q][0];
+                                    let mi = mu_arr[rpos + q][1];
+                                    let xr = -wk.x_hat[pb + q][0];
+                                    let xi = -wk.x_hat[pb + q][1];
+                                    w_dst[q] -= s_inv_m * (mr * xr - mi * xi);
+                                }
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates compiled 2nd-order mixed partials across all `M` samples of `wk.vt`
+    /// and pulls `(wk.w_g, wk.w_c)` into `wk.v_bar_time` (accumulating via `+=`)
+    /// and `out_grads`.
+    pub(crate) fn eval_hess_accumulate_into(
+        &self,
+        params: &[f64],
+        wk: &mut PacWorker,
+        out_grads: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let m = self.m;
+        let n_params = self.hb.param_count();
+        if n_params == 0 || self.hb.nl_specs().is_empty() {
+            return Ok(());
+        }
+        wk.x_time_full[..m * self.n].fill(0.0);
+        for (row, &u) in self.hb.nl_nodes().iter().enumerate() {
+            let src_base = row * m;
+            let u = u as usize;
+            for q in 0..m {
+                wk.x_time_full[q * self.n + u] = wk.vt[src_base + q];
+            }
+        }
+        for q in 0..m {
+            wk.params_m[q * n_params..(q + 1) * n_params].copy_from_slice(params);
+        }
+        let n_hess = self.hess.len();
+        if n_hess > 0 {
+            self.hess.eval_block(
+                &wk.x_time_full[..m * self.n],
+                &wk.params_m[..m * n_params],
+                m,
+                n_params,
+                RealKernel::Scalar,
+                &mut wk.hess_out[..m * n_hess],
+            )?;
+        }
+
+        let node_row = self.hb.node_row();
+        for q in 0..m {
+            let h_row = &wk.hess_out[q * n_hess..(q + 1) * n_hess];
+            for (e, entry) in self.hess.entries.iter().enumerate() {
+                let val = h_row[e];
+                if val == 0.0 {
+                    continue;
+                }
+                match entry.target {
+                    HessTarget::StateCurrent { device, j, l } => {
+                        let base = self.device_port_base[device as usize] as usize;
+                        let wj = wk.w_g[(base + j as usize) * m + q];
+                        let wl = wk.w_g[(base + l as usize) * m + q];
+                        if wj != 0.0 {
+                            let (cp, cn) = self.hess.device_ports[device as usize][l as usize];
+                            add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wj * val);
+                        }
+                        if l > j && wl != 0.0 {
+                            let (cp, cn) = self.hess.device_ports[device as usize][j as usize];
+                            add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wl * val);
+                        }
+                    }
+                    HessTarget::StateCharge { charge, j, l } => {
+                        let base = self.charge_port_base[charge as usize] as usize;
+                        let wj = wk.w_c[(base + j as usize) * m + q];
+                        let wl = wk.w_c[(base + l as usize) * m + q];
+                        if wj != 0.0 {
+                            let (cp, cn) = self.hess.charge_ports[charge as usize][l as usize];
+                            add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wj * val);
+                        }
+                        if l > j && wl != 0.0 {
+                            let (cp, cn) = self.hess.charge_ports[charge as usize][j as usize];
+                            add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wl * val);
+                        }
+                    }
+                    HessTarget::MixedCurrent { device, j, param } => {
+                        let base = self.device_port_base[device as usize] as usize;
+                        let wj = wk.w_g[(base + j as usize) * m + q];
+                        out_grads[param as usize] += wj * val * entry.scale;
+                    }
+                    HessTarget::MixedCharge { charge, j, param } => {
+                        let base = self.charge_port_base[charge as usize] as usize;
+                        let wj = wk.w_c[(base + j as usize) * m + q];
+                        out_grads[param as usize] += wj * val * entry.scale;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps `wk.v_bar_time` (on `nl_nodes`) plus optional `v_bar_extra[u * m + q]`
+    /// (for `u in extra_nodes`) to `wk.x_bar[..n_pac]` via `E^T` and runs 1 HB transpose solve.
+    pub(crate) fn pullback_vbar_with_extra_to_hb_into(
+        &self,
+        params: &[f64],
+        wk: &mut PacWorker,
+        extra_nodes: &[u32],
+        v_bar_extra: &[f64],
+        out_grads: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        let (k, m, h) = (self.k, self.m, self.h);
+        let n_params = self.hb.param_count();
+        if n_params == 0 {
+            return Ok(());
+        }
+        wk.x_bar[..self.n_pac].fill(0.0);
+        let fft = self.hb.fft_scalar();
+        let mf = m as f64;
+        let half_m = 0.5 * mf;
+        for (row, &u) in self.hb.nl_nodes().iter().enumerate() {
+            fft.dft_from_time(
+                &wk.v_bar_time[row * m..(row + 1) * m],
+                &mut wk.spec_tmp[..k],
+            );
+            let dst = u as usize * k;
+            wk.x_bar[dst] += mf * wk.spec_tmp[0];
+            for kk in 1..=h {
+                wk.x_bar[dst + 2 * kk - 1] += half_m * wk.spec_tmp[2 * kk - 1];
+                wk.x_bar[dst + 2 * kk] += half_m * wk.spec_tmp[2 * kk];
+            }
+        }
+        for &u in extra_nodes {
+            let u_idx = u as usize;
+            let src = &v_bar_extra[u_idx * m..(u_idx + 1) * m];
+            if !src.iter().any(|&v| v != 0.0) {
+                continue;
+            }
+            fft.dft_from_time(src, &mut wk.spec_tmp[..k]);
+            let dst = u_idx * k;
+            wk.x_bar[dst] += mf * wk.spec_tmp[0];
+            for kk in 1..=h {
+                wk.x_bar[dst + 2 * kk - 1] += half_m * wk.spec_tmp[2 * kk - 1];
+                wk.x_bar[dst + 2 * kk] += half_m * wk.spec_tmp[2 * kk];
+            }
+        }
+        self.hb.hb_transpose_pullback_into(
+            params,
+            &wk.x_star[..self.n_pac],
+            &wk.vt,
+            &wk.tout,
+            &wk.lin_coeff,
+            &wk.x_bar[..self.n_pac],
+            out_grads,
+        )
+    }
+
+    pub(crate) fn pullback_vbar_to_hb_into(
+        &self,
+        params: &[f64],
+        wk: &mut PacWorker,
+        out_grads: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        self.pullback_vbar_with_extra_to_hb_into(params, wk, &[], &[], out_grads)
+    }
+
     /// Coupled HB $\rightarrow$ HB-PAC VJP with an explicit `input_sideband in [-H, H]`.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_pac_vjp_with_sideband_into(
@@ -1729,26 +2138,13 @@ impl HbPacPlan {
             return Ok(());
         }
         let sb_in = (input_sideband + self.h as isize) as usize;
-        let (k, m, h) = (self.k, self.m, self.h);
-        let inv_m = 1.0 / m as f64;
-        let n_devs = self.dev_port_of_spec.len();
+        let (k, m) = (self.k, self.m);
 
         PAC_WORKER.with(|cell| -> Result<(), CircuitError> {
             let mut wk_guard = cell.borrow_mut();
             let wk = &mut *wk_guard;
             self.ensure_worker_for_self(wk);
-            let converged = self.hb.solve_single_and_capture_state(
-                params,
-                &mut wk.x_star[..self.n_pac],
-                &mut wk.vt,
-                &mut wk.tout,
-                &mut wk.lin_coeff,
-            )?;
-            if !converged {
-                return Err(CircuitError::Singular);
-            }
-            self.compute_deriv_ffts(wk);
-            self.build_static_matrix(wk);
+            self.solve_hb_and_prepare(params, wk)?;
 
             wk.w_g[..self.n_dev_ports * m].fill(0.0);
             wk.w_c[..self.n_chg_ports * m].fill(0.0);
@@ -1796,266 +2192,15 @@ impl HbPacPlan {
                     self.run_gmres_complex(omega_in, true, wk)?;
                 }
 
-                // (a) Direct linear and reactive parameter sensitivities.
-                if n_params > 0 {
-                    for pl in self.hb.param_lin() {
-                        let rb = pl.row as usize * k;
-                        let cb = pl.col as usize * k;
-                        let mut acc = 0.0f64;
-                        if !pl.reactive {
-                            for s in 0..k {
-                                let mu = wk.adj_sol[rb + s];
-                                let x = wk.x_sol[cb + s];
-                                acc += mu[0] * x[0] - mu[1] * x[1];
-                            }
-                            for deriv in &pl.derivs {
-                                let dval = param_deriv_factor(deriv, params);
-                                out_grads[deriv.param as usize] -= pl.sign * acc * dval;
-                            }
-                        } else {
-                            for s in 0..k {
-                                let w_s = omega_in + (s as isize - h as isize) as f64 * self.omega0;
-                                let mu = wk.adj_sol[rb + s];
-                                let x = wk.x_sol[cb + s];
-                                acc += w_s * (mu[0] * x[1] + mu[1] * x[0]);
-                            }
-                            for deriv in &pl.derivs {
-                                let dval = param_deriv_factor(deriv, params);
-                                out_grads[deriv.param as usize] += pl.sign * acc * dval;
-                            }
-                        }
-                    }
-                    for mutual in self.hb.mutual_lin() {
-                        let mut slots = [(0u32, 0u8); 6];
-                        let n_slots = mutual_param_slots(mutual, &mut slots);
-                        if n_slots == 0 {
-                            continue;
-                        }
-                        let kk = resolve_lin(mutual.k, params);
-                        let la = resolve_lin(mutual.la, params);
-                        let lb = resolve_lin(mutual.lb, params);
-                        let lin_stamps = self.hb.lin_stamps();
-                        for &coeff_idx in &[mutual.coeff_ab, mutual.coeff_ba] {
-                            let stamp = &lin_stamps[coeff_idx as usize];
-                            let rb = stamp.row as usize * k;
-                            let cb = stamp.col as usize * k;
-                            let mut acc = 0.0f64;
-                            for s in 0..k {
-                                let w_s = omega_in + (s as isize - h as isize) as f64 * self.omega0;
-                                let mu = wk.adj_sol[rb + s];
-                                let x = wk.x_sol[cb + s];
-                                acc += w_s * (mu[0] * x[1] + mu[1] * x[0]);
-                            }
-                            for &(param, kind) in &slots[..n_slots] {
-                                let factor = match kind {
-                                    0 => (la * lb).max(0.0).sqrt(),
-                                    1 => 0.5 * kk * (lb / la).max(0.0).sqrt(),
-                                    _ => 0.5 * kk * (la / lb).max(0.0).sqrt(),
-                                };
-                                // Stamp sign is -1 (`-j omega M`), so `-Re(mu * (-j omega dM) * X) = -acc * dM/dp`
-                                out_grads[param as usize] -= acc * factor;
-                            }
-                        }
-                    }
-                }
-
-                // (b) O(M log M) time-domain sideband contraction onto w_g and w_c.
-                if !self.hb.nl_specs().is_empty() {
-                    for (pos, &u) in self.active_nl_unknowns.iter().enumerate() {
-                        let buf = &mut wk.fft_buf[..m];
-                        buf.fill([0.0, 0.0]);
-                        for s in 0..k {
-                            let ks = s as isize - h as isize;
-                            let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
-                            buf[bin] = wk.x_sol[u as usize * k + s];
-                        }
-                        self.cfft.transform_unscaled(buf, true);
-                        wk.x_hat[pos * m..(pos + 1) * m].copy_from_slice(buf);
-
-                        buf.fill([0.0, 0.0]);
-                        for s in 0..k {
-                            let ks = s as isize - h as isize;
-                            let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
-                            buf[bin] = wk.adj_sol[u as usize * k + s];
-                        }
-                        self.cfft.transform_unscaled(buf, false);
-                        wk.mu_hat[pos * m..(pos + 1) * m].copy_from_slice(buf);
-
-                        if self.active_is_charge_row[pos] {
-                            buf.fill([0.0, 0.0]);
-                            for s in 0..k {
-                                let ks = s as isize - h as isize;
-                                let w_s = omega_in + ks as f64 * self.omega0;
-                                let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
-                                let mu = wk.adj_sol[u as usize * k + s];
-                                buf[bin] = [-w_s * mu[1], w_s * mu[0]];
-                            }
-                            self.cfft.transform_unscaled(buf, false);
-                            wk.mu_reac_hat[pos * m..(pos + 1) * m].copy_from_slice(buf);
-                        }
-                    }
-
-                    for (si, spec) in self.hb.nl_specs().iter().enumerate() {
-                        let mu_arr = if spec.reactive {
-                            &wk.mu_reac_hat
-                        } else {
-                            &wk.mu_hat
-                        };
-                        for (ji, port) in spec.ports.iter().enumerate() {
-                            let w_dst = if !spec.reactive {
-                                let slot = self.dev_port_of_spec[si][ji] as usize;
-                                &mut wk.w_g[slot * m..(slot + 1) * m]
-                            } else {
-                                let slot = self.chg_port_of_spec[si - n_devs][ji] as usize;
-                                &mut wk.w_c[slot * m..(slot + 1) * m]
-                            };
-                            for &(row, sign) in &spec.rows {
-                                let rpos = self.active_nl_pos[row as usize] as usize * m;
-                                let s_inv_m = sign * inv_m;
-                                match (port.cp_unk, port.cn_unk) {
-                                    (Some(cp), Some(cn)) => {
-                                        let pa = self.active_nl_pos[cp as usize] as usize * m;
-                                        let pb = self.active_nl_pos[cn as usize] as usize * m;
-                                        for q in 0..m {
-                                            let mr = mu_arr[rpos + q][0];
-                                            let mi = mu_arr[rpos + q][1];
-                                            let xr = wk.x_hat[pa + q][0] - wk.x_hat[pb + q][0];
-                                            let xi = wk.x_hat[pa + q][1] - wk.x_hat[pb + q][1];
-                                            w_dst[q] -= s_inv_m * (mr * xr - mi * xi);
-                                        }
-                                    }
-                                    (Some(cp), None) => {
-                                        let pa = self.active_nl_pos[cp as usize] as usize * m;
-                                        for q in 0..m {
-                                            let mr = mu_arr[rpos + q][0];
-                                            let mi = mu_arr[rpos + q][1];
-                                            let xr = wk.x_hat[pa + q][0];
-                                            let xi = wk.x_hat[pa + q][1];
-                                            w_dst[q] -= s_inv_m * (mr * xr - mi * xi);
-                                        }
-                                    }
-                                    (None, Some(cn)) => {
-                                        let pb = self.active_nl_pos[cn as usize] as usize * m;
-                                        for q in 0..m {
-                                            let mr = mu_arr[rpos + q][0];
-                                            let mi = mu_arr[rpos + q][1];
-                                            let xr = -wk.x_hat[pb + q][0];
-                                            let xi = -wk.x_hat[pb + q][1];
-                                            w_dst[q] -= s_inv_m * (mr * xr - mi * xi);
-                                        }
-                                    }
-                                    (None, None) => {}
-                                }
-                            }
-                        }
-                    }
-                }
+                self.contract_mu_w_at_omega(params, omega_in, wk, out_grads);
             }
 
-            // (c) Operating-point shift pullback: 1 eval of 2nd-order partials + 1 HB transpose solve.
+            // Operating-point shift pullback: 1 eval of 2nd-order partials + 1 HB transpose solve.
             if n_params > 0 && !self.hb.nl_specs().is_empty() {
-                wk.x_time_full[..m * self.n].fill(0.0);
-                for (row, &u) in self.hb.nl_nodes().iter().enumerate() {
-                    let src_base = row * m;
-                    let u = u as usize;
-                    for q in 0..m {
-                        wk.x_time_full[q * self.n + u] = wk.vt[src_base + q];
-                    }
-                }
-                for q in 0..m {
-                    wk.params_m[q * n_params..(q + 1) * n_params].copy_from_slice(params);
-                }
-                let n_hess = self.hess.len();
-                if n_hess > 0 {
-                    self.hess.eval_block(
-                        &wk.x_time_full[..m * self.n],
-                        &wk.params_m[..m * n_params],
-                        m,
-                        n_params,
-                        RealKernel::Scalar,
-                        &mut wk.hess_out[..m * n_hess],
-                    )?;
-                }
-
-                let node_row = self.hb.node_row();
                 let n_nl_nodes = self.hb.nl_nodes().len();
                 wk.v_bar_time[..n_nl_nodes * m].fill(0.0);
-
-                for q in 0..m {
-                    let h_row = &wk.hess_out[q * n_hess..(q + 1) * n_hess];
-                    for (e, entry) in self.hess.entries.iter().enumerate() {
-                        let val = h_row[e];
-                        if val == 0.0 {
-                            continue;
-                        }
-                        match entry.target {
-                            HessTarget::StateCurrent { device, j, l } => {
-                                let base = self.device_port_base[device as usize] as usize;
-                                let wj = wk.w_g[(base + j as usize) * m + q];
-                                let wl = wk.w_g[(base + l as usize) * m + q];
-                                if wj != 0.0 {
-                                    let (cp, cn) = self.hess.device_ports[device as usize][l as usize];
-                                    add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wj * val);
-                                }
-                                if l > j && wl != 0.0 {
-                                    let (cp, cn) = self.hess.device_ports[device as usize][j as usize];
-                                    add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wl * val);
-                                }
-                            }
-                            HessTarget::StateCharge { charge, j, l } => {
-                                let base = self.charge_port_base[charge as usize] as usize;
-                                let wj = wk.w_c[(base + j as usize) * m + q];
-                                let wl = wk.w_c[(base + l as usize) * m + q];
-                                if wj != 0.0 {
-                                    let (cp, cn) = self.hess.charge_ports[charge as usize][l as usize];
-                                    add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wj * val);
-                                }
-                                if l > j && wl != 0.0 {
-                                    let (cp, cn) = self.hess.charge_ports[charge as usize][j as usize];
-                                    add_nl_node_wt(node_row, &mut wk.v_bar_time, m, q, cp, cn, wl * val);
-                                }
-                            }
-                            HessTarget::MixedCurrent { device, j, param } => {
-                                let base = self.device_port_base[device as usize] as usize;
-                                let wj = wk.w_g[(base + j as usize) * m + q];
-                                out_grads[param as usize] += wj * val * entry.scale;
-                            }
-                            HessTarget::MixedCharge { charge, j, param } => {
-                                let base = self.charge_port_base[charge as usize] as usize;
-                                let wj = wk.w_c[(base + j as usize) * m + q];
-                                out_grads[param as usize] += wj * val * entry.scale;
-                            }
-                        }
-                    }
-                }
-
-                // Map time-domain cotangent `v_bar` -> HB spectrum cotangent `x_bar` via `E^T`.
-                wk.x_bar[..self.n_pac].fill(0.0);
-                let fft = self.hb.fft_scalar();
-                let mf = m as f64;
-                let half_m = 0.5 * mf;
-                for (row, &u) in self.hb.nl_nodes().iter().enumerate() {
-                    fft.dft_from_time(
-                        &wk.v_bar_time[row * m..(row + 1) * m],
-                        &mut wk.spec_tmp[..k],
-                    );
-                    let dst = u as usize * k;
-                    wk.x_bar[dst] = mf * wk.spec_tmp[0];
-                    for kk in 1..=h {
-                        wk.x_bar[dst + 2 * kk - 1] = half_m * wk.spec_tmp[2 * kk - 1];
-                        wk.x_bar[dst + 2 * kk] = half_m * wk.spec_tmp[2 * kk];
-                    }
-                }
-
-                self.hb.hb_transpose_pullback_into(
-                    params,
-                    &wk.x_star[..self.n_pac],
-                    &wk.vt,
-                    &wk.tout,
-                    &wk.lin_coeff,
-                    &wk.x_bar[..self.n_pac],
-                    out_grads,
-                )?;
+                self.eval_hess_accumulate_into(params, wk, out_grads)?;
+                self.pullback_vbar_to_hb_into(params, wk, out_grads)?;
             }
 
             Ok(())

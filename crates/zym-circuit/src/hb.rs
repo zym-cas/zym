@@ -2998,6 +2998,70 @@ impl HarmonicBalancePlan {
             Ok(())
         })
     }
+
+    /// Accumulates (`+=`) `+\bar{J}_\omega^T dJ_\omega/dp` for reactive parameters
+    /// and nonlinear charges at converged `(X*, vt)` with `omega_unit = [0, 1, ..., H]`
+    /// into `out_grad[..n_params]`. Zero heap allocations once warm.
+    pub(crate) fn eval_reactive_param_grad_from_lambda_into(
+        &self,
+        params: &[f64],
+        omega_unit: &[f64],
+        x_star: &[f64],
+        vt: &[f64],
+        j_omega_bar: &[f64],
+        out_grad: &mut [f64],
+    ) -> Result<(), CircuitError> {
+        if self.n_params == 0 {
+            return Ok(());
+        }
+        let vt_len = self.nl_nodes.len() * self.m;
+        with_worker(|wk| -> Result<(), CircuitError> {
+            self.ensure_worker(wk, 1);
+            wk.params_pad.as_mut_slice()[..self.n_params].copy_from_slice(&params[..self.n_params]);
+            wk.x.as_mut_slice()[..self.n_hb].copy_from_slice(&x_star[..self.n_hb]);
+            if vt_len > 0 {
+                wk.vt.as_mut_slice()[..vt_len].copy_from_slice(&vt[..vt_len]);
+            }
+            let lam = wk.lambda.as_mut_slice();
+            for i in 0..self.n_hb {
+                lam[i] = -j_omega_bar[i];
+            }
+            if self.pt_prog.n_outs() > 0 {
+                eval_time_prog(
+                    &self.pt_prog,
+                    self.jit_kernel,
+                    1,
+                    self.jit_kernel.width().max(1),
+                    self.m,
+                    self.dt(),
+                    &self.inputs,
+                    wk.vt.as_slice(),
+                    self.n_params,
+                    wk.params_pad.as_slice(),
+                    1,
+                    wk.pt_vars.as_mut_slice(),
+                    wk.pt_outs.as_mut_slice(),
+                    &wk.pt_var_ptrs,
+                    &wk.pt_out_ptrs,
+                    wk.ptout.as_mut_slice(),
+                )?;
+            }
+            self.gradient_with_omega_kind(
+                &self.fft_scalar,
+                RealKernel::Scalar,
+                1,
+                1,
+                omega_unit,
+                true,
+                wk,
+            )?;
+            let grad = wk.grad.as_slice();
+            for p in 0..self.n_params {
+                out_grad[p] += grad[p];
+            }
+            Ok(())
+        })
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -5103,6 +5167,20 @@ impl HarmonicBalancePlan {
         omega: &[f64],
         wk: &mut HbWorker,
     ) -> Result<(), CircuitError> {
+        self.gradient_with_omega_kind(fft, kernel, w, real, omega, false, wk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_with_omega_kind(
+        &self,
+        fft: &RealFftPlan,
+        kernel: RealKernel,
+        w: usize,
+        real: usize,
+        omega: &[f64],
+        reactive_only: bool,
+        wk: &mut HbWorker,
+    ) -> Result<(), CircuitError> {
         let (k, m, h) = (self.k, self.m, self.h);
         wk.grad.as_mut_slice()[..self.n_params.max(1) * w].fill(0.0);
         if self.n_params == 0 {
@@ -5115,6 +5193,9 @@ impl HarmonicBalancePlan {
             let pad = wk.params_pad.as_slice();
             let grad = wk.grad.as_mut_slice();
             for pl in &self.param_lin {
+                if reactive_only && !pl.reactive {
+                    continue;
+                }
                 let mut acc = [0.0f64; 8];
                 let rb = pl.row as usize * k * w;
                 let cb = pl.col as usize * k * w;
@@ -5209,21 +5290,31 @@ impl HarmonicBalancePlan {
                 };
                 self.adjoint_time_weights(fft, kernel, w, omega, lambda, &mut time);
             }
+            if reactive_only {
+                let wn = wk.w_nl.as_mut_slice();
+                for (si, nl) in self.nl_specs.iter().enumerate() {
+                    if !nl.reactive {
+                        wn[si * m * w..(si + 1) * m * w].fill(0.0);
+                    }
+                }
+            }
             let w_nl = wk.w_nl.as_slice();
             let ptout = wk.ptout.as_slice();
-            for cp in &self.cur_partials {
-                let weights = &w_nl[cp.spec as usize * m * w..][..m * w];
-                let values = &ptout[cp.out_idx as usize * m * w..][..m * w];
-                hb_contract_samples(
-                    kernel,
-                    w,
-                    m,
-                    cp.param,
-                    -1.0,
-                    weights,
-                    values,
-                    wk.grad.as_mut_slice(),
-                );
+            if !reactive_only {
+                for cp in &self.cur_partials {
+                    let weights = &w_nl[cp.spec as usize * m * w..][..m * w];
+                    let values = &ptout[cp.out_idx as usize * m * w..][..m * w];
+                    hb_contract_samples(
+                        kernel,
+                        w,
+                        m,
+                        cp.param,
+                        -1.0,
+                        weights,
+                        values,
+                        wk.grad.as_mut_slice(),
+                    );
+                }
             }
             for qp in &self.q_partials {
                 let weights = &w_nl[qp.spec as usize * m * w..][..m * w];
@@ -5263,6 +5354,9 @@ impl HarmonicBalancePlan {
                     Ok::<(), CircuitError>(())
                 })?;
             }
+        }
+        if reactive_only {
+            return Ok(());
         }
         // (c) sources: `R = ... - b`, so the partial enters with `+lambda`.
         {

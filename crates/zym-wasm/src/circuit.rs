@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
-    AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, BodeLossKind,
-    CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue, HarmonicBalancePlan, HbBatchResult, HbConfig,
-    HbLinearSolver, HbPacConfig, HbPacPlan, Netlist, NodeId, NoiseConfig, NoisePlan,
-    NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousPnoiseConfig,
+    AutonomousPnoisePlan, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue,
+    HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan,
+    HbPnoiseConfig, HbPnoisePlan, Netlist, NodeId, NoiseConfig, NoisePlan, NonlinearDcPlan,
+    NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -2035,6 +2036,69 @@ impl ZymNonlinearNetlist {
             AutonomousHbPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymAutonomousHbPlan { plan })
     }
+
+    /// Compiles a driven cyclostationary HB-PNOISE plan.
+    #[wasm_bindgen(js_name = compileHbPnoisePlan)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_hb_pnoise_plan(
+        &self,
+        f0: f64,
+        harmonics: usize,
+        out_p: u32,
+        out_n: Option<u32>,
+        output_sideband: Option<isize>,
+        input_source: Option<usize>,
+        input_sideband: Option<isize>,
+        image_sideband: Option<isize>,
+        r_source: Option<f64>,
+        temp_k: Option<f64>,
+        f_floor: Option<f64>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHbPnoisePlan> {
+        let hb = hb_config(f0, harmonics, &options)?;
+        let mut cfg = HbPnoiseConfig::new(f0, harmonics, NodeId(out_p), NodeId(out_n.unwrap_or(0)))
+            .with_hb_config(hb)
+            .with_output_sideband(output_sideband.unwrap_or(0))
+            .with_temp_k(temp_k.unwrap_or(300.15))
+            .with_f_floor(f_floor.unwrap_or(1e-3));
+        cfg.input_source = input_source;
+        cfg.input_sideband = input_sideband.unwrap_or(0);
+        cfg.image_sideband = image_sideband;
+        cfg.r_source = r_source;
+        let plan = HbPnoisePlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHbPnoisePlan { plan })
+    }
+
+    /// Compiles an Autonomous Oscillator PPV Phase-Noise plan.
+    #[wasm_bindgen(js_name = compileAutonomousPnoisePlan)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_autonomous_pnoise_plan(
+        &self,
+        f0_hint: f64,
+        harmonics: usize,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: Option<usize>,
+        kick_node: Option<u32>,
+        kick_v: Option<f64>,
+        temp_k: Option<f64>,
+        f_floor: Option<f64>,
+    ) -> Result<ZymAutonomousPnoisePlan> {
+        let mut auto_cfg = AutonomousHbConfig::new(f0_hint, harmonics);
+        auto_cfg.phase_unknown = phase_unknown;
+        auto_cfg.startup = AutoStartup::TransientFft {
+            t_stop,
+            n_steps: n_steps.unwrap_or(4096),
+            kick_node,
+            kick_v: kick_v.unwrap_or(5.0e-3),
+        };
+        let cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
+            .with_temp_k(temp_k.unwrap_or(300.15))
+            .with_f_floor(f_floor.unwrap_or(1e-3));
+        let plan =
+            AutonomousPnoisePlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymAutonomousPnoisePlan { plan })
+    }
 }
 
 /// A compiled nonlinear transient plan.
@@ -3177,6 +3241,244 @@ impl ZymAutonomousHbPlan {
     }
 }
 
+/// Compiled driven cyclostationary HB-PNOISE plan.
+#[wasm_bindgen]
+pub struct ZymHbPnoisePlan {
+    plan: HbPnoisePlan,
+}
+
+#[wasm_bindgen]
+impl ZymHbPnoisePlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn harmonics(&self) -> usize {
+        self.plan.num_harmonics()
+    }
+
+    #[wasm_bindgen(getter, js_name = spectrumLen)]
+    pub fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[wasm_bindgen(getter, js_name = numNoiseSources)]
+    pub fn num_noise_sources(&self) -> usize {
+        self.plan.num_noise_sources()
+    }
+
+    #[wasm_bindgen(js_name = deviceNames)]
+    pub fn device_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.device_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(js_name = solvePnoise)]
+    pub fn solve_pnoise(&self, params: &[f64], freqs_hz: &[f64]) -> Result<JsValue> {
+        let res = self
+            .plan
+            .solve_single(params, freqs_hz)
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "outPsd", &f64_array(&res.out_psd).into())?;
+        js_set_prop(&obj, "outRms", &JsValue::from_f64(res.out_rms))?;
+        js_set_prop(&obj, "nfSsbDb", &f64_array(&res.nf_ssb_db).into())?;
+        js_set_prop(&obj, "nfDsbDb", &f64_array(&res.nf_dsb_db).into())?;
+        js_set_prop(&obj, "gainRe", &f64_array(&res.gain_re).into())?;
+        js_set_prop(&obj, "gainIm", &f64_array(&res.gain_im).into())?;
+        js_set_prop(&obj, "devicePsd", &f64_array(&res.device_psd).into())?;
+        Ok(obj.into())
+    }
+
+    #[wasm_bindgen(js_name = solvePnoiseVjp)]
+    pub fn solve_pnoise_vjp(
+        &self,
+        params: &[f64],
+        freqs_hz: &[f64],
+        psd_cot: &[f64],
+        rms_cot: Option<f64>,
+        nf_ssb_db_cot: Option<Vec<f64>>,
+        nf_dsb_db_cot: Option<Vec<f64>>,
+    ) -> Result<JsValue> {
+        let nf = freqs_hz.len();
+        let mut out_psd = vec![0.0; nf];
+        let mut out_ssb = vec![0.0; nf];
+        let mut out_dsb = vec![0.0; nf];
+        let mut grads = vec![0.0; self.plan.param_count()];
+        let rms = self
+            .plan
+            .solve_pnoise_vjp_into(
+                params,
+                freqs_hz,
+                psd_cot,
+                rms_cot.unwrap_or(0.0),
+                nf_ssb_db_cot.as_deref(),
+                nf_dsb_db_cot.as_deref(),
+                &mut out_psd,
+                &mut out_ssb,
+                &mut out_dsb,
+                &mut grads,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "outPsd", &f64_array(&out_psd).into())?;
+        js_set_prop(&obj, "outRms", &JsValue::from_f64(rms))?;
+        js_set_prop(&obj, "nfSsbDb", &f64_array(&out_ssb).into())?;
+        js_set_prop(&obj, "nfDsbDb", &f64_array(&out_dsb).into())?;
+        js_set_prop(&obj, "grads", &f64_array(&grads).into())?;
+        Ok(obj.into())
+    }
+}
+
+/// Compiled Autonomous Oscillator PPV Phase-Noise plan.
+#[wasm_bindgen]
+pub struct ZymAutonomousPnoisePlan {
+    plan: AutonomousPnoisePlan,
+}
+
+#[wasm_bindgen]
+impl ZymAutonomousPnoisePlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn harmonics(&self) -> usize {
+        self.plan.harmonics()
+    }
+
+    #[wasm_bindgen(getter, js_name = spectrumLen)]
+    pub fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[wasm_bindgen(getter, js_name = totalUnknowns)]
+    pub fn total_unknowns(&self) -> usize {
+        self.plan.total_unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numNoiseSources)]
+    pub fn num_noise_sources(&self) -> usize {
+        self.plan.num_noise_sources()
+    }
+
+    #[wasm_bindgen(js_name = deviceNames)]
+    pub fn device_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.device_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.n_params()
+    }
+
+    #[wasm_bindgen(getter, js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(js_name = solveSingle)]
+    pub fn solve_single(&self, params: &[f64], offsets_hz: &[f64]) -> Result<JsValue> {
+        let res = self
+            .plan
+            .solve_single(params, offsets_hz)
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "fOscHz", &JsValue::from_f64(res.summary.hb.f_osc_hz))?;
+        js_set_prop(&obj, "omega0", &JsValue::from_f64(res.summary.hb.omega0))?;
+        js_set_prop(&obj, "converged", &JsValue::from_bool(res.summary.hb.converged))?;
+        js_set_prop(&obj, "ppvNormC", &JsValue::from_f64(res.summary.ppv_norm_c))?;
+        js_set_prop(&obj, "fCorner1f3Hz", &JsValue::from_f64(res.summary.f_corner_1f3_hz))?;
+        js_set_prop(&obj, "pDcW", &JsValue::from_f64(res.summary.p_dc_w))?;
+        js_set_prop(&obj, "ppvNullResidual", &JsValue::from_f64(res.summary.ppv_null_residual))?;
+        js_set_prop(&obj, "biorthoError", &JsValue::from_f64(res.summary.biortho_error))?;
+        js_set_prop(&obj, "spectrum", &f64_array(&res.spectrum).into())?;
+        js_set_prop(&obj, "pnLinear", &f64_array(&res.pn_linear).into())?;
+        js_set_prop(&obj, "dbcPerHz", &f64_array(&res.dbc_per_hz).into())?;
+        js_set_prop(&obj, "whiteDbcPerHz", &f64_array(&res.white_dbc_per_hz).into())?;
+        js_set_prop(&obj, "flickerDbcPerHz", &f64_array(&res.flicker_dbc_per_hz).into())?;
+        js_set_prop(&obj, "fomDb", &f64_array(&res.fom_db).into())?;
+        js_set_prop(&obj, "devicePn", &f64_array(&res.device_pn).into())?;
+        Ok(obj.into())
+    }
+
+    #[wasm_bindgen(js_name = solvePnoiseVjp)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_pnoise_vjp(
+        &self,
+        params: &[f64],
+        offsets_hz: &[f64],
+        pn_linear_cot: &[f64],
+        dbc_cot: Option<Vec<f64>>,
+        fom_cot: Option<Vec<f64>>,
+        f_osc_cot: Option<f64>,
+    ) -> Result<JsValue> {
+        let noff = offsets_hz.len();
+        let mut spectrum = vec![0.0; self.plan.total_unknowns()];
+        let mut pn_linear = vec![0.0; noff];
+        let mut dbc = vec![0.0; noff];
+        let mut fom = vec![0.0; noff];
+        let mut grads = vec![0.0; self.plan.n_params()];
+        let s = self
+            .plan
+            .solve_pnoise_vjp_into(
+                params,
+                offsets_hz,
+                pn_linear_cot,
+                dbc_cot.as_deref(),
+                fom_cot.as_deref(),
+                f_osc_cot.unwrap_or(0.0),
+                None,
+                &mut spectrum,
+                &mut pn_linear,
+                &mut dbc,
+                &mut fom,
+                &mut grads,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let obj = js_sys::Object::new();
+        js_set_prop(&obj, "fOscHz", &JsValue::from_f64(s.hb.f_osc_hz))?;
+        js_set_prop(&obj, "converged", &JsValue::from_bool(s.hb.converged))?;
+        js_set_prop(&obj, "ppvNormC", &JsValue::from_f64(s.ppv_norm_c))?;
+        js_set_prop(&obj, "fCorner1f3Hz", &JsValue::from_f64(s.f_corner_1f3_hz))?;
+        js_set_prop(&obj, "pDcW", &JsValue::from_f64(s.p_dc_w))?;
+        js_set_prop(&obj, "spectrum", &f64_array(&spectrum).into())?;
+        js_set_prop(&obj, "pnLinear", &f64_array(&pn_linear).into())?;
+        js_set_prop(&obj, "dbcPerHz", &f64_array(&dbc).into())?;
+        js_set_prop(&obj, "fomDb", &f64_array(&fom).into())?;
+        js_set_prop(&obj, "grads", &f64_array(&grads).into())?;
+        Ok(obj.into())
+    }
+}
+
 // ----------------------------------------------------------------------
 // SPICE frontend
 // ----------------------------------------------------------------------
@@ -3375,6 +3677,39 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*f0_hint));
                     entry.push(&JsValue::from_f64(*harmonics as f64));
                     entry.push(&phase_node.map_or(JsValue::NULL, |n| JsValue::from_f64(n.0 as f64)));
+                }
+                SpiceAnalysis::Pnoise {
+                    autonomous,
+                    out_p,
+                    out_n,
+                    output_sideband,
+                    input_source,
+                    input_sideband,
+                    image_sideband,
+                    r_source,
+                    sweep,
+                    n_points,
+                    f_start,
+                    f_stop,
+                } => {
+                    let kind = match sweep {
+                        zym_circuit::spice::SpiceSweep::Dec => "dec",
+                        zym_circuit::spice::SpiceSweep::Oct => "oct",
+                        zym_circuit::spice::SpiceSweep::Lin => "lin",
+                    };
+                    entry.push(&JsValue::from_str("pnoise"));
+                    entry.push(&JsValue::from_bool(*autonomous));
+                    entry.push(&JsValue::from_f64(out_p.0 as f64));
+                    entry.push(&JsValue::from_f64(out_n.0 as f64));
+                    entry.push(&JsValue::from_f64(*output_sideband as f64));
+                    entry.push(&input_source.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
+                    entry.push(&JsValue::from_f64(*input_sideband as f64));
+                    entry.push(&image_sideband.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
+                    entry.push(&r_source.map_or(JsValue::NULL, JsValue::from_f64));
+                    entry.push(&JsValue::from_str(kind));
+                    entry.push(&JsValue::from_f64(*n_points as f64));
+                    entry.push(&JsValue::from_f64(*f_start));
+                    entry.push(&JsValue::from_f64(*f_stop));
                 }
                 SpiceAnalysis::Noise {
                     out_p,
@@ -3588,6 +3923,141 @@ impl ZymSpiceCircuit {
         };
         let plan = AutonomousHbPlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymAutonomousHbPlan { plan })
+    }
+
+    #[wasm_bindgen(js_name = pnoiseFrequencies)]
+    pub fn pnoise_frequencies(&self) -> Option<js_sys::Float64Array> {
+        let c = zym_circuit::spice::SpiceCircuit {
+            title: String::new(),
+            netlist: NonlinearNetlist::new(),
+            node_map: Vec::new(),
+            param_defaults: Vec::new(),
+            initial_conditions: Vec::new(),
+            analyses: self.analyses.clone(),
+        };
+        c.pnoise_frequencies().map(|v| f64_array(&v))
+    }
+
+    #[wasm_bindgen(js_name = compileHbPnoisePlan)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_hb_pnoise_plan(
+        &self,
+        out_p: Option<u32>,
+        out_n: Option<u32>,
+        f0: Option<f64>,
+        harmonics: Option<usize>,
+        output_sideband: Option<isize>,
+        input_source: Option<usize>,
+        input_sideband: Option<isize>,
+        image_sideband: Option<isize>,
+        r_source: Option<f64>,
+        temp_k: Option<f64>,
+        f_floor: Option<f64>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymHbPnoisePlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let hb_def = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
+            zym_circuit::spice::SpiceAnalysis::HbPac { f0, harmonics, .. } => Some((*f0, *harmonics)),
+            _ => None,
+        });
+        let (f0_val, harm_val) = match (f0, harmonics, hb_def) {
+            (Some(f), Some(h), _) => (f, h),
+            (None, None, Some(d)) => d,
+            (Some(f), None, Some(d)) => (f, d.1),
+            (None, Some(h), Some(d)) => (d.0, h),
+            _ => return Err(invalid("compileHbPnoisePlan needs f0 and harmonics or `.hb`/`.hbpac`")),
+        };
+        let pn_def = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Pnoise {
+                out_p,
+                out_n,
+                output_sideband,
+                input_source,
+                input_sideband,
+                image_sideband,
+                r_source,
+                ..
+            } => Some((*out_p, *out_n, *output_sideband, *input_source, *input_sideband, *image_sideband, *r_source)),
+            _ => None,
+        });
+        let (op_def, on_def, osb_def, isrc_def, isb_def, imgsb_def, rs_def) = match pn_def {
+            Some(d) => d,
+            None => (NodeId(1), NodeId(0), 0, None, 0, None, None),
+        };
+        let hb = hb_config(f0_val, harm_val, &options)?;
+        let mut cfg = HbPnoiseConfig::new(
+            f0_val,
+            harm_val,
+            out_p.map_or(op_def, NodeId),
+            out_n.map_or(on_def, NodeId),
+        )
+        .with_hb_config(hb)
+        .with_output_sideband(output_sideband.unwrap_or(osb_def))
+        .with_temp_k(temp_k.unwrap_or(300.15))
+        .with_f_floor(f_floor.unwrap_or(1e-3));
+        cfg.input_source = input_source.or(isrc_def);
+        cfg.input_sideband = input_sideband.unwrap_or(isb_def);
+        cfg.image_sideband = image_sideband.or(imgsb_def);
+        cfg.r_source = r_source.or(rs_def);
+        let plan = HbPnoisePlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymHbPnoisePlan { plan })
+    }
+
+    #[wasm_bindgen(js_name = compileAutonomousPnoisePlan)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_autonomous_pnoise_plan(
+        &self,
+        f0_hint: Option<f64>,
+        harmonics: Option<usize>,
+        phase_unknown: Option<u32>,
+        t_stop: Option<f64>,
+        n_steps: Option<usize>,
+        kick_node: Option<u32>,
+        kick_v: Option<f64>,
+        temp_k: Option<f64>,
+        f_floor: Option<f64>,
+    ) -> Result<ZymAutonomousPnoisePlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Pss {
+                f0_hint,
+                harmonics,
+                phase_node,
+            } => {
+                let pu = phase_node.and_then(|nid| net.net().node_unknown(nid).map(|u| u as u32));
+                Some((*f0_hint, *harmonics, pu))
+            }
+            _ => None,
+        });
+        let (f0_val, harm_val, pu_def) = match (f0_hint, harmonics, deck) {
+            (Some(f), Some(h), _) => (f, h, None),
+            (None, None, Some(d)) => d,
+            (Some(f), None, Some(d)) => (f, d.1, d.2),
+            (None, Some(h), Some(d)) => (d.0, h, d.2),
+            _ => {
+                return Err(invalid(
+                    "compileAutonomousPnoisePlan needs f0Hint and harmonics or a `.pss` directive",
+                ))
+            }
+        };
+        let mut auto_cfg = AutonomousHbConfig::new(f0_val, harm_val);
+        auto_cfg.phase_unknown = phase_unknown.or(pu_def);
+        auto_cfg.startup = AutoStartup::TransientFft {
+            t_stop,
+            n_steps: n_steps.unwrap_or(4096),
+            kick_node,
+            kick_v: kick_v.unwrap_or(5.0e-3),
+        };
+        let cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
+            .with_temp_k(temp_k.unwrap_or(300.15))
+            .with_f_floor(f_floor.unwrap_or(1e-3));
+        let plan = AutonomousPnoisePlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymAutonomousPnoisePlan { plan })
     }
 }
 

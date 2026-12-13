@@ -1445,6 +1445,123 @@ def suite8() -> None:
     assert res_ring["converged"]
     check("S8", name, "Autonomous PSS f_osc", "Hz", res_ring["f_osc_hz"], ng_f_ring, 5e-3, 1.0)
 
+    # -- 8.4 C13+ LTI limit HbPnoisePlan vs ngspice-47 .noise ----------------
+    name = "s7_diode_noise.cir"
+    text = deck_text(name)
+    ng_diode = ngspice_noise(name, text, "d", "V1")
+    hb_pnoise_text = text.replace(
+        "V1 in 0 dc 0.7 ac 1", "V1 in 0 sin(0.7 0 10meg)"
+    ).replace(
+        ".noise v(d) V1 dec 10 1 100meg",
+        ".hb 10meg 5\n.pnoise v(d) dec 10 1 100meg src=V1",
+    )
+    ckt_lti = zym_parse(hb_pnoise_text)
+    pn_freqs = np.asarray(ckt_lti.pnoise_frequencies(), dtype=np.float64)
+    u_d = ckt_lti.node_id("d")
+    pn_lti = ckt_lti.netlist.compile_hb_pnoise_plan(
+        10.0e6,
+        5,
+        u_d,
+        0,
+        abs_tol_v=1e-13,
+        rel_tol_v=1e-12,
+        abs_tol_i=1e-15,
+    )
+    res_lti = pn_lti.solve_single([], pn_freqs)
+    check(
+        "S8",
+        "s8_lti_hb_pnoise.cir",
+        "HB-PNOISE LTI onoise vs ngspice",
+        "V^2/Hz",
+        np.asarray(res_lti["out_psd"]),
+        ng_diode["onoise"],
+        1e-8,
+        1e-30,
+    )
+
+    # -- 8.5 C13+ switching mixer analytical noise folding & Leeson PPV ------
+    k_b = 1.38064852e-23
+    temp_k = 300.15
+    kt4 = 4.0 * k_b * temp_k
+    r_s = 50.0
+    r_l = 100.0
+    f0_mix = 10.0e6
+
+    mnet = zym.NonlinearNetlist()
+    m_in = mnet.node("in")
+    m_out = mnet.node("out")
+    m_lo = mnet.node("lo")
+    src_in = mnet.add_vsrc(m_in, 0, 0.0)
+    mnet.add_resistor(m_in, m_out, r_s)
+    mnet.add_resistor(m_out, 0, r_l)
+    mnet.add_vsrc_sine(m_lo, 0, 0.0, 1.0, f0_mix, 0.0, 0.0, 0.0)
+    with zym.Context() as ctx:
+        v0 = ctx.symbol(zym.NonlinearNetlist.port_symbol_name(0))
+        v1 = ctx.symbol(zym.NonlinearNetlist.port_symbol_name(1))
+        g_expr = 0.02 + 0.01 * v1  # 1/50 + 0.01 * cos(w0 t)
+        i_sw = v0 * g_expr
+    mnet.add_nonlinear_current(m_out, 0, [(m_out, 0), (m_lo, 0)], i_sw)
+
+    mix_pn = mnet.compile_hb_pnoise_plan(
+        f0_mix, 7, m_out, 0, input_source=src_in, input_sideband=-1, image_sideband=1, r_source=r_s
+    )
+    mix_res = mix_pn.solve_single([], np.array([2.0e5], dtype=np.float64))
+    a_g = 1.0 / r_s + 1.0 / r_l + 0.02
+    b_g = 0.01
+    rz = math.sqrt(a_g * a_g - b_g * b_g)
+    c1 = ((a_g - rz) / b_g) / rz
+    m_grid = np.linspace(0.0, 2.0 * math.pi, 256, endpoint=False)
+    avg_inv_g2 = float(np.mean(1.0 / (a_g + b_g * np.cos(m_grid)) ** 2))
+    # Stationary white thermal noise 4kT*(1/R_s + 1/R_L) folded through 1 / G_tot(t):
+    ana_psd = (kt4 / r_s + kt4 / r_l) * avg_inv_g2
+    h_m1_sq = (c1 / r_s) ** 2
+    ana_nf_ssb = 10.0 * math.log10(ana_psd / (kt4 * r_s * 1.0 * h_m1_sq))
+    ana_nf_dsb = 10.0 * math.log10(ana_psd / (kt4 * r_s * 2.0 * h_m1_sq))
+    check("S8", "s8_switching_mixer", "HB-PNOISE folded PSD", "V^2/Hz", mix_res["out_psd"][0], ana_psd, 1e-10, 1e-30)
+    check("S8", "s8_switching_mixer", "HB-PNOISE SSB NF", "dB", mix_res["nf_ssb_db"][0], ana_nf_ssb, 1e-9, 1e-9)
+    check("S8", "s8_switching_mixer", "HB-PNOISE DSB NF", "dB", mix_res["nf_dsb_db"][0], ana_nf_dsb, 1e-9, 1e-9)
+
+    # Van der Pol tank vs closed-form Leeson PPV law
+    l_vdp, c_vdp, r_vdp = 2.0e-9, 5.0e-12, 1.0e3
+    g_neg, alpha3 = 1.02e-3, 0.04e-3
+    f0_vdp = 1.0 / (2.0 * math.pi * math.sqrt(l_vdp * c_vdp))
+    w0_vdp = 2.0 * math.pi * f0_vdp
+    amp_vdp = math.sqrt((4.0 / 3.0) * (g_neg - 1.0 / r_vdp) / alpha3)
+    vnet = zym.NonlinearNetlist()
+    vt = vnet.node("vt")
+    vnet.add_inductor(vt, 0, l_vdp)
+    vnet.add_capacitor(vt, 0, c_vdp)
+    vnet.add_resistor(vt, 0, r_vdp)
+    with zym.Context() as ctx:
+        vv = ctx.symbol(zym.NonlinearNetlist.port_symbol_name(0))
+        i_vdp = -g_neg * vv + alpha3 * (vv * vv * vv)
+    vnet.add_nonlinear_current(vt, 0, [(vt, 0)], i_vdp)
+    v_u = vt - 1
+    l_br = 1 if v_u == 0 else 0
+    h_vdp = 5
+    k_vdp = 2 * h_vdp + 1
+    x_vdp = [0.0] * (vnet.num_unknowns * k_vdp)
+    x_vdp[v_u * k_vdp + 1] = amp_vdp
+    x_vdp[l_br * k_vdp + 2] = amp_vdp / (w0_vdp * l_vdp)
+    vdp_plan = vnet.compile_autonomous_pnoise_plan(
+        f0_vdp, h_vdp, phase_unknown=v_u, f0_guess=f0_vdp, x_init=x_vdp
+    )
+    df_vdp = np.array([1.0e3, 1.0e4, 1.0e5], dtype=np.float64)
+    vdp_res = vdp_plan.solve_single([], df_vdp)
+    assert vdp_res["converged"]
+    a_pk = abs(vdp_res["spectrum"][v_u * k_vdp + 1])
+    leeson = (k_b * temp_k) / (r_vdp * c_vdp * c_vdp * a_pk * a_pk * (2.0 * math.pi * df_vdp) ** 2)
+    check(
+        "S8",
+        "s8_leeson_vdp",
+        "Autonomous PPV L(df) vs Leeson",
+        "rad^2/Hz",
+        np.asarray(vdp_res["pn_linear"]),
+        leeson,
+        1e-3,
+        1e-30,
+    )
+
 
 # ---------------------------------------------------------------------------
 # main
