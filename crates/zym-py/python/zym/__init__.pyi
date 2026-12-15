@@ -909,6 +909,28 @@ class NonlinearNetlist:
         gmres_max_iters: int = ...,
         mode: str = ...,
     ) -> TwoToneHbPlan: ...
+    def compile_shooting_pss_plan(
+        self,
+        period: float,
+        steps_per_period: int = ...,
+        min_edge_steps: int = ...,
+        extra_breakpoints: Optional[list[float]] = ...,
+        method: str = ...,
+        rannacher_steps: int = ...,
+        pre_shoot_cycles: int = ...,
+        max_shooting_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        step_max_newton_iters: int = ...,
+        step_abs_tol_i: float = ...,
+        gmin: float = ...,
+        dc_warm_start: bool = ...,
+        linear_solver: str = ...,
+        gmres_restart: int = ...,
+        gmres_tol: float = ...,
+        gmres_max_iters: int = ...,
+        mode: str = ...,
+    ) -> ShootingPssPlan: ...
     def compile_hb_pac_plan(
         self,
         f0: float,
@@ -1119,6 +1141,28 @@ class SpiceCircuit:
         gmres_max_iters: int = ...,
         mode: str = ...,
     ) -> TwoToneHbPlan: ...
+    def compile_shooting_pss_plan(
+        self,
+        period: Optional[float] = ...,
+        steps_per_period: Optional[int] = ...,
+        min_edge_steps: int = ...,
+        extra_breakpoints: Optional[list[float]] = ...,
+        method: str = ...,
+        rannacher_steps: int = ...,
+        pre_shoot_cycles: int = ...,
+        max_shooting_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        step_max_newton_iters: int = ...,
+        step_abs_tol_i: float = ...,
+        gmin: float = ...,
+        dc_warm_start: bool = ...,
+        linear_solver: str = ...,
+        gmres_restart: int = ...,
+        gmres_tol: float = ...,
+        gmres_max_iters: int = ...,
+        mode: str = ...,
+    ) -> ShootingPssPlan: ...
     def compile_transient_plan(
         self, method: str = ..., ic: str = ..., max_newton_iters: int = ...
     ) -> NonlinearTransientPlan: ...
@@ -1648,6 +1692,64 @@ class TwoToneHbPlan:
     ) -> None: ...
     def oip3_cotangent_into(
         self, spectrum: Any, probe: int, out_cotangent: Any
+    ) -> None: ...
+
+
+class ShootingPssPlan:
+    """Compiled breakpoint-aligned Shooting PSS plan with Floquet stability and O(1) adjoints."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def num_steps(self) -> int: ...
+    @property
+    def num_points(self) -> int: ...
+    @property
+    def traj_len(self) -> int: ...
+    @property
+    def period(self) -> float: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def is_matrix_free(self) -> bool: ...
+    def time_grid(self) -> Any: ...
+    def breakpoints(self) -> Any: ...
+    def quad_weights(self) -> Any: ...
+    def solve_single(self, params: Optional[Any] = ...) -> dict: ...
+    def solve_single_into(self, params: Any, out: Any) -> dict: ...
+    def solve_batch_into(self, corners: Any, n_corners: int, out: Any) -> dict: ...
+    def solve_sweep_into(self, corners: Any, n_corners: int, out: Any) -> dict: ...
+    def solve_vjp_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        d_loss_traj: Any,
+        out_trajs: Any,
+        out_param_grads: Any,
+    ) -> dict: ...
+    def solve_vjp_from_traj_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        trajs: Any,
+        d_loss_traj: Any,
+        out_param_grads: Any,
+    ) -> None: ...
+    def floquet_multipliers(self, params: Any, x0: Any) -> list[tuple[float, float]]: ...
+    def floquet_spectral_radius(self, params: Any, x0: Any) -> float: ...
+    def period_mean(self, traj: Any, probe: int) -> float: ...
+    def period_rms(self, traj: Any, probe: int) -> float: ...
+    def period_ripple_pp(self, traj: Any, probe: int) -> float: ...
+    def smooth_ripple_pp(self, traj: Any, probe: int, beta: float = ...) -> float: ...
+    def period_metrics(self, traj: Any, probe: int) -> dict: ...
+    def period_mean_cotangent_into(self, probe: int, out_cotangent: Any) -> None: ...
+    def period_rms_cotangent_into(
+        self, traj: Any, probe: int, out_cotangent: Any
+    ) -> None: ...
+    def smooth_ripple_cotangent_into(
+        self, traj: Any, probe: int, out_cotangent: Any, beta: float = ...
     ) -> None: ...
 
 

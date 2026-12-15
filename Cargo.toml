@@ -133,6 +133,11 @@ name = "c14_two_tone_hb"
 path = "benches/c14_two_tone_hb.rs"
 harness = false
 
+[[bench]]
+name = "c15_shooting_pss"
+path = "benches/c15_shooting_pss.rs"
+harness = false
+
 [workspace.package]
 version = "0.2.1"
 edition = "2021"

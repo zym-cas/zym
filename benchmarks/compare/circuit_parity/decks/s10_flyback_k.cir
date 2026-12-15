@@ -1,0 +1,15 @@
+Isolated Flyback converter with mutual inductance K and switch S
+Vin in 0 dc 12
+Vctrl ctrl 0 dc 0 pulse(0 5 200n 2n 2n 1.518u 4u)
+Lp in lp_sw 60u
+S1 lp_sw 0 ctrl 0 SWMOD
+Csw lp_sw 0 500p
+Ls 0 sec_d 15u
+K1 Lp Ls 0.985
+D1 sec_d vout DMOD
+Cout vout 0 4.7u
+Rload vout 0 20
+.model SWMOD SW(VT=2.5 VH=-0.01 RON=0.08 ROFF=1e5)
+.model DMOD D(IS=2e-7 N=1.3 CJO=100p VJ=0.6 M=0.5)
+.shooting 4u steps=512
+.end

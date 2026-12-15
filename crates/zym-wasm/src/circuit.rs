@@ -8,8 +8,10 @@ use zym_circuit::{
     AutonomousPnoisePlan, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue,
     HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan,
     HbPnoiseConfig, HbPnoisePlan, Imd3Report, Netlist, NodeId, NoiseConfig, NoisePlan,
-    NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
-    TwoToneBatchResult, TwoToneHbConfig, TwoToneHbPlan, TwoToneSource, TwoToneTruncation,
+    NonlinearDcPlan, NonlinearNetlist, ResistorStamp, ShootingBatchResult, ShootingLinearSolver,
+    ShootingPowerMetrics, ShootingPssConfig, ShootingPssPlan, ShootingPssResult, SimdMode,
+    SparseAcPlan, SymbolicSolveConfig, TwoToneBatchResult, TwoToneHbConfig, TwoToneHbPlan,
+    TwoToneSource, TwoToneTruncation,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1956,6 +1958,15 @@ impl ZymNonlinearNetlist {
             .add_isrc_sine_expr(NodeId(p), NodeId(n), i_offset, i_amp, freq))
     }
 
+    /// Independent voltage source driven by a time-dependent symbolic `ZymExpr`
+    /// using the canonical time symbol `t`.
+    #[wasm_bindgen(js_name = addVsrcExpr)]
+    pub fn add_vsrc_expr(&mut self, p: u32, n: u32, expr: JsValue) -> Result<usize> {
+        let expr_id = self.expr_arg(&expr, "expr")?;
+        let time_sym = self.net.time_symbol();
+        Ok(self.net.add_vsrc_expr(NodeId(p), NodeId(n), expr_id, time_sym))
+    }
+
     /// Compiles the Harmonic Balance (periodic steady state) plan for
     /// `harmonics` harmonics of `f0`. `options` (all optional, camelCase):
     /// `nSamples`, `linearSolver` (`"auto"` / `"direct_sparse"` /
@@ -2013,6 +2024,19 @@ impl ZymNonlinearNetlist {
         let plan =
             TwoToneHbPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymTwoToneHbPlan { plan })
+    }
+
+    /// Compiles a breakpoint-aligned Shooting PSS plan for hard-switching PWM circuits.
+    #[wasm_bindgen(js_name = compileShootingPssPlan)]
+    pub fn compile_shooting_pss_plan(
+        &self,
+        period: f64,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymShootingPssPlan> {
+        let cfg = wasm_shooting_pss_config(period, &options)?;
+        let plan =
+            ShootingPssPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymShootingPssPlan { plan })
     }
 
     /// Compiles an HB-PAC periodic small-signal frequency-conversion plan.
@@ -3494,6 +3518,407 @@ impl ZymTwoToneHbPlan {
     }
 }
 
+fn wasm_shooting_linear_solver(name: &str) -> Result<ShootingLinearSolver> {
+    match name.to_ascii_lowercase().as_str() {
+        "auto" => Ok(ShootingLinearSolver::Auto),
+        "direct" | "direct_monodromy" | "monodromy" => Ok(ShootingLinearSolver::DirectMonodromy),
+        "gmres" | "matrix_free" => Ok(ShootingLinearSolver::Gmres),
+        _ => Err(invalid(format!(
+            "options.linearSolver must be 'auto', 'direct_monodromy' or 'gmres', got {name}"
+        ))),
+    }
+}
+
+fn wasm_shooting_pss_config(
+    period: f64,
+    options: &Option<js_sys::Object>,
+) -> Result<ShootingPssConfig> {
+    let mut cfg = ShootingPssConfig::new(period);
+    if let Some(v) = option_usize(options, "stepsPerPeriod")? {
+        cfg.steps_per_period = v;
+    }
+    if let Some(v) = option_usize(options, "minEdgeSteps")? {
+        cfg.min_edge_steps = v;
+    }
+    if let Some(value) = option_value(options, "extraBreakpoints")? {
+        let arr = js_sys::Array::from(&value);
+        let mut bps = Vec::with_capacity(arr.length() as usize);
+        for item in arr.iter() {
+            let bp = item
+                .as_f64()
+                .ok_or_else(|| invalid("options.extraBreakpoints entries must be numbers"))?;
+            bps.push(bp);
+        }
+        cfg.extra_breakpoints = bps;
+    }
+    if let Some(value) = option_value(options, "method")? {
+        let name = value
+            .as_string()
+            .ok_or_else(|| invalid("options.method must be a string"))?;
+        cfg.method = transient_method(&name)?;
+    }
+    if let Some(v) = option_usize(options, "rannacherSteps")? {
+        cfg.rannacher_steps = v;
+    }
+    if let Some(v) = option_usize(options, "preShootCycles")? {
+        cfg.pre_shoot_cycles = v;
+    }
+    if let Some(v) = option_usize(options, "maxShootingIters")? {
+        cfg.max_shooting_iters = v;
+    }
+    if let Some(v) = option_f64(options, "absTolV")? {
+        cfg.abs_tol_v = v;
+    }
+    if let Some(v) = option_f64(options, "relTolV")? {
+        cfg.rel_tol_v = v;
+    }
+    if let Some(v) = option_usize(options, "stepMaxNewtonIters")? {
+        cfg.step_max_newton_iters = v;
+    }
+    if let Some(v) = option_f64(options, "stepAbsTolI")? {
+        cfg.step_abs_tol_i = v;
+    }
+    if let Some(v) = option_f64(options, "gmin")? {
+        cfg.gmin = v;
+    }
+    if let Some(v) = option_bool(options, "dcWarmStart")? {
+        cfg.dc_warm_start = v;
+    }
+    if let Some(value) = option_value(options, "linearSolver")? {
+        let name = value
+            .as_string()
+            .ok_or_else(|| invalid("options.linearSolver must be a string"))?;
+        cfg.linear_solver = wasm_shooting_linear_solver(&name)?;
+    }
+    if let Some(v) = option_usize(options, "gmresRestart")? {
+        cfg.gmres_restart = v;
+    }
+    if let Some(v) = option_f64(options, "gmresTol")? {
+        cfg.gmres_tol = v;
+    }
+    if let Some(v) = option_usize(options, "gmresMaxIters")? {
+        cfg.gmres_max_iters = v;
+    }
+    if let Some(value) = option_value(options, "mode")? {
+        let name = value
+            .as_string()
+            .ok_or_else(|| invalid("options.mode must be a string"))?;
+        cfg.simd = dc_mode(&name)?;
+    }
+    Ok(cfg)
+}
+
+fn shooting_result_js(res: &ShootingPssResult) -> Result<js_sys::Object> {
+    let obj = js_sys::Object::new();
+    set_field(&obj, "converged", &JsValue::from_bool(res.converged));
+    set_field(
+        &obj,
+        "shootingIters",
+        &JsValue::from_f64(res.shooting_iters as f64),
+    );
+    set_field(&obj, "residualInf", &JsValue::from_f64(res.residual_inf));
+    set_field(
+        &obj,
+        "gmresIters",
+        &JsValue::from_f64(res.gmres_iters as f64),
+    );
+    set_field(
+        &obj,
+        "floquetSpectralRadius",
+        &res.floquet_spectral_radius
+            .map_or(JsValue::NULL, JsValue::from_f64),
+    );
+    Ok(obj)
+}
+
+fn shooting_batch_js(res: &ShootingBatchResult) -> js_sys::Object {
+    let obj = js_sys::Object::new();
+    set_field(&obj, "corners", &JsValue::from_f64(res.corners as f64));
+    set_field(&obj, "converged", &JsValue::from_f64(res.converged as f64));
+    set_field(&obj, "failed", &JsValue::from_f64(res.failed as f64));
+    set_field(
+        &obj,
+        "maxResidualInf",
+        &JsValue::from_f64(res.max_residual_inf),
+    );
+    set_field(
+        &obj,
+        "totalShootingIters",
+        &JsValue::from_f64(res.total_shooting_iters as f64),
+    );
+    obj
+}
+
+fn shooting_power_metrics_js(m: ShootingPowerMetrics) -> js_sys::Object {
+    let obj = js_sys::Object::new();
+    set_field(&obj, "mean", &JsValue::from_f64(m.mean));
+    set_field(&obj, "rms", &JsValue::from_f64(m.rms));
+    set_field(&obj, "min", &JsValue::from_f64(m.min));
+    set_field(&obj, "max", &JsValue::from_f64(m.max));
+    set_field(&obj, "ripplePp", &JsValue::from_f64(m.ripple_pp));
+    obj
+}
+
+/// Compiled Breakpoint-Aligned Shooting Periodic Steady State (`ShootingPssPlan`) solver
+/// with Floquet stability multipliers and exact `O(1)` discrete periodic adjoints.
+#[wasm_bindgen]
+pub struct ZymShootingPssPlan {
+    plan: ShootingPssPlan,
+}
+
+#[wasm_bindgen]
+impl ZymShootingPssPlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numSteps)]
+    pub fn num_steps(&self) -> usize {
+        self.plan.num_steps()
+    }
+
+    #[wasm_bindgen(getter, js_name = numPoints)]
+    pub fn num_points(&self) -> usize {
+        self.plan.num_points()
+    }
+
+    #[wasm_bindgen(getter, js_name = trajLen)]
+    pub fn traj_len(&self) -> usize {
+        self.plan.traj_len()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn period(&self) -> f64 {
+        self.plan.period()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.num_params()
+    }
+
+    #[wasm_bindgen(getter, js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            arr.push(&JsValue::from_str(name));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = isMatrixFree)]
+    pub fn is_matrix_free(&self) -> bool {
+        self.plan.is_matrix_free()
+    }
+
+    #[wasm_bindgen(js_name = timeGrid)]
+    pub fn time_grid(&self) -> js_sys::Float64Array {
+        f64_array(self.plan.time_grid())
+    }
+
+    #[wasm_bindgen]
+    pub fn breakpoints(&self) -> js_sys::Float64Array {
+        f64_array(self.plan.breakpoints())
+    }
+
+    #[wasm_bindgen(js_name = quadWeights)]
+    pub fn quad_weights(&self) -> js_sys::Float64Array {
+        f64_array(self.plan.quad_weights())
+    }
+
+    #[wasm_bindgen(js_name = solveSingle)]
+    pub fn solve_single(&self, params: Option<js_sys::Float64Array>) -> Result<js_sys::Array> {
+        let p = match params {
+            Some(arr) => arr.to_vec(),
+            None => vec![0.0; self.plan.num_params()],
+        };
+        let (traj, res) = self
+            .plan
+            .solve_single(&p)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&traj));
+        out.push(&shooting_result_js(&res)?.into());
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveBatch)]
+    pub fn solve_batch(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+    ) -> Result<js_sys::Array> {
+        let mut trajs = vec![0.0; n_corners * self.plan.traj_len()];
+        let res = self
+            .plan
+            .solve_batch_into(&corners.to_vec(), n_corners, &mut trajs)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&trajs));
+        out.push(&shooting_batch_js(&res));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveSweep)]
+    pub fn solve_sweep(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+    ) -> Result<js_sys::Array> {
+        let mut trajs = vec![0.0; n_corners * self.plan.traj_len()];
+        let res = self
+            .plan
+            .solve_sweep_into(&corners.to_vec(), n_corners, &mut trajs)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&trajs));
+        out.push(&shooting_batch_js(&res));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveVjp)]
+    pub fn solve_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        d_loss_traj: &js_sys::Float64Array,
+    ) -> Result<js_sys::Array> {
+        let mut trajs = vec![0.0; n_corners * self.plan.traj_len()];
+        let mut grads = vec![0.0; n_corners * self.plan.num_params()];
+        let res = self
+            .plan
+            .solve_vjp_into(
+                &corners.to_vec(),
+                n_corners,
+                &d_loss_traj.to_vec(),
+                &mut trajs,
+                &mut grads,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&trajs));
+        out.push(&f64_array(&grads));
+        out.push(&shooting_batch_js(&res));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveVjpFromTraj)]
+    pub fn solve_vjp_from_traj(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        trajs: &js_sys::Float64Array,
+        d_loss_traj: &js_sys::Float64Array,
+    ) -> Result<js_sys::Float64Array> {
+        let mut grads = vec![0.0; n_corners * self.plan.num_params()];
+        self.plan
+            .solve_vjp_from_traj_into(
+                &corners.to_vec(),
+                n_corners,
+                &trajs.to_vec(),
+                &d_loss_traj.to_vec(),
+                &mut grads,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&grads))
+    }
+
+    #[wasm_bindgen(js_name = floquetMultipliers)]
+    pub fn floquet_multipliers(
+        &self,
+        params: &js_sys::Float64Array,
+        x0: &js_sys::Float64Array,
+    ) -> Result<js_sys::Float64Array> {
+        let eigs = self
+            .plan
+            .floquet_multipliers(&params.to_vec(), &x0.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        let mut flat = Vec::with_capacity(eigs.len() * 2);
+        for (re, im) in eigs {
+            flat.push(re);
+            flat.push(im);
+        }
+        Ok(f64_array(&flat))
+    }
+
+    #[wasm_bindgen(js_name = floquetSpectralRadius)]
+    pub fn floquet_spectral_radius(
+        &self,
+        params: &js_sys::Float64Array,
+        x0: &js_sys::Float64Array,
+    ) -> Result<f64> {
+        let eigs = self
+            .plan
+            .floquet_multipliers(&params.to_vec(), &x0.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(eigs
+            .iter()
+            .map(|(re, im)| re.hypot(*im))
+            .fold(0.0_f64, f64::max))
+    }
+
+    #[wasm_bindgen(js_name = periodMean)]
+    pub fn period_mean(&self, traj: &js_sys::Float64Array, probe: usize) -> Result<f64> {
+        self.plan
+            .period_mean(&traj.to_vec(), probe)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = periodRms)]
+    pub fn period_rms(&self, traj: &js_sys::Float64Array, probe: usize) -> Result<f64> {
+        self.plan
+            .period_rms(&traj.to_vec(), probe)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = periodRipplePp)]
+    pub fn period_ripple_pp(&self, traj: &js_sys::Float64Array, probe: usize) -> Result<f64> {
+        self.plan
+            .period_ripple_pp(&traj.to_vec(), probe)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = smoothRipplePp)]
+    pub fn smooth_ripple_pp(
+        &self,
+        traj: &js_sys::Float64Array,
+        probe: usize,
+        beta: Option<f64>,
+    ) -> Result<f64> {
+        self.plan
+            .smooth_ripple_pp(&traj.to_vec(), probe, beta.unwrap_or(50.0))
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = periodMetrics)]
+    pub fn period_metrics(
+        &self,
+        traj: &js_sys::Float64Array,
+        probe: usize,
+    ) -> Result<js_sys::Object> {
+        let m = self
+            .plan
+            .period_metrics(&traj.to_vec(), probe)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(shooting_power_metrics_js(m))
+    }
+
+    #[wasm_bindgen(js_name = smoothRippleCotangent)]
+    pub fn smooth_ripple_cotangent(
+        &self,
+        traj: &js_sys::Float64Array,
+        probe: usize,
+        beta: Option<f64>,
+    ) -> Result<js_sys::Float64Array> {
+        let mut cot = vec![0.0; self.plan.traj_len()];
+        self.plan
+            .smooth_ripple_cotangent_into(&traj.to_vec(), probe, beta.unwrap_or(50.0), &mut cot)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&cot))
+    }
+}
+
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan.
 #[wasm_bindgen]
 pub struct ZymHbPacPlan {
@@ -4122,6 +4547,17 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*harmonics as f64));
                     entry.push(&phase_node.map_or(JsValue::NULL, |n| JsValue::from_f64(n.0 as f64)));
                 }
+                SpiceAnalysis::ShootingPss {
+                    period,
+                    steps_per_period,
+                } => {
+                    entry.push(&JsValue::from_str("shooting_pss"));
+                    entry.push(&JsValue::from_f64(*period));
+                    entry.push(
+                        &steps_per_period
+                            .map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)),
+                    );
+                }
                 SpiceAnalysis::Pnoise {
                     autonomous,
                     out_p,
@@ -4331,6 +4767,41 @@ impl ZymSpiceCircuit {
         let cfg = wasm_two_tone_hb_config(f1_val, f2_val, trunc, sources, &options)?;
         let plan = TwoToneHbPlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymTwoToneHbPlan { plan })
+    }
+
+    #[wasm_bindgen(js_name = compileShootingPssPlan)]
+    pub fn compile_shooting_pss_plan(
+        &self,
+        period: Option<f64>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymShootingPssPlan> {
+        let net = self.net.as_ref().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::ShootingPss {
+                period,
+                steps_per_period,
+            } => Some((*period, *steps_per_period)),
+            _ => None,
+        });
+        let period_val = match (period, deck) {
+            (Some(p), _) => p,
+            (None, Some((p, _))) => p,
+            (None, None) => {
+                return Err(invalid(
+                    "compileShootingPssPlan needs period or a `.shooting` / `.pss ... shooting` directive",
+                ))
+            }
+        };
+        let mut cfg = wasm_shooting_pss_config(period_val, &options)?;
+        if option_usize(&options, "stepsPerPeriod")?.is_none() {
+            if let Some((_, Some(steps))) = deck {
+                cfg.steps_per_period = steps;
+            }
+        }
+        let plan = ShootingPssPlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymShootingPssPlan { plan })
     }
 
     #[wasm_bindgen(js_name = compileHbPacPlan)]

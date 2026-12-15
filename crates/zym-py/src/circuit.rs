@@ -10,9 +10,10 @@ use zym_circuit::{
     AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseSummary, BodeLossKind,
     CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan, HbBatchResult, HbConfig,
     HbLinearSolver, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, Imd3Report, Netlist,
-    NodeId, NoiseConfig, NoisePlan, NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan,
-    SymbolicSolveConfig, TwoToneBatchResult, TwoToneHbConfig, TwoToneHbPlan, TwoToneSource,
-    TwoToneTruncation,
+    NodeId, NoiseConfig, NoisePlan, NonlinearDcPlan, NonlinearNetlist, ShootingBatchResult,
+    ShootingLinearSolver, ShootingPowerMetrics, ShootingPssConfig, ShootingPssPlan,
+    ShootingPssResult, SimdMode, SparseAcPlan, SymbolicSolveConfig, TwoToneBatchResult,
+    TwoToneHbConfig, TwoToneHbPlan, TwoToneSource, TwoToneTruncation,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1970,6 +1971,77 @@ impl PyNonlinearNetlist {
         )?;
         let plan = TwoToneHbPlan::compile(&self.net, &config).map_err(map_error)?;
         Ok(PyTwoToneHbPlan { plan })
+    }
+
+    /// Compiles a breakpoint-aligned Shooting Periodic Steady State (PSS) plan
+    /// for hard-switching PWM power electronics (`period = 1 / f_s`).
+    #[pyo3(signature = (
+        period,
+        steps_per_period=128usize,
+        min_edge_steps=4usize,
+        extra_breakpoints=None,
+        method="trap",
+        rannacher_steps=2usize,
+        pre_shoot_cycles=1usize,
+        max_shooting_iters=30usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        step_max_newton_iters=200usize,
+        step_abs_tol_i=1e-11,
+        gmin=1e-12,
+        dc_warm_start=true,
+        linear_solver="auto",
+        gmres_restart=30usize,
+        gmres_tol=1e-9,
+        gmres_max_iters=120usize,
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_shooting_pss_plan(
+        &self,
+        period: f64,
+        steps_per_period: usize,
+        min_edge_steps: usize,
+        extra_breakpoints: Option<Vec<f64>>,
+        method: &str,
+        rannacher_steps: usize,
+        pre_shoot_cycles: usize,
+        max_shooting_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        step_max_newton_iters: usize,
+        step_abs_tol_i: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        linear_solver: &str,
+        gmres_restart: usize,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyShootingPssPlan> {
+        let cfg = shooting_pss_config(
+            period,
+            steps_per_period,
+            min_edge_steps,
+            extra_breakpoints,
+            method,
+            rannacher_steps,
+            pre_shoot_cycles,
+            max_shooting_iters,
+            abs_tol_v,
+            rel_tol_v,
+            step_max_newton_iters,
+            step_abs_tol_i,
+            gmin,
+            dc_warm_start,
+            linear_solver,
+            gmres_restart,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let plan = ShootingPssPlan::compile(&self.net, &cfg).map_err(map_error)?;
+        Ok(PyShootingPssPlan { plan })
     }
 
     /// Compiles an HB-PAC periodic small-signal frequency-conversion plan.
@@ -4413,6 +4485,378 @@ impl PyTwoToneHbPlan {
     }
 }
 
+fn shooting_linear_solver(name: &str) -> PyResult<ShootingLinearSolver> {
+    match name.to_ascii_lowercase().as_str() {
+        "auto" => Ok(ShootingLinearSolver::Auto),
+        "direct" | "direct_monodromy" | "monodromy" => Ok(ShootingLinearSolver::DirectMonodromy),
+        "gmres" | "matrix_free" => Ok(ShootingLinearSolver::Gmres),
+        _ => Err(value(format!(
+            "shooting linear_solver must be 'auto', 'direct_monodromy', or 'gmres', got {name}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shooting_pss_config(
+    period: f64,
+    steps_per_period: usize,
+    min_edge_steps: usize,
+    extra_breakpoints: Option<Vec<f64>>,
+    method: &str,
+    rannacher_steps: usize,
+    pre_shoot_cycles: usize,
+    max_shooting_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    step_max_newton_iters: usize,
+    step_abs_tol_i: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    linear_solver: &str,
+    gmres_restart: usize,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+) -> PyResult<ShootingPssConfig> {
+    Ok(ShootingPssConfig {
+        period,
+        steps_per_period,
+        min_edge_steps,
+        extra_breakpoints: extra_breakpoints.unwrap_or_default(),
+        method: transient_method(method)?,
+        rannacher_steps,
+        pre_shoot_cycles,
+        max_shooting_iters,
+        abs_tol_v,
+        rel_tol_v,
+        step_max_newton_iters,
+        step_abs_tol_i,
+        gmin,
+        linear_solver: shooting_linear_solver(linear_solver)?,
+        gmres_restart,
+        gmres_tol,
+        gmres_max_iters,
+        dc_warm_start,
+        simd: dc_mode(mode)?,
+    })
+}
+
+fn shooting_result_dict(py: Python<'_>, res: &ShootingPssResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("converged", res.converged)?;
+    d.set_item("shooting_iters", res.shooting_iters)?;
+    d.set_item("residual_inf", res.residual_inf)?;
+    d.set_item("gmres_iters", res.gmres_iters)?;
+    d.set_item("floquet_spectral_radius", res.floquet_spectral_radius)?;
+    Ok(d.into_any().unbind())
+}
+
+fn shooting_batch_dict(py: Python<'_>, res: &ShootingBatchResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("corners", res.corners)?;
+    d.set_item("converged", res.converged)?;
+    d.set_item("failed", res.failed)?;
+    d.set_item("max_residual_inf", res.max_residual_inf)?;
+    d.set_item("total_shooting_iters", res.total_shooting_iters)?;
+    Ok(d.into_any().unbind())
+}
+
+fn shooting_power_metrics_dict(py: Python<'_>, m: ShootingPowerMetrics) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("mean", m.mean)?;
+    d.set_item("rms", m.rms)?;
+    d.set_item("min", m.min)?;
+    d.set_item("max", m.max)?;
+    d.set_item("ripple_pp", m.ripple_pp)?;
+    Ok(d.into_any().unbind())
+}
+
+/// Compiled Breakpoint-Aligned Shooting Periodic Steady State (`ShootingPssPlan`) solver
+/// with Floquet stability multipliers and exact `O(1)` discrete periodic adjoints.
+#[pyclass(name = "ShootingPssPlan", module = "zym")]
+pub struct PyShootingPssPlan {
+    plan: ShootingPssPlan,
+}
+
+#[pymethods]
+impl PyShootingPssPlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn num_steps(&self) -> usize {
+        self.plan.num_steps()
+    }
+
+    #[getter]
+    fn num_points(&self) -> usize {
+        self.plan.num_points()
+    }
+
+    #[getter]
+    fn traj_len(&self) -> usize {
+        self.plan.traj_len()
+    }
+
+    #[getter]
+    fn period(&self) -> f64 {
+        self.plan.period()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.num_params()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn is_matrix_free(&self) -> bool {
+        self.plan.is_matrix_free()
+    }
+
+    fn time_grid<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        f64_array(py, self.plan.time_grid())
+    }
+
+    fn breakpoints<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        f64_array(py, self.plan.breakpoints())
+    }
+
+    fn quad_weights<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        f64_array(py, self.plan.quad_weights())
+    }
+
+    #[pyo3(signature = (params=None))]
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let checked;
+        let zeros;
+        let p: &[f64] = match params {
+            Some(obj) => {
+                checked = input_f64s(obj)?;
+                &checked
+            }
+            None => {
+                zeros = vec![0.0; self.plan.num_params()];
+                &zeros
+            }
+        };
+        let (traj, res) = py
+            .detach(|| self.plan.solve_single(p))
+            .map_err(map_error)?;
+        let out = shooting_result_dict(py, &res)?;
+        let dict = out.bind(py).cast::<PyDict>()?;
+        dict.set_item("traj", f64_array(py, &traj)?)?;
+        Ok(out)
+    }
+
+    fn solve_single_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let p = input_f64s(params)?;
+        let out_slice = output_f64_flat_mut(out, self.plan.traj_len())?;
+        check_adjoint_aliasing(&[out_slice], &[p.as_ref()])?;
+        let res = py
+            .detach(|| self.plan.solve_single_into(&p, out_slice))
+            .map_err(map_error)?;
+        shooting_result_dict(py, &res)
+    }
+
+    fn solve_batch_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners_buf = input_f64s(corners)?;
+        let out_slice = output_f64_flat_mut(out, n_corners * self.plan.traj_len())?;
+        check_adjoint_aliasing(&[out_slice], &[corners_buf.as_ref()])?;
+        let res = py
+            .detach(|| self.plan.solve_batch_into(&corners_buf, n_corners, out_slice))
+            .map_err(map_error)?;
+        shooting_batch_dict(py, &res)
+    }
+
+    fn solve_sweep_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners_buf = input_f64s(corners)?;
+        let out_slice = output_f64_flat_mut(out, n_corners * self.plan.traj_len())?;
+        check_adjoint_aliasing(&[out_slice], &[corners_buf.as_ref()])?;
+        let res = py
+            .detach(|| self.plan.solve_sweep_into(&corners_buf, n_corners, out_slice))
+            .map_err(map_error)?;
+        shooting_batch_dict(py, &res)
+    }
+
+    fn solve_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        d_loss_traj: &Bound<'_, PyAny>,
+        out_trajs: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners_buf = input_f64s(corners)?;
+        let d_loss = input_f64s(d_loss_traj)?;
+        let trajs_out = output_f64_flat_mut(out_trajs, n_corners * self.plan.traj_len())?;
+        let grads_out = output_f64_flat_mut(out_param_grads, n_corners * self.plan.num_params())?;
+        check_adjoint_aliasing(
+            &[trajs_out, grads_out],
+            &[corners_buf.as_ref(), d_loss.as_ref()],
+        )?;
+        let res = py
+            .detach(|| {
+                self.plan
+                    .solve_vjp_into(&corners_buf, n_corners, &d_loss, trajs_out, grads_out)
+            })
+            .map_err(map_error)?;
+        shooting_batch_dict(py, &res)
+    }
+
+    fn solve_vjp_from_traj_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        trajs: &Bound<'_, PyAny>,
+        d_loss_traj: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let corners_buf = input_f64s(corners)?;
+        let trajs_buf = input_f64s(trajs)?;
+        let d_loss = input_f64s(d_loss_traj)?;
+        let grads_out = output_f64_flat_mut(out_param_grads, n_corners * self.plan.num_params())?;
+        check_adjoint_aliasing(
+            &[grads_out],
+            &[corners_buf.as_ref(), trajs_buf.as_ref(), d_loss.as_ref()],
+        )?;
+        py.detach(|| {
+            self.plan
+                .solve_vjp_from_traj_into(&corners_buf, n_corners, &trajs_buf, &d_loss, grads_out)
+        })
+        .map_err(map_error)
+    }
+
+    fn floquet_multipliers(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        x0: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<(f64, f64)>> {
+        let p = input_f64s(params)?;
+        let x = input_f64s(x0)?;
+        py.detach(|| self.plan.floquet_multipliers(&p, &x))
+            .map_err(map_error)
+    }
+
+    fn floquet_spectral_radius(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        x0: &Bound<'_, PyAny>,
+    ) -> PyResult<f64> {
+        let eigs = self.floquet_multipliers(py, params, x0)?;
+        Ok(eigs
+            .iter()
+            .map(|(re, im)| re.hypot(*im))
+            .fold(0.0_f64, f64::max))
+    }
+
+    fn period_mean(&self, traj: &Bound<'_, PyAny>, probe: usize) -> PyResult<f64> {
+        let t = input_f64s(traj)?;
+        self.plan.period_mean(&t, probe).map_err(map_error)
+    }
+
+    fn period_rms(&self, traj: &Bound<'_, PyAny>, probe: usize) -> PyResult<f64> {
+        let t = input_f64s(traj)?;
+        self.plan.period_rms(&t, probe).map_err(map_error)
+    }
+
+    fn period_ripple_pp(&self, traj: &Bound<'_, PyAny>, probe: usize) -> PyResult<f64> {
+        let t = input_f64s(traj)?;
+        self.plan.period_ripple_pp(&t, probe).map_err(map_error)
+    }
+
+    #[pyo3(signature = (traj, probe, beta=50.0))]
+    fn smooth_ripple_pp(&self, traj: &Bound<'_, PyAny>, probe: usize, beta: f64) -> PyResult<f64> {
+        let t = input_f64s(traj)?;
+        self.plan
+            .smooth_ripple_pp(&t, probe, beta)
+            .map_err(map_error)
+    }
+
+    fn period_metrics(
+        &self,
+        py: Python<'_>,
+        traj: &Bound<'_, PyAny>,
+        probe: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let t = input_f64s(traj)?;
+        let m = self.plan.period_metrics(&t, probe).map_err(map_error)?;
+        shooting_power_metrics_dict(py, m)
+    }
+
+    fn period_mean_cotangent_into(
+        &self,
+        probe: usize,
+        out_cotangent: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let out = output_f64_flat_mut(out_cotangent, self.plan.traj_len())?;
+        self.plan
+            .period_mean_cotangent_into(probe, out)
+            .map_err(map_error)
+    }
+
+    fn period_rms_cotangent_into(
+        &self,
+        traj: &Bound<'_, PyAny>,
+        probe: usize,
+        out_cotangent: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let t = input_f64s(traj)?;
+        let out = output_f64_flat_mut(out_cotangent, self.plan.traj_len())?;
+        check_adjoint_aliasing(&[out], &[t.as_ref()])?;
+        self.plan
+            .period_rms_cotangent_into(&t, probe, out)
+            .map_err(map_error)
+    }
+
+    #[pyo3(signature = (traj, probe, out_cotangent, beta=50.0))]
+    fn smooth_ripple_cotangent_into(
+        &self,
+        traj: &Bound<'_, PyAny>,
+        probe: usize,
+        out_cotangent: &Bound<'_, PyAny>,
+        beta: f64,
+    ) -> PyResult<()> {
+        let t = input_f64s(traj)?;
+        let out = output_f64_flat_mut(out_cotangent, self.plan.traj_len())?;
+        check_adjoint_aliasing(&[out], &[t.as_ref()])?;
+        self.plan
+            .smooth_ripple_cotangent_into(&t, probe, beta, out)
+            .map_err(map_error)
+    }
+}
+
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan + coupled HB→PAC adjoint.
 fn check_disjoint_slices(a: &[f64], b: &[f64]) -> PyResult<()> {
     buffer_check::check_disjoint(&[f64_byte_range(a)], &[f64_byte_range(b)]).map_err(value)
@@ -5904,6 +6348,10 @@ impl PySpiceCircuit {
                     *harmonics,
                     phase_node.map(|n| n.0),
                 ))?,
+                SpiceAnalysis::ShootingPss {
+                    period,
+                    steps_per_period,
+                } => list.append(("shooting_pss", *period, *steps_per_period))?,
                 SpiceAnalysis::Pnoise {
                     autonomous,
                     out_p,
@@ -6262,6 +6710,96 @@ impl PySpiceCircuit {
         )?;
         let plan = TwoToneHbPlan::compile(self.net()?, &config).map_err(map_error)?;
         Ok(PyTwoToneHbPlan { plan })
+    }
+
+    /// Compiles a breakpoint-aligned Shooting PSS plan, defaulting `period` and
+    /// `steps_per_period` from a `.shooting` or `.pss ... shooting` directive.
+    #[pyo3(signature = (
+        period=None,
+        steps_per_period=None,
+        min_edge_steps=4usize,
+        extra_breakpoints=None,
+        method="trap",
+        rannacher_steps=2usize,
+        pre_shoot_cycles=1usize,
+        max_shooting_iters=30usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        step_max_newton_iters=200usize,
+        step_abs_tol_i=1e-11,
+        gmin=1e-12,
+        dc_warm_start=true,
+        linear_solver="auto",
+        gmres_restart=30usize,
+        gmres_tol=1e-9,
+        gmres_max_iters=120usize,
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_shooting_pss_plan(
+        &mut self,
+        period: Option<f64>,
+        steps_per_period: Option<usize>,
+        min_edge_steps: usize,
+        extra_breakpoints: Option<Vec<f64>>,
+        method: &str,
+        rannacher_steps: usize,
+        pre_shoot_cycles: usize,
+        max_shooting_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        step_max_newton_iters: usize,
+        step_abs_tol_i: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        linear_solver: &str,
+        gmres_restart: usize,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyShootingPssPlan> {
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::ShootingPss {
+                period,
+                steps_per_period,
+            } => Some((*period, *steps_per_period)),
+            _ => None,
+        });
+        let period_val = match (period, deck) {
+            (Some(p), _) => p,
+            (None, Some((p, _))) => p,
+            (None, None) => {
+                return Err(value(
+                    "compile_shooting_pss_plan needs period or a `.shooting` / `.pss ... shooting` directive",
+                ))
+            }
+        };
+        let steps_val = steps_per_period
+            .or_else(|| deck.and_then(|(_, s)| s))
+            .unwrap_or(128);
+        let cfg = shooting_pss_config(
+            period_val,
+            steps_val,
+            min_edge_steps,
+            extra_breakpoints,
+            method,
+            rannacher_steps,
+            pre_shoot_cycles,
+            max_shooting_iters,
+            abs_tol_v,
+            rel_tol_v,
+            step_max_newton_iters,
+            step_abs_tol_i,
+            gmin,
+            dc_warm_start,
+            linear_solver,
+            gmres_restart,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let plan = ShootingPssPlan::compile(self.net()?, &cfg).map_err(map_error)?;
+        Ok(PyShootingPssPlan { plan })
     }
 
     /// Compiles the transient plan without moving the netlist out.

@@ -50,6 +50,7 @@ pub mod netlist;
 pub mod noise;
 pub mod sag;
 pub mod semi_symbolic;
+pub mod shooting_pss;
 pub mod spice;
 pub mod stamp;
 pub mod symbolic;
@@ -176,6 +177,10 @@ pub use netlist::{
 pub use noise::{NoiseConfig, NoiseError, NoisePlan, NoisePoint};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};
 pub use semi_symbolic::{solve_semi_symbolic, SemiSymbolicPlan, SemiSymbolicTransfer};
+pub use shooting_pss::{
+    ShootingBatchResult, ShootingLinearSolver, ShootingPowerMetrics, ShootingPssConfig,
+    ShootingPssPlan, ShootingPssResult,
+};
 pub use stamp::ResistorStamp;
 pub use symbolic::{
     compile_transfer_with_sensitivities, solve_symbolic, solve_symbolic_branched,

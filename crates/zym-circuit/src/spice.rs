@@ -131,6 +131,11 @@ pub enum SpiceAnalysis {
         harmonics: usize,
         phase_node: Option<NodeId>,
     },
+    /// `.pss f0 shooting [steps=N]` or `.shooting period [steps=N]` — driven time-domain shooting PSS.
+    ShootingPss {
+        period: f64,
+        steps_per_period: Option<usize>,
+    },
     /// `.pnoise v(out[,ref]) dec|oct|lin npts fstart fstop [sb=k] [src=Vname] [insb=l] [imgsb=m] [rs=val]`
     /// or `.pnoise [auto|osc] dec|oct|lin npts fstart fstop`
     Pnoise {
@@ -177,6 +182,40 @@ pub struct SpiceCircuit {
 }
 
 impl SpiceCircuit {
+    /// Compiles a Shooting PSS plan from the first `.pss ... shooting` / `.shooting` directive
+    /// (or `cfg_override` when supplied).
+    pub fn compile_shooting_pss_plan(
+        &self,
+        cfg_override: Option<crate::ShootingPssConfig>,
+    ) -> Result<crate::ShootingPssPlan, crate::CircuitError> {
+        let cfg = match cfg_override {
+            Some(c) => c,
+            None => {
+                let (period, steps) = self
+                    .analyses
+                    .iter()
+                    .find_map(|a| match *a {
+                        SpiceAnalysis::ShootingPss {
+                            period,
+                            steps_per_period,
+                        } => Some((period, steps_per_period)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        crate::CircuitError::Shape(
+                            "deck has no `.pss ... shooting` or `.shooting` directive".into(),
+                        )
+                    })?;
+                let mut c = crate::ShootingPssConfig::new(period);
+                if let Some(s) = steps {
+                    c.steps_per_period = s;
+                }
+                c
+            }
+        };
+        crate::ShootingPssPlan::compile(&self.netlist, &cfg)
+    }
+
     /// Compiles the first `.noise` directive in the deck.
     pub fn compile_noise_plan(&self) -> Result<crate::noise::NoisePlan, crate::CircuitError> {
         for analysis in &self.analyses {
@@ -1421,18 +1460,42 @@ impl<'a> Parser<'a> {
                 if tokens.len() < 2 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
-                        message: ".pss needs `f0_hint nharm [phase=node]`".into(),
+                        message: ".pss needs `f0_hint nharm [phase=node]` or `f0 shooting [steps=N]`"
+                            .into(),
                     });
                 }
                 let f0_hint = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
                     line: line.number,
-                    message: format!(".pss f0_hint '{}' is not numeric", tokens[0]),
+                    message: format!(".pss f0 '{}' is not numeric", tokens[0]),
                 })?;
                 if !f0_hint.is_finite() || f0_hint <= 0.0 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
-                        message: format!(".pss f0_hint '{}' must be finite and positive", tokens[0]),
+                        message: format!(".pss f0 '{}' must be finite and positive", tokens[0]),
                     });
+                }
+                if tokens[1].eq_ignore_ascii_case("shooting") {
+                    let mut steps_per_period = None;
+                    for tok in &tokens[2..] {
+                        let lower = tok.to_ascii_lowercase();
+                        if let Some(val) = lower.strip_prefix("steps=") {
+                            let s = val.parse::<usize>().map_err(|_| SpiceError::Syntax {
+                                line: line.number,
+                                message: format!(".pss shooting steps '{}' is not an integer", val),
+                            })?;
+                            steps_per_period = Some(s);
+                        } else {
+                            return Err(SpiceError::Syntax {
+                                line: line.number,
+                                message: format!("unexpected .pss shooting option '{tok}'"),
+                            });
+                        }
+                    }
+                    self.analyses.push(SpiceAnalysis::ShootingPss {
+                        period: 1.0 / f0_hint,
+                        steps_per_period,
+                    });
+                    return Ok(());
                 }
                 let harmonics = tokens[1].parse::<usize>().map_err(|_| SpiceError::Syntax {
                     line: line.number,
@@ -1464,6 +1527,48 @@ impl<'a> Parser<'a> {
                     f0_hint,
                     harmonics,
                     phase_node,
+                });
+                Ok(())
+            }
+            ".shooting" => {
+                let tokens = tokenize(rest);
+                if tokens.is_empty() {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".shooting needs `period [steps=N]`".into(),
+                    });
+                }
+                let period = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".shooting period '{}' is not numeric", tokens[0]),
+                })?;
+                if !period.is_finite() || period <= 0.0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".shooting period '{}' must be finite and positive", tokens[0]),
+                    });
+                }
+                let mut steps_per_period = None;
+                for tok in &tokens[1..] {
+                    let lower = tok.to_ascii_lowercase();
+                    if let Some(val) = lower.strip_prefix("steps=") {
+                        let s = val.parse::<usize>().map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(".shooting steps '{}' is not an integer", val),
+                        })?;
+                        steps_per_period = Some(s);
+                    } else if let Ok(s) = tok.parse::<usize>() {
+                        steps_per_period = Some(s);
+                    } else {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: format!("unexpected .shooting option '{tok}'"),
+                        });
+                    }
+                }
+                self.analyses.push(SpiceAnalysis::ShootingPss {
+                    period,
+                    steps_per_period,
                 });
                 Ok(())
             }

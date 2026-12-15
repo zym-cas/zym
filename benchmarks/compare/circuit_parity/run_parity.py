@@ -136,7 +136,7 @@ def strip_directives(text: str) -> str:
     out = []
     for line in text.splitlines():
         low = line.strip().lower()
-        if low.startswith((".op", ".ac", ".dc", ".tran", ".hb", ".end", ".options")):
+        if low.startswith((".op", ".ac", ".dc", ".tran", ".hb", ".pss", ".shooting", ".end", ".options")):
             continue
         out.append(line)
     return "\n".join(out)
@@ -293,7 +293,7 @@ def ngspice_run(
     # ngspice does not try to auto-run them a second time.
     body = "\n".join(
         line for line in text.splitlines()
-        if not line.strip().lower().startswith((".op", ".ac", ".dc", ".tran", ".hb"))
+        if not line.strip().lower().startswith((".op", ".ac", ".dc", ".tran", ".hb", ".pss", ".shooting"))
     )
     opts = options if options is not None else NG_OPTIONS
     patched = body
@@ -1696,6 +1696,152 @@ def suite9() -> None:
     check("S9", "s9_cubic_oip3_ref", "OIP3 vs analytical", "dBm", rep["oip3_dbm"], oip3_ref, 1e-7, 1e-7)
 
 
+def _shooting_compare(
+    name: str,
+    period: float,
+    nper: int,
+    cycles: int,
+    method: str,
+    vectors: list[str],
+    check_il: tuple[str, str, float, bool] | None = None,
+    check_eff: tuple[float, float, float] | None = None,
+    rel_v: float = 5e-3,
+    rel_rip: float = 2e-2,
+) -> tuple[float, float]:
+    text = deck_text(name)
+    tstep = period / nper
+    tstop = cycles * period
+    a = ("tran", tstep, tstop, 0.0)
+    t0_ng = time.perf_counter()
+    ng_sw_opts = (
+        ".options reltol=1e-7 abstol=1e-12 vntol=1e-9 gmin=1e-12 "
+        "method=gear itl1=500 itl4=200"
+    )
+    ng = ngspice_run(
+        name,
+        text,
+        vectors,
+        a,
+        interp=True,
+        options=ng_sw_opts,
+        override={"tmax": tstep / 16.0, "timeout": 1800},
+    )
+    t_ng = time.perf_counter() - t0_ng
+
+    t = ng["scale"]
+    grid = tstop - period + np.arange(nper + 1) * tstep
+    vo_ng = np.interp(grid, t, ng["v(vout)"])
+    vo_mean_ng = float(np.trapezoid(vo_ng, grid) / period) if hasattr(np, "trapezoid") else float(np.trapz(vo_ng, grid) / period)
+    vo_rip_ng = float(np.max(vo_ng) - np.min(vo_ng))
+
+    c = zym_parse(text)
+    plan = c.compile_shooting_pss_plan(
+        method=method,
+        rannacher_steps=2,
+        pre_shoot_cycles=2,
+        abs_tol_v=1e-11,
+        rel_tol_v=1e-11,
+        step_abs_tol_i=1e-12,
+        max_shooting_iters=50,
+    )
+    traj = np.zeros(plan.traj_len, dtype=float)
+    r = plan.solve_single_into([], traj)
+    assert r["converged"], f"{name} Zym shooting failed: {r}"
+    # Steady-state solve latency after compile (matching S9 timing convention)
+    t0_z = time.perf_counter()
+    r = plan.solve_single_into([], traj)
+    t_z = time.perf_counter() - t0_z
+    assert r["converged"]
+
+    vout_u = c.node_id("vout") - 1
+    m_out = plan.period_metrics(traj, vout_u)
+    check("S10", name, "Vout mean", "V", m_out["mean"], vo_mean_ng, rel_v, 2e-3)
+    check("S10", name, "Vout ripple pp", "V", m_out["ripple_pp"], vo_rip_ng, rel_rip, 2e-3)
+
+    n_unk = plan.unknowns
+    m_pts = plan.num_points
+    w = plan.quad_weights()
+    traj_2d = traj.reshape(m_pts, n_unk)
+
+    if check_il is not None:
+        na, nb, r_dcr, is_ccm = check_il
+        va_ng = np.interp(grid, t, ng[f"v({na})"])
+        vb_ng = np.interp(grid, t, ng[f"v({nb})"])
+        il_ng = (va_ng - vb_ng) / r_dcr
+        il_mean_ng = float(np.trapezoid(il_ng, grid) / period) if hasattr(np, "trapezoid") else float(np.trapz(il_ng, grid) / period)
+        il_rip_ng = float(np.max(il_ng) - np.min(il_ng))
+        il_max_ng = float(np.max(il_ng))
+
+        ua, ub = c.node_id(na) - 1, c.node_id(nb) - 1
+        il_z = (traj_2d[:, ua] - traj_2d[:, ub]) / r_dcr
+        il_mean_z = float(np.dot(w, il_z))
+        il_rip_z = float(np.max(il_z) - np.min(il_z))
+        il_max_z = float(np.max(il_z))
+
+        if is_ccm:
+            check("S10", name, "I_L mean", "A", il_mean_z, il_mean_ng, 5e-3, 2e-3)
+            check("S10", name, "I_L ripple pp", "A", il_rip_z, il_rip_ng, 2e-2, 5e-3)
+        else:
+            check("S10", name, "I_L peak (DCM)", "A", il_max_z, il_max_ng, 1.5e-2, 5e-3)
+            check("S10", name, "I_L mean (DCM)", "A", il_mean_z, il_mean_ng, 1.5e-2, 2e-3)
+
+    if check_eff is not None:
+        v_in_val, r_shunt, r_load_val = check_eff
+        vin_s_ng = np.interp(grid, t, ng["v(in_s)"])
+        iin_ng = (v_in_val - vin_s_ng) / r_shunt
+        p_in_ng = v_in_val * (float(np.trapezoid(iin_ng, grid) / period) if hasattr(np, "trapezoid") else float(np.trapz(iin_ng, grid) / period))
+        p_out_ng = (float(np.trapezoid(vo_ng * vo_ng, grid) / period) if hasattr(np, "trapezoid") else float(np.trapz(vo_ng * vo_ng, grid) / period)) / r_load_val
+        eta_ng = p_out_ng / p_in_ng
+
+        uin_s = c.node_id("in_s") - 1
+        iin_z = (v_in_val - traj_2d[:, uin_s]) / r_shunt
+        p_in_z = v_in_val * float(np.dot(w, iin_z))
+        p_out_z = (m_out["rms"] * m_out["rms"]) / r_load_val
+        eta_z = p_out_z / p_in_z
+        check("S10", name, "Efficiency eta", "-", eta_z, eta_ng, 1e-2, 5e-3)
+
+    speedup = t_ng / max(t_z, 1e-9)
+    print(
+        f"    {name}: Vout Zym={m_out['mean']:.4f} vs ng={vo_mean_ng:.4f} V | "
+        f"rip Zym={m_out['ripple_pp']*1e3:.2f} vs ng={vo_rip_ng*1e3:.2f} mV | "
+        f"Zym={t_z*1e3:.3f} ms vs ng={t_ng*1e3:.1f} ms ({speedup:.0f}x)"
+    )
+    return t_z, t_ng
+
+
+def suite10() -> None:
+    _shooting_compare(
+        "s10_buck_ccm.cir",
+        period=2.0e-6,
+        nper=128,
+        cycles=350,
+        method="trap",
+        vectors=["v(vout)", "v(in_s)", "v(l_mid)"],
+        check_il=("l_mid", "vout", 0.04, True),
+        check_eff=(12.0, 0.02, 3.3),
+    )
+    _shooting_compare(
+        "s10_boost_dcm.cir",
+        period=5.0e-6,
+        nper=128,
+        cycles=550,
+        method="bdf2",
+        vectors=["v(vout)", "v(l_mid)", "v(sw)"],
+        check_il=("l_mid", "sw", 0.04, False),
+        check_eff=None,
+    )
+    _shooting_compare(
+        "s10_flyback_k.cir",
+        period=4.0e-6,
+        nper=128,
+        cycles=300,
+        method="bdf2",
+        vectors=["v(vout)"],
+        check_il=None,
+        check_eff=None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -1711,6 +1857,7 @@ SUITES = {
     7: suite7,
     8: suite8,
     9: suite9,
+    10: suite10,
 }
 
 

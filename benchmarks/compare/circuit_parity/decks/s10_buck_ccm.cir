@@ -1,0 +1,15 @@
+Hard-switching CCM Buck converter with Level-1 power NMOS switch
+Vin in 0 dc 12
+Rin in in_s 0.02
+Vctrl ctrl sw dc 0 pulse(0 12 100n 20n 20n 680n 2u)
+M1 in_s ctrl sw sw NM W=200u L=1u
+D1 0 sw DMOD
+L1 sw l_mid 22u
+Rdcr l_mid vout 0.04
+Resr vout c_n 0.02
+Cout c_n 0 15u
+Rload vout 0 3.3
+.model NM NMOS(VTO=2.0 KP=10m LAMBDA=0.01)
+.model DMOD D(IS=2e-7 N=1.3 CJO=20p VJ=0.6 M=0.5)
+.shooting 2u steps=128
+.end

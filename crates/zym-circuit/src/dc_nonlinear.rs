@@ -2001,6 +2001,7 @@ struct DcWorker {
     /// Private block for the inline forward rows when the templated programme
     /// claims part of the dense output layout.
     inline_fwd: AlignedBuf,
+    inline_fwd_ptrs: Vec<*mut f64>,
     /// Pointer table over a programme's own leading adjoint columns, used when
     /// the full adjoint block is wider than the programme.
     prog_out_ptrs: Vec<*mut f64>,
@@ -4462,7 +4463,8 @@ impl NonlinearDcPlan {
                     let n = self.program.n_outputs();
                     let mut scratch = std::mem::take(&mut wk.inline_fwd);
                     scratch.ensure(n * w);
-                    let mut ptrs: Vec<*mut f64> = Vec::with_capacity(n);
+                    let mut ptrs = std::mem::take(&mut wk.inline_fwd_ptrs);
+                    ptrs.clear();
                     let base = scratch.as_mut_slice().as_mut_ptr();
                     for k in 0..n {
                         // SAFETY: `k < n` inside an `n * w` buffer.
@@ -4477,6 +4479,7 @@ impl NonlinearDcPlan {
                         dst[slot as usize * w..slot as usize * w + w]
                             .copy_from_slice(&src[k * w..k * w + w]);
                     }
+                    wk.inline_fwd_ptrs = ptrs;
                     wk.inline_fwd = scratch;
                 }
                 return Ok(());
@@ -4492,13 +4495,15 @@ impl NonlinearDcPlan {
             let mut scratch = std::mem::take(&mut wk.inline_fwd);
             scratch.ensure(n * w);
             let base = scratch.as_mut_slice().as_mut_ptr();
-            let mut ptrs: Vec<*mut f64> = Vec::with_capacity(n);
+            let mut ptrs = std::mem::take(&mut wk.inline_fwd_ptrs);
+            ptrs.clear();
             for k in 0..n {
                 // SAFETY: `k < n` inside an `n * w` buffer.
                 ptrs.push(unsafe { base.add(k * w) });
             }
             let res =
                 zym_jit::eval_multi_real_ptrs_into(&self.program, &wk.var_ptrs, &[], &ptrs, w);
+            wk.inline_fwd_ptrs = ptrs;
             if let Err(e) = res {
                 wk.inline_fwd = scratch;
                 return Err(CircuitError::Jit(e));
@@ -5311,6 +5316,12 @@ impl NonlinearDcPlan {
                 iterations[lane] = outcome.iters[lane];
                 residuals[lane] = outcome.residuals[lane];
                 converged[lane] = true;
+                continue;
+            }
+            if !config.enable_continuation {
+                iterations[lane] = outcome.iters[lane];
+                residuals[lane] = outcome.residuals[lane];
+                converged[lane] = false;
                 continue;
             }
             fallbacks += 1;

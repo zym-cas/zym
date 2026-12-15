@@ -161,8 +161,10 @@ pub use zym_circuit::{
     AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary, AutonomousPnoiseConfig,
     AutonomousPnoisePlan, AutonomousPnoiseResult, AutonomousPnoiseSummary, HarmonicBalancePlan,
     HbBatchResult, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan,
-    HbPnoiseResult, Imd3Report, RealFft2DPlan, RealFftPlan, ToneSlot, TwoToneBatchResult,
-    TwoToneHbConfig, TwoToneHbPlan, TwoToneSource, TwoToneTruncation,
+    HbPnoiseResult, Imd3Report, RealFft2DPlan, RealFftPlan, ShootingBatchResult,
+    ShootingLinearSolver, ShootingPowerMetrics, ShootingPssConfig, ShootingPssPlan,
+    ShootingPssResult, ToneSlot, TwoToneBatchResult, TwoToneHbConfig, TwoToneHbPlan, TwoToneSource,
+    TwoToneTruncation,
 };
 /// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
 pub use zym_circuit::{

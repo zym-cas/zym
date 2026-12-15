@@ -623,6 +623,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNonlinearTransientPlan>()?;
     m.add_class::<circuit::PyHarmonicBalancePlan>()?;
     m.add_class::<circuit::PyTwoToneHbPlan>()?;
+    m.add_class::<circuit::PyShootingPssPlan>()?;
     m.add_class::<circuit::PyHbPacPlan>()?;
     m.add_class::<circuit::PyAutonomousHbPlan>()?;
     m.add_class::<circuit::PyHbPnoisePlan>()?;
