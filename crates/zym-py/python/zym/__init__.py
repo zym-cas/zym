@@ -20,6 +20,7 @@ from ._zym import HbPacPlan as HbPacPlan
 from ._zym import HbPnoisePlan as HbPnoisePlan
 from ._zym import NonlinearDcPlan as NonlinearDcPlan
 from ._zym import NonlinearTransientPlan as NonlinearTransientPlan
+from ._zym import TwoToneHbPlan as TwoToneHbPlan
 from ._zym import conversion_gain as conversion_gain
 
 

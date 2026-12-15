@@ -3134,3 +3134,471 @@ pub(crate) fn eval_hb_partials_sampled_into(
     }
     Ok(())
 }
+
+#[inline]
+fn sample_at_node(
+    node_row: &[u32],
+    vt: &[f64],
+    m: usize,
+    w: usize,
+    lane: usize,
+    q: usize,
+    node: NodeId,
+) -> f64 {
+    match node_row.get(node.0 as usize) {
+        Some(&row) if row != u32::MAX => {
+            let src = (row as usize * m + q) * w + lane;
+            vt.get(src).copied().unwrap_or(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Sample-vectorized [`TemplatedForward`] evaluator over `m` torus samples for one corner `lane`.
+///
+/// Batches `sw = sample_kernel.width()` time samples per JIT call so single-corner
+/// two-tone HB fills native AVX-512 / AVX2 lanes without padded corner waste.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_forward_rows_sampled_simd(
+    forward: &TemplatedForward,
+    sample_kernel: crate::dc_simd::RealKernel,
+    node_row: &[u32],
+    vt: &[f64],
+    m: usize,
+    w: usize,
+    lane: usize,
+    params: &[f64],
+    n_params: usize,
+    scratch: &mut ForwardEvalScratch,
+    out: &mut [f64],
+) -> Result<(), crate::CircuitError> {
+    use ekv_slot::COUNT;
+    let sw = sample_kernel.width().max(1);
+    let n_in = 3 + COUNT;
+    if scratch.vars.len() < n_in * sw {
+        scratch.vars.resize(n_in * sw, 0.0);
+    }
+    scratch.var_ptrs.clear();
+    for i in 0..n_in {
+        scratch
+            .var_ptrs
+            .push(unsafe { scratch.vars.as_ptr().add(i * sw) });
+    }
+    let prow = &params[lane * n_params..(lane + 1) * n_params];
+
+    for (shape, program) in forward.programs.iter().enumerate() {
+        let n_out = program.output_count();
+        if n_out == 0 {
+            continue;
+        }
+        let insts = &forward.shape_instances[shape];
+        if insts.is_empty() {
+            continue;
+        }
+        if scratch.outs.len() < n_out * sw {
+            scratch.outs.resize(n_out * sw, 0.0);
+        }
+        scratch.out_ptrs.clear();
+        for k in 0..n_out {
+            scratch
+                .out_ptrs
+                .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
+        }
+        let s_off = &forward.inst_row_off[shape];
+        let s_rows = &forward.inst_rows[shape];
+
+        for (pos, &inst) in insts.iter().enumerate() {
+            let lo = s_off[pos] as usize;
+            let hi = s_off[pos + 1] as usize;
+            if lo == hi {
+                continue;
+            }
+            let bindings = &forward.slots[inst as usize];
+            for k in 0..COUNT {
+                let v = match bindings.get(k) {
+                    Some(b) => b.resolve(prow),
+                    None => 0.0,
+                };
+                let dst = (3 + k) * sw;
+                scratch.vars[dst..dst + sw].fill(v);
+            }
+            let ports = forward.ports[inst as usize];
+            for q0 in (0..m).step_by(sw) {
+                let valid = (m - q0).min(sw);
+                for l in 0..sw {
+                    let q = q0 + l.min(valid - 1);
+                    scratch.vars[l] =
+                        sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
+                    scratch.vars[sw + l] =
+                        sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
+                    scratch.vars[2 * sw + l] =
+                        sample_at_node(node_row, vt, m, w, lane, q, ports[2][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[2][1]);
+                }
+                program.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                for &(local, dense) in &s_rows[lo..hi] {
+                    let src_base = local as usize * sw;
+                    for l in 0..valid {
+                        let dst = (dense as usize * m + (q0 + l)) * w + lane;
+                        if src_base + l < scratch.outs.len() && dst < out.len() {
+                            out[dst] = scratch.outs[src_base + l];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sample-vectorized [`HbTemplatedCharge`] evaluator over `m` torus samples for one corner `lane`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_hb_charge_rows_sampled_simd(
+    tpl: &HbTemplatedCharge,
+    sample_kernel: crate::dc_simd::RealKernel,
+    node_row: &[u32],
+    vt: &[f64],
+    m: usize,
+    w: usize,
+    lane: usize,
+    params: &[f64],
+    n_params: usize,
+    scratch: &mut ForwardEvalScratch,
+    out: &mut [f64],
+) -> Result<(), crate::CircuitError> {
+    use ekv_slot::COUNT;
+    let sw = sample_kernel.width().max(1);
+    let n_in = 3 + COUNT;
+    if scratch.vars.len() < n_in * sw {
+        scratch.vars.resize(n_in * sw, 0.0);
+    }
+    scratch.var_ptrs.clear();
+    for i in 0..n_in {
+        scratch
+            .var_ptrs
+            .push(unsafe { scratch.vars.as_ptr().add(i * sw) });
+    }
+    let prow = &params[lane * n_params..(lane + 1) * n_params];
+
+    if let Some(inner) = &tpl.inner {
+        for shape in 0..inner.programs.len() {
+            let deriv_prog = &inner.programs[shape];
+            let val_prog = &inner.value_programs[shape];
+            let n_deriv_out = deriv_prog.output_count();
+            let n_val_out = val_prog.output_count();
+            if n_deriv_out == 0 && n_val_out == 0 {
+                continue;
+            }
+            let insts = &inner.shape_instances[shape];
+            if insts.is_empty() {
+                continue;
+            }
+            let need_outs = n_deriv_out.max(n_val_out);
+            if scratch.outs.len() < need_outs * sw {
+                scratch.outs.resize(need_outs * sw, 0.0);
+            }
+            let vo = &tpl.val_off[shape];
+            let ve = &tpl.val_entries[shape];
+            let doff = &tpl.deriv_off[shape];
+            let de = &tpl.deriv_entries[shape];
+
+            for (pos, &inst) in insts.iter().enumerate() {
+                let vlo = vo[pos] as usize;
+                let vhi = vo[pos + 1] as usize;
+                let dlo = doff[pos] as usize;
+                let dhi = doff[pos + 1] as usize;
+                if vlo == vhi && dlo == dhi {
+                    continue;
+                }
+                let bindings = &inner.slots[inst as usize];
+                for k in 0..COUNT {
+                    let v = match bindings.get(k) {
+                        Some(b) => b.resolve(prow),
+                        None => 0.0,
+                    };
+                    let dst = (3 + k) * sw;
+                    scratch.vars[dst..dst + sw].fill(v);
+                }
+                let ports = inner.ports[inst as usize];
+                for q0 in (0..m).step_by(sw) {
+                    let valid = (m - q0).min(sw);
+                    for l in 0..sw {
+                        let q = q0 + l.min(valid - 1);
+                        scratch.vars[l] =
+                            sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
+                                - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
+                        scratch.vars[sw + l] =
+                            sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
+                                - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
+                        scratch.vars[2 * sw + l] =
+                            sample_at_node(node_row, vt, m, w, lane, q, ports[2][0])
+                                - sample_at_node(node_row, vt, m, w, lane, q, ports[2][1]);
+                    }
+                    if n_val_out > 0 && vlo < vhi {
+                        scratch.out_ptrs.clear();
+                        for k in 0..n_val_out {
+                            scratch
+                                .out_ptrs
+                                .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
+                        }
+                        val_prog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                        for &(local, global_row) in &ve[vlo..vhi] {
+                            let src_base = local as usize * sw;
+                            for l in 0..valid {
+                                let dst = (global_row as usize * m + (q0 + l)) * w + lane;
+                                if src_base + l < scratch.outs.len() && dst < out.len() {
+                                    out[dst] = scratch.outs[src_base + l];
+                                }
+                            }
+                        }
+                    }
+                    if n_deriv_out > 0 && dlo < dhi {
+                        scratch.out_ptrs.clear();
+                        for k in 0..n_deriv_out {
+                            scratch
+                                .out_ptrs
+                                .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
+                        }
+                        deriv_prog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                        for &(local, global_row) in &de[dlo..dhi] {
+                            let src_base = local as usize * sw;
+                            for l in 0..valid {
+                                let dst = (global_row as usize * m + (q0 + l)) * w + lane;
+                                if src_base + l < scratch.outs.len() && dst < out.len() {
+                                    out[dst] = scratch.outs[src_base + l];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(jfwd) = &tpl.junction_fwd {
+        let j_in = 5usize;
+        if scratch.vars.len() < j_in * sw {
+            scratch.vars.resize(j_in * sw, 0.0);
+        }
+        if scratch.outs.len() < 2 * sw {
+            scratch.outs.resize(2 * sw, 0.0);
+        }
+        scratch.var_ptrs.clear();
+        for i in 0..j_in {
+            scratch
+                .var_ptrs
+                .push(unsafe { scratch.vars.as_ptr().add(i * sw) });
+        }
+        scratch.out_ptrs.clear();
+        for i in 0..2 {
+            scratch
+                .out_ptrs
+                .push(unsafe { scratch.outs.as_mut_ptr().add(i * sw) });
+        }
+        for j in &tpl.junction_instances {
+            for k in 0..4 {
+                let v = j.bindings[k].resolve(prow);
+                let dst = (1 + k) * sw;
+                scratch.vars[dst..dst + sw].fill(v);
+            }
+            for q0 in (0..m).step_by(sw) {
+                let valid = (m - q0).min(sw);
+                for l in 0..sw {
+                    let q = q0 + l.min(valid - 1);
+                    scratch.vars[l] = sample_at_node(node_row, vt, m, w, lane, q, j.ports[0])
+                        - sample_at_node(node_row, vt, m, w, lane, q, j.ports[1]);
+                }
+                jfwd.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                for l in 0..valid {
+                    let q = q0 + l;
+                    out[(j.val_out as usize * m + q) * w + lane] = scratch.outs[l];
+                    out[(j.deriv_out as usize * m + q) * w + lane] = scratch.outs[sw + l];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sample-vectorized [`TemplatedHbPartials`] evaluator over `m` torus samples for one corner `lane`,
+/// accumulating `-w_nl * dR/dp` into `grad`. Zero heap allocations after warm-up.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_hb_partials_sampled_simd_into(
+    tpl: &TemplatedHbPartials,
+    sample_kernel: crate::dc_simd::RealKernel,
+    node_row: &[u32],
+    vt: &[f64],
+    m: usize,
+    w: usize,
+    lane: usize,
+    params: &[f64],
+    n_params: usize,
+    w_nl: &[f64],
+    scratch: &mut ForwardEvalScratch,
+    grad: &mut [f64],
+) -> Result<(), crate::CircuitError> {
+    use ekv_slot::COUNT;
+    let sw = sample_kernel.width().max(1);
+    let n_in = 3 + COUNT;
+    if scratch.vars.len() < n_in * sw {
+        scratch.vars.resize(n_in * sw, 0.0);
+    }
+    scratch.var_ptrs.clear();
+    for i in 0..n_in {
+        scratch
+            .var_ptrs
+            .push(unsafe { scratch.vars.as_ptr().add(i * sw) });
+    }
+    let prow = &params[lane * n_params..(lane + 1) * n_params];
+
+    for shape in 0..tpl.cur_programs.len() {
+        let cur_prog = &tpl.cur_programs[shape];
+        let chg_prog = &tpl.chg_programs[shape];
+        let n_cur_out = cur_prog.output_count();
+        let n_chg_out = chg_prog.output_count();
+        let ce = &tpl.cur_entries[shape];
+        let qe = &tpl.chg_entries[shape];
+        let run_cur = n_cur_out > 0 && !ce.is_empty();
+        let run_chg = n_chg_out > 0 && !qe.is_empty();
+        if !run_cur && !run_chg {
+            continue;
+        }
+        let insts = &tpl.shape_instances[shape];
+        if insts.is_empty() {
+            continue;
+        }
+        let need_outs = n_cur_out.max(n_chg_out);
+        if scratch.outs.len() < need_outs * sw {
+            scratch.outs.resize(need_outs * sw, 0.0);
+        }
+        let co = &tpl.cur_off[shape];
+        let qo = &tpl.chg_off[shape];
+
+        for (pos, &inst) in insts.iter().enumerate() {
+            let clo = co[pos] as usize;
+            let chi = co[pos + 1] as usize;
+            let qlo = qo[pos] as usize;
+            let qhi = qo[pos + 1] as usize;
+            if (!run_cur || clo == chi) && (!run_chg || qlo == qhi) {
+                continue;
+            }
+            let bindings = &tpl.slots[inst as usize];
+            for k in 0..COUNT {
+                let v = match bindings.get(k) {
+                    Some(b) => b.resolve(prow),
+                    None => 0.0,
+                };
+                let dst = (3 + k) * sw;
+                scratch.vars[dst..dst + sw].fill(v);
+            }
+            let ports = tpl.ports[inst as usize];
+            for q0 in (0..m).step_by(sw) {
+                let valid = (m - q0).min(sw);
+                for l in 0..sw {
+                    let q = q0 + l.min(valid - 1);
+                    scratch.vars[l] =
+                        sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
+                    scratch.vars[sw + l] =
+                        sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
+                    scratch.vars[2 * sw + l] =
+                        sample_at_node(node_row, vt, m, w, lane, q, ports[2][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[2][1]);
+                }
+                if run_cur && clo < chi {
+                    scratch.out_ptrs.clear();
+                    for k in 0..n_cur_out {
+                        scratch
+                            .out_ptrs
+                            .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
+                    }
+                    cur_prog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                    for &(local, param, scale, spec) in &ce[clo..chi] {
+                        let src_base = local as usize * sw;
+                        let mut acc = 0.0;
+                        for l in 0..valid {
+                            let val = scratch.outs[src_base + l];
+                            let wt = w_nl[(spec as usize * m + (q0 + l)) * w + lane];
+                            acc += wt * val * scale;
+                        }
+                        grad[param as usize * w + lane] -= acc;
+                    }
+                }
+                if run_chg && qlo < qhi {
+                    scratch.out_ptrs.clear();
+                    for k in 0..n_chg_out {
+                        scratch
+                            .out_ptrs
+                            .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
+                    }
+                    chg_prog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                    for &(local, param, scale, spec) in &qe[qlo..qhi] {
+                        let src_base = local as usize * sw;
+                        let mut acc = 0.0;
+                        for l in 0..valid {
+                            let val = scratch.outs[src_base + l];
+                            let wt = w_nl[(spec as usize * m + (q0 + l)) * w + lane];
+                            acc += wt * val * scale;
+                        }
+                        grad[param as usize * w + lane] -= acc;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(jprog) = &tpl.junction_prog {
+        let j_in = 5usize;
+        if scratch.vars.len() < j_in * sw {
+            scratch.vars.resize(j_in * sw, 0.0);
+        }
+        if scratch.outs.len() < 4 * sw {
+            scratch.outs.resize(4 * sw, 0.0);
+        }
+        scratch.var_ptrs.clear();
+        for i in 0..j_in {
+            scratch
+                .var_ptrs
+                .push(unsafe { scratch.vars.as_ptr().add(i * sw) });
+        }
+        scratch.out_ptrs.clear();
+        for i in 0..4 {
+            scratch
+                .out_ptrs
+                .push(unsafe { scratch.outs.as_mut_ptr().add(i * sw) });
+        }
+        for (j, spec, prows) in &tpl.junction_rows {
+            if prows.is_empty() {
+                continue;
+            }
+            for k in 0..4 {
+                let v = j.bindings[k].resolve(prow);
+                let dst = (1 + k) * sw;
+                scratch.vars[dst..dst + sw].fill(v);
+            }
+            for q0 in (0..m).step_by(sw) {
+                let valid = (m - q0).min(sw);
+                for l in 0..sw {
+                    let q = q0 + l.min(valid - 1);
+                    scratch.vars[l] = sample_at_node(node_row, vt, m, w, lane, q, j.ports[0])
+                        - sample_at_node(node_row, vt, m, w, lane, q, j.ports[1]);
+                }
+                jprog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                for &(local, param, scale) in prows {
+                    let src_base = local as usize * sw;
+                    let mut acc = 0.0;
+                    for l in 0..valid {
+                        let val = scratch.outs[src_base + l];
+                        let wt = w_nl[(*spec as usize * m + (q0 + l)) * w + lane];
+                        acc += wt * val * scale;
+                    }
+                    grad[param as usize * w + lane] -= acc;
+                }
+            }
+        }
+    }
+    Ok(())
+}

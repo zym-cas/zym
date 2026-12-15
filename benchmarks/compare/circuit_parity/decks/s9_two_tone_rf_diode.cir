@@ -1,0 +1,11 @@
+* Suite 9.1: Two-tone nonlinear RF diode stage (f1=100 MHz, f2=110 MHz)
+Vbias n0 0 0.56
+V1 n1 n0 SIN(0 0.05 100meg)
+V2 n2 n1 SIN(0 0.05 110meg)
+Rs n2 out 50
+D1 out 0 DMOD
+Rl out 0 50
+Cl out 0 2p
+.model DMOD D(IS=1e-10 N=1 CJO=0.5p VJ=0.7 M=0.5 FC=0.5 TT=20p)
+.hb2 100meg 110meg 5
+.end

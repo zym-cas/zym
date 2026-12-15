@@ -97,7 +97,7 @@ const NODE_SYM_PREFIX: &str = "__zym_dc_v";
 thread_local! {
     /// Scratch for the §1.5 shape-body evaluation in the HB residual loop,
     /// reused across steps so the hot path stays allocation-free.
-    static HB_TPL_FWD: std::cell::RefCell<crate::device_template::ForwardEvalScratch> =
+    pub(crate) static HB_TPL_FWD: std::cell::RefCell<crate::device_template::ForwardEvalScratch> =
         std::cell::RefCell::new(crate::device_template::ForwardEvalScratch::new());
 }
 
@@ -418,7 +418,7 @@ impl HbBatchResult {
 
 /// One input of a compiled time-domain programme.
 #[derive(Clone, Copy, Debug)]
-enum HbInput {
+pub(crate) enum HbInput {
     /// Time-domain voltage row of an MNA unknown (index into `vt`).
     Node(u32),
     Param(u32),
@@ -518,24 +518,24 @@ struct SrcPartial {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CurPartial {
-    param: u32,
-    out_idx: u32,
+pub(crate) struct CurPartial {
+    pub(crate) param: u32,
+    pub(crate) out_idx: u32,
     /// Index into `nl_specs`.
-    spec: u32,
+    pub(crate) spec: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct QPartial {
-    param: u32,
-    out_idx: u32,
-    spec: u32,
+pub(crate) struct QPartial {
+    pub(crate) param: u32,
+    pub(crate) out_idx: u32,
+    pub(crate) spec: u32,
 }
 
 /// A compiled multi-output programme with its native kernels.
 #[derive(Clone)]
-struct HbProgram {
-    program: FlatProgram,
+pub(crate) struct HbProgram {
+    pub(crate) program: FlatProgram,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -549,7 +549,7 @@ struct HbProgram {
 }
 
 impl HbProgram {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             program: FlatProgram::default(),
             #[cfg(all(
@@ -565,7 +565,7 @@ impl HbProgram {
         }
     }
 
-    fn compile(
+    pub(crate) fn compile(
         arena: &zym_core::Arena,
         outputs: &[ExprId],
         input_symbols: &[SymbolId],
@@ -621,11 +621,15 @@ impl HbProgram {
         })
     }
 
-    fn n_outs(&self) -> usize {
+    pub(crate) fn n_outs(&self) -> usize {
         self.program.n_outputs()
     }
 
-    fn run(
+    pub(crate) fn op_count(&self) -> usize {
+        self.program.instrs.len()
+    }
+
+    pub(crate) fn run(
         &self,
         kernel: RealKernel,
         var_ptrs: &[*const f64],
@@ -843,12 +847,12 @@ impl std::fmt::Debug for HarmonicBalancePlan {
 // Small free helpers
 // ----------------------------------------------------------------------
 
-fn hb_env_mode() -> SimdMode {
+pub(crate) fn hb_env_mode() -> SimdMode {
     static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| SimdMode::from_env("ZYM_HB_SIMD"))
 }
 
-fn hb_kernel(mode: SimdMode) -> RealKernel {
+pub(crate) fn hb_kernel(mode: SimdMode) -> RealKernel {
     let requested = if mode == SimdMode::Auto {
         hb_env_mode()
     } else {
@@ -868,7 +872,7 @@ fn hb_kernel(mode: SimdMode) -> RealKernel {
 }
 
 #[inline]
-fn lane_mask(real: usize) -> u32 {
+pub(crate) fn lane_mask(real: usize) -> u32 {
     if real >= 32 {
         u32::MAX
     } else {
@@ -877,7 +881,7 @@ fn lane_mask(real: usize) -> u32 {
 }
 
 #[inline]
-fn inf_norm(w: usize, n: usize, v: &[f64]) -> [f64; 8] {
+pub(crate) fn inf_norm(w: usize, n: usize, v: &[f64]) -> [f64; 8] {
     let mut out = [0.0f64; 8];
     for i in 0..n {
         let base = i * w;
@@ -889,7 +893,7 @@ fn inf_norm(w: usize, n: usize, v: &[f64]) -> [f64; 8] {
 }
 
 #[inline]
-fn lane_sqrt(v: [f64; 8]) -> [f64; 8] {
+pub(crate) fn lane_sqrt(v: [f64; 8]) -> [f64; 8] {
     let mut out = [0.0f64; 8];
     for lane in 0..8 {
         out[lane] = v[lane].sqrt();
@@ -973,7 +977,7 @@ pub(crate) fn param_deriv_factor(deriv: &ParamDeriv, params: &[f64]) -> f64 {
     }
 }
 
-fn param_derivs(value: LinValue) -> Vec<ParamDeriv> {
+pub(crate) fn param_derivs(value: LinValue) -> Vec<ParamDeriv> {
     match value {
         LinValue::Static(_) => Vec::new(),
         LinValue::Param { index, inverse } => vec![ParamDeriv {
@@ -997,7 +1001,7 @@ fn param_derivs(value: LinValue) -> Vec<ParamDeriv> {
     }
 }
 
-fn port_voltage(netlist: &NonlinearNetlist, cp: NodeId, cn: NodeId) -> ExprId {
+pub(crate) fn port_voltage(netlist: &NonlinearNetlist, cp: NodeId, cn: NodeId) -> ExprId {
     if cp == cn {
         ExprId::ZERO
     } else {
@@ -1005,7 +1009,7 @@ fn port_voltage(netlist: &NonlinearNetlist, cp: NodeId, cn: NodeId) -> ExprId {
     }
 }
 
-fn output_rows(netlist: &NonlinearNetlist, out_p: NodeId, out_n: NodeId) -> Vec<(u32, f64)> {
+pub(crate) fn output_rows(netlist: &NonlinearNetlist, out_p: NodeId, out_n: NodeId) -> Vec<(u32, f64)> {
     let mut rows = Vec::new();
     if let Some(row) = netlist.net().node_unknown(out_p) {
         rows.push((row as u32, 1.0));
@@ -1016,12 +1020,12 @@ fn output_rows(netlist: &NonlinearNetlist, out_p: NodeId, out_n: NodeId) -> Vec<
     rows
 }
 
-fn unknown_of(netlist: &NonlinearNetlist, node: NodeId) -> Option<u32> {
+pub(crate) fn unknown_of(netlist: &NonlinearNetlist, node: NodeId) -> Option<u32> {
     netlist.net().node_unknown(node).map(|u| u as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn register_param(
+pub(crate) fn register_param(
     sym: SymbolId,
     arena: &zym_core::Arena,
     lookup: &mut HashMap<u32, u32>,
@@ -1203,7 +1207,7 @@ fn stamp_spectrum(
 /// spectrum layout is `W = 1` but the JIT still fills the full vector with
 /// `vw` time samples.
 #[allow(clippy::too_many_arguments)]
-fn eval_time_prog(
+pub(crate) fn eval_time_prog(
     prog: &HbProgram,
     kernel: RealKernel,
     w: usize,
@@ -1267,7 +1271,7 @@ fn eval_time_prog(
 }
 
 /// Rebuilds a JIT pointer table (`count` columns of stride `w`).
-fn set_ptrs(ptrs: &mut Vec<*const f64>, base: *const f64, count: usize, w: usize) {
+pub(crate) fn set_ptrs(ptrs: &mut Vec<*const f64>, base: *const f64, count: usize, w: usize) {
     ptrs.clear();
     ptrs.reserve(count);
     for i in 0..count {
@@ -1277,7 +1281,7 @@ fn set_ptrs(ptrs: &mut Vec<*const f64>, base: *const f64, count: usize, w: usize
 }
 
 /// Rebuilds a JIT output pointer table (`count` columns of stride `w`).
-fn set_out_ptrs(ptrs: &mut Vec<*mut f64>, base: *mut f64, count: usize, w: usize) {
+pub(crate) fn set_out_ptrs(ptrs: &mut Vec<*mut f64>, base: *mut f64, count: usize, w: usize) {
     ptrs.clear();
     ptrs.reserve(count);
     for i in 0..count {
@@ -1287,7 +1291,7 @@ fn set_out_ptrs(ptrs: &mut Vec<*mut f64>, base: *mut f64, count: usize, w: usize
 }
 
 #[inline]
-fn givens(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn givens(a: f64, b: f64) -> (f64, f64) {
     if b == 0.0 {
         (1.0, 0.0)
     } else if a.abs() > b.abs() {
@@ -1398,10 +1402,10 @@ struct SweepBufs {
 }
 
 #[derive(Default)]
-struct StatusBufs {
-    iterations: Vec<usize>,
-    residuals: Vec<f64>,
-    converged: Vec<bool>,
+pub(crate) struct StatusBufs {
+    pub(crate) iterations: Vec<usize>,
+    pub(crate) residuals: Vec<f64>,
+    pub(crate) converged: Vec<bool>,
 }
 
 thread_local! {
@@ -1421,7 +1425,7 @@ fn with_worker<R>(f: impl FnOnce(&mut HbWorker) -> R) -> R {
 
 /// Raw pointer that may be shared with the worker pool (each block owns a
 /// disjoint range of the target arrays).
-struct SendPtr<T>(*mut T);
+pub(crate) struct SendPtr<T>(pub(crate) *mut T);
 impl<T> Clone for SendPtr<T> {
     fn clone(&self) -> Self {
         *self
@@ -1430,7 +1434,7 @@ impl<T> Clone for SendPtr<T> {
 impl<T> Copy for SendPtr<T> {}
 impl<T> SendPtr<T> {
     /// `self` advanced by `offset` elements.
-    fn offset(self, offset: usize) -> Self {
+    pub(crate) fn offset(self, offset: usize) -> Self {
         // SAFETY: callers only ever offset into the disjoint range they own.
         unsafe { Self(self.0.add(offset)) }
     }

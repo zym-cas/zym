@@ -885,6 +885,30 @@ class NonlinearNetlist:
         gmres_max_iters: int = ...,
         mode: str = ...,
     ) -> HarmonicBalancePlan: ...
+    def compile_two_tone_hb_plan(
+        self,
+        f1: float,
+        f2: float,
+        truncation: str = ...,
+        order: int = ...,
+        h1: Optional[int] = ...,
+        h2: Optional[int] = ...,
+        tone_sources: Optional[Sequence[tuple[Any, ...]]] = ...,
+        n_samples_1: Optional[int] = ...,
+        n_samples_2: Optional[int] = ...,
+        max_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        abs_tol_i: float = ...,
+        max_step_v: float = ...,
+        gmin: float = ...,
+        dc_warm_start: bool = ...,
+        enable_continuation: bool = ...,
+        gmres_restart: int = ...,
+        gmres_tol: float = ...,
+        gmres_max_iters: int = ...,
+        mode: str = ...,
+    ) -> TwoToneHbPlan: ...
     def compile_hb_pac_plan(
         self,
         f0: float,
@@ -1071,6 +1095,30 @@ class SpiceCircuit:
         gmres_max_iters: int = ...,
         mode: str = ...,
     ) -> HarmonicBalancePlan: ...
+    def compile_two_tone_hb_plan(
+        self,
+        f1: Optional[float] = ...,
+        f2: Optional[float] = ...,
+        truncation: Optional[str] = ...,
+        order: Optional[int] = ...,
+        h1: Optional[int] = ...,
+        h2: Optional[int] = ...,
+        tone_sources: Optional[Sequence[tuple[Any, ...]]] = ...,
+        n_samples_1: Optional[int] = ...,
+        n_samples_2: Optional[int] = ...,
+        max_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        abs_tol_i: float = ...,
+        max_step_v: float = ...,
+        gmin: float = ...,
+        dc_warm_start: bool = ...,
+        enable_continuation: bool = ...,
+        gmres_restart: int = ...,
+        gmres_tol: float = ...,
+        gmres_max_iters: int = ...,
+        mode: str = ...,
+    ) -> TwoToneHbPlan: ...
     def compile_transient_plan(
         self, method: str = ..., ic: str = ..., max_newton_iters: int = ...
     ) -> NonlinearTransientPlan: ...
@@ -1535,6 +1583,72 @@ class HarmonicBalancePlan:
     def reconstruct_waveform(self, spectrum: Any, probe: int) -> Any: ...
     def residual_into(self, spectrum: Any, params: Any, out: Any) -> None: ...
     def residual_inf_norm(self, spectrum: Any, params: Any) -> float: ...
+
+
+class TwoToneHbPlan:
+    """Compiled Two-Tone Harmonic Balance plan (Diamond / Box, matrix-free GMRES, O(1) adjoints)."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def spectrum_len(self) -> int: ...
+    @property
+    def total_unknowns(self) -> int: ...
+    @property
+    def num_tones(self) -> int: ...
+    @property
+    def sample_shape(self) -> tuple[int, int]: ...
+    @property
+    def num_samples(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def tone_pairs(self) -> list[tuple[int, int]]: ...
+    @property
+    def lanes(self) -> int: ...
+    def tone_slot(self, k1: int, k2: int) -> Optional[tuple[int, Optional[int], float]]: ...
+    def solve_single(self, params: Any = ...) -> Any: ...
+    def solve_single_into(self, params: Any, out: Any) -> dict: ...
+    def solve_batch_into(self, corners: Any, n_corners: int, out: Any) -> dict: ...
+    def solve_batch(self, corners: Any, n_corners: int) -> dict: ...
+    def solve_sweep_into(self, corners: Any, n_corners: int, out: Any) -> dict: ...
+    def solve_param_sweep_into(
+        self, param_index: int, sweep_values: Any, base_params: Any, out: Any
+    ) -> dict: ...
+    def solve_batch_vjp_into(
+        self,
+        corners: Any,
+        probes: Any,
+        d_loss: Any,
+        out_probes: Any,
+        out_param_grads: Any,
+    ) -> dict: ...
+    def solve_batch_vjp(self, corners: Any, probes: Any, d_loss: Any) -> dict: ...
+    def solve_vjp_from_spectrum_into(
+        self,
+        corners: Any,
+        n_corners: int,
+        solutions: Any,
+        d_loss_full: Any,
+        out_param_grads: Any,
+    ) -> None: ...
+    def tone_mag_phase(
+        self, spectrum: Any, probe: int, k1: int, k2: int
+    ) -> tuple[float, float]: ...
+    def tone_power_dbm(
+        self, spectrum: Any, probe: int, k1: int, k2: int, r_load: float = ...
+    ) -> float: ...
+    def imd3_metrics(
+        self, spectrum: Any, probe: int, r_load: float = ..., pin_dbm: float = ...
+    ) -> dict: ...
+    def imd3_cotangent_into(
+        self, spectrum: Any, probe: int, out_cotangent: Any
+    ) -> None: ...
+    def oip3_cotangent_into(
+        self, spectrum: Any, probe: int, out_cotangent: Any
+    ) -> None: ...
 
 
 class HbPacPlan:

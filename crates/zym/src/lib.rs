@@ -156,11 +156,13 @@ pub use zym_circuit::SimdMode;
 /// conversion, Autonomous Oscillator PSS, cyclostationary HB-PNOISE, and PPV phase noise
 /// with exact adjoints.
 pub use zym_circuit::{
-    conversion_gain, default_samples, harmonic_dbm, harmonic_mag_phase, minimal_samples, thd,
-    AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary,
-    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult,
-    AutonomousPnoiseSummary, HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver,
-    HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, HbPnoiseResult, RealFftPlan,
+    conversion_gain, default_samples, default_two_tone_samples, harmonic_dbm, harmonic_mag_phase,
+    minimal_samples, minimal_two_tone_samples, thd, AutoStartup, AutonomousHbConfig,
+    AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary, AutonomousPnoiseConfig,
+    AutonomousPnoisePlan, AutonomousPnoiseResult, AutonomousPnoiseSummary, HarmonicBalancePlan,
+    HbBatchResult, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan,
+    HbPnoiseResult, Imd3Report, RealFft2DPlan, RealFftPlan, ToneSlot, TwoToneBatchResult,
+    TwoToneHbConfig, TwoToneHbPlan, TwoToneSource, TwoToneTruncation,
 };
 /// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
 pub use zym_circuit::{

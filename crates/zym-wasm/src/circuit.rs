@@ -7,8 +7,9 @@ use zym_circuit::{
     AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousPnoiseConfig,
     AutonomousPnoisePlan, BodeLossKind, CoupledDcAcAdjointPlan, DcSolveConfig, ElemValue,
     HarmonicBalancePlan, HbBatchResult, HbConfig, HbLinearSolver, HbPacConfig, HbPacPlan,
-    HbPnoiseConfig, HbPnoisePlan, Netlist, NodeId, NoiseConfig, NoisePlan, NonlinearDcPlan,
-    NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    HbPnoiseConfig, HbPnoisePlan, Imd3Report, Netlist, NodeId, NoiseConfig, NoisePlan,
+    NonlinearDcPlan, NonlinearNetlist, ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
+    TwoToneBatchResult, TwoToneHbConfig, TwoToneHbPlan, TwoToneSource, TwoToneTruncation,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1989,6 +1990,31 @@ impl ZymNonlinearNetlist {
         Ok(ZymHarmonicBalancePlan { plan })
     }
 
+    /// Compiles a Two-Tone Harmonic Balance plan (`Diamond` or `Box` truncation).
+    #[wasm_bindgen(js_name = compileTwoToneHbPlan)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_two_tone_hb_plan(
+        &mut self,
+        f1: f64,
+        f2: f64,
+        truncation: Option<String>,
+        order: Option<usize>,
+        h1: Option<usize>,
+        h2: Option<usize>,
+        tone_sources: Option<js_sys::Array>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymTwoToneHbPlan> {
+        let trunc = wasm_two_tone_truncation(truncation.as_deref(), order, h1, h2)?;
+        let sources = match tone_sources {
+            Some(arr) => parse_wasm_two_tone_sources(&self.ctx, &mut self.net, &arr)?,
+            None => Vec::new(),
+        };
+        let cfg = wasm_two_tone_hb_config(f1, f2, trunc, sources, &options)?;
+        let plan =
+            TwoToneHbPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymTwoToneHbPlan { plan })
+    }
+
     /// Compiles an HB-PAC periodic small-signal frequency-conversion plan.
     #[wasm_bindgen(js_name = compileHbPacPlan)]
     pub fn compile_hb_pac_plan(
@@ -3067,6 +3093,408 @@ fn js_set_prop(obj: &js_sys::Object, key: &str, value: &JsValue) -> Result<()> {
 }
 
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan.
+fn wasm_two_tone_truncation(
+    kind: Option<&str>,
+    order: Option<usize>,
+    h1: Option<usize>,
+    h2: Option<usize>,
+) -> Result<TwoToneTruncation> {
+    match kind.unwrap_or("diamond").to_ascii_lowercase().as_str() {
+        "diamond" => Ok(TwoToneTruncation::Diamond {
+            order: order.unwrap_or(5),
+        }),
+        "box" => Ok(TwoToneTruncation::Box {
+            h1: h1.or(order).unwrap_or(7),
+            h2: h2.unwrap_or(3),
+        }),
+        other => Err(invalid(format!(
+            "truncation must be 'diamond' or 'box', got {other}"
+        ))),
+    }
+}
+
+fn wasm_tone_elem(
+    ctx: &Arc<CtxState>,
+    net: &mut NonlinearNetlist,
+    value: &JsValue,
+    what: &str,
+) -> Result<ElemValue> {
+    if let Some(name) = value.as_string() {
+        let sym = net.param(&name);
+        return Ok(ElemValue::Sym(sym));
+    }
+    if let Some(expr) = borrow(value) {
+        if !Arc::ptr_eq(&expr.ctx, ctx) {
+            return Err(invalid(format!("{what} must belong to this ZymContext")));
+        }
+        let src = ctx.read()?;
+        if let Ok(sym) = expr_symbol(&src, expr.id) {
+            let name = src.symbols.name(sym).to_string();
+            drop(src);
+            return Ok(ElemValue::Sym(net.param(&name)));
+        }
+        let copied = net
+            .arena()
+            .copy_expr_from(&src, expr.id, RegionKind::Base)
+            .ok_or_else(|| invalid(format!("{what} could not be copied into netlist")))?;
+        return Ok(ElemValue::Expr(copied));
+    }
+    elem_value(ctx, value, what)
+}
+
+fn parse_wasm_two_tone_sources(
+    ctx: &Arc<CtxState>,
+    net: &mut NonlinearNetlist,
+    arr: &js_sys::Array,
+) -> Result<Vec<TwoToneSource>> {
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for i in 0..arr.length() {
+        let entry = arr.get(i);
+        let item = js_sys::Array::from(&entry);
+        let len = item.length();
+        if len != 4 && len != 5 {
+            return Err(invalid(
+                "each toneSources entry must be [sourceIdx, k1, k2, cosAmp, sinAmp?]",
+            ));
+        }
+        let source_idx = item
+            .get(0)
+            .as_f64()
+            .ok_or_else(|| invalid("tone sourceIdx must be numeric"))? as usize;
+        let k1 = item
+            .get(1)
+            .as_f64()
+            .ok_or_else(|| invalid("tone k1 must be numeric"))? as isize;
+        let k2 = item
+            .get(2)
+            .as_f64()
+            .ok_or_else(|| invalid("tone k2 must be numeric"))? as isize;
+        let cos_amp = wasm_tone_elem(ctx, net, &item.get(3), "cosAmp")?;
+        let sin_amp = if len == 5 {
+            wasm_tone_elem(ctx, net, &item.get(4), "sinAmp")?
+        } else {
+            ElemValue::Numeric(0.0)
+        };
+        out.push(TwoToneSource::new(source_idx, k1, k2, cos_amp, sin_amp));
+    }
+    Ok(out)
+}
+
+fn wasm_two_tone_hb_config(
+    f1: f64,
+    f2: f64,
+    truncation: TwoToneTruncation,
+    tone_sources: Vec<TwoToneSource>,
+    options: &Option<js_sys::Object>,
+) -> Result<TwoToneHbConfig> {
+    if !f1.is_finite() || f1 <= 0.0 || !f2.is_finite() || f2 <= 0.0 {
+        return Err(invalid("f1 and f2 must be finite and positive"));
+    }
+    let mut cfg = TwoToneHbConfig::new(f1, f2, truncation).with_tone_sources(tone_sources);
+    if let Some(v) = option_usize(options, "nSamples1")? {
+        cfg.n_samples_1 = Some(v);
+    }
+    if let Some(v) = option_usize(options, "nSamples2")? {
+        cfg.n_samples_2 = Some(v);
+    }
+    if let Some(v) = option_usize(options, "maxIters")? {
+        cfg.max_iters = v;
+    }
+    if let Some(v) = option_f64(options, "absTolV")? {
+        cfg.abs_tol_v = v;
+    }
+    if let Some(v) = option_f64(options, "relTolV")? {
+        cfg.rel_tol_v = v;
+    }
+    if let Some(v) = option_f64(options, "absTolI")? {
+        cfg.abs_tol_i = v;
+    }
+    if let Some(v) = option_f64(options, "maxStepV")? {
+        cfg.max_step_v = v;
+    }
+    if let Some(v) = option_f64(options, "gmin")? {
+        cfg.gmin = v;
+    }
+    if let Some(v) = option_bool(options, "dcWarmStart")? {
+        cfg.dc_warm_start = v;
+    }
+    if let Some(v) = option_bool(options, "enableContinuation")? {
+        cfg.enable_continuation = v;
+    }
+    if let Some(v) = option_usize(options, "gmresRestart")? {
+        cfg.gmres_restart = v;
+    }
+    if let Some(v) = option_f64(options, "gmresTol")? {
+        cfg.gmres_tol = v;
+    }
+    if let Some(v) = option_usize(options, "gmresMaxIters")? {
+        cfg.gmres_max_iters = v;
+    }
+    if let Some(value) = option_value(options, "mode")? {
+        let name = value
+            .as_string()
+            .ok_or_else(|| invalid("options.mode must be a string"))?;
+        cfg.simd = dc_mode(&name)?;
+    }
+    Ok(cfg)
+}
+
+fn two_tone_stats_js(result: &TwoToneBatchResult) -> js_sys::Array {
+    let iterations: Vec<f64> = result.iterations.iter().map(|&i| i as f64).collect();
+    let mask: Vec<u8> = result.converged_mask.iter().map(|&b| b as u8).collect();
+    let out = js_sys::Array::new();
+    out.push(&JsValue::from_f64(result.converged as f64));
+    out.push(&JsValue::from_f64(result.failed as f64));
+    out.push(&JsValue::from_f64(result.fallback_cases as f64));
+    out.push(&JsValue::from_f64(result.blocks as f64));
+    out.push(&f64_array(&iterations));
+    out.push(&f64_array(&result.residuals));
+    out.push(&js_sys::Uint8Array::from(&mask[..]));
+    out.push(&JsValue::from_f64(result.max_residual));
+    out.push(&JsValue::from_f64(result.avg_iterations));
+    out
+}
+
+fn imd3_report_js(report: Imd3Report) -> Result<js_sys::Object> {
+    let obj = js_sys::Object::new();
+    let set = |k: &str, v: f64| -> Result<()> {
+        js_sys::Reflect::set(&obj, &JsValue::from_str(k), &JsValue::from_f64(v))
+            .map_err(|_| invalid("failed to set IMD3 report property"))?;
+        Ok(())
+    };
+    set("pFund1Dbm", report.p_fund1_dbm)?;
+    set("pFund2Dbm", report.p_fund2_dbm)?;
+    set("pIm3LowDbm", report.p_im3_low_dbm)?;
+    set("pIm3HighDbm", report.p_im3_high_dbm)?;
+    set("im3Dbc", report.im3_dbc)?;
+    set("oip3Dbm", report.oip3_dbm)?;
+    set("iip3Dbm", report.iip3_dbm)?;
+    Ok(obj)
+}
+
+/// Compiled Two-Tone Harmonic Balance plan (`Diamond` / `Box`, matrix-free GMRES,
+/// and exact `O(1)` adjoints).
+#[wasm_bindgen]
+pub struct ZymTwoToneHbPlan {
+    plan: TwoToneHbPlan,
+}
+
+#[wasm_bindgen]
+impl ZymTwoToneHbPlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = spectrumLen)]
+    pub fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[wasm_bindgen(getter, js_name = totalUnknowns)]
+    pub fn total_unknowns(&self) -> usize {
+        self.plan.total_unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numTones)]
+    pub fn num_tones(&self) -> usize {
+        self.plan.num_tones()
+    }
+
+    #[wasm_bindgen(js_name = sampleShape)]
+    pub fn sample_shape(&self) -> js_sys::Array {
+        let (m1, m2) = self.plan.sample_shape();
+        let arr = js_sys::Array::new();
+        arr.push(&JsValue::from_f64(m1 as f64));
+        arr.push(&JsValue::from_f64(m2 as f64));
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = numSamples)]
+    pub fn num_samples(&self) -> usize {
+        self.plan.num_samples()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[wasm_bindgen(js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    #[wasm_bindgen(js_name = solveSingle)]
+    pub fn solve_single(&self, params: &js_sys::Float64Array) -> Result<js_sys::Float64Array> {
+        let spec = self
+            .plan
+            .solve_single(&params.to_vec())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&spec))
+    }
+
+    #[wasm_bindgen(js_name = solveBatch)]
+    pub fn solve_batch(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+    ) -> Result<js_sys::Array> {
+        let (vals, result) = self
+            .plan
+            .solve_batch(&corners.to_vec(), n_corners)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&vals));
+        out.push(&two_tone_stats_js(&result));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveSweep)]
+    pub fn solve_sweep(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+    ) -> Result<js_sys::Array> {
+        let mut vals = vec![0.0; n_corners * self.plan.total_unknowns()];
+        let result = self
+            .plan
+            .solve_sweep_into(&corners.to_vec(), n_corners, &mut vals)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&vals));
+        out.push(&two_tone_stats_js(&result));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveBatchVjp)]
+    pub fn solve_batch_vjp(
+        &self,
+        corners: &js_sys::Float64Array,
+        probes: &js_sys::Uint32Array,
+        d_loss: &js_sys::Float64Array,
+    ) -> Result<js_sys::Array> {
+        let (probes_out, grads, result) = self
+            .plan
+            .solve_batch_vjp(
+                &corners.to_vec(),
+                &read_probe_nodes(probes),
+                &d_loss.to_vec(),
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&probes_out));
+        out.push(&f64_array(&grads));
+        out.push(&JsValue::from_f64(result.converged as f64));
+        out.push(&JsValue::from_f64(result.failed as f64));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = solveVjpFromSpectrum)]
+    pub fn solve_vjp_from_spectrum(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_corners: usize,
+        solutions: &js_sys::Float64Array,
+        d_loss_full: &js_sys::Float64Array,
+    ) -> Result<js_sys::Float64Array> {
+        let mut grads = vec![0.0; n_corners * self.plan.param_count()];
+        self.plan
+            .solve_vjp_from_spectrum_into(
+                &corners.to_vec(),
+                n_corners,
+                &solutions.to_vec(),
+                &d_loss_full.to_vec(),
+                &mut grads,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&grads))
+    }
+
+    #[wasm_bindgen(js_name = toneMagPhase)]
+    pub fn tone_mag_phase(
+        &self,
+        spectrum: &js_sys::Float64Array,
+        probe: usize,
+        k1: isize,
+        k2: isize,
+    ) -> Result<js_sys::Array> {
+        let (mag, phase) = self
+            .plan
+            .tone_mag_phase(&spectrum.to_vec(), probe, k1, k2)
+            .map_err(|e| invalid(e.to_string()))?;
+        let out = js_sys::Array::new();
+        out.push(&JsValue::from_f64(mag));
+        out.push(&JsValue::from_f64(phase));
+        Ok(out)
+    }
+
+    #[wasm_bindgen(js_name = tonePowerDbm)]
+    pub fn tone_power_dbm(
+        &self,
+        spectrum: &js_sys::Float64Array,
+        probe: usize,
+        k1: isize,
+        k2: isize,
+        r_load: Option<f64>,
+    ) -> Result<f64> {
+        self.plan
+            .tone_power_dbm(&spectrum.to_vec(), probe, k1, k2, r_load.unwrap_or(50.0))
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = imd3Metrics)]
+    pub fn imd3_metrics(
+        &self,
+        spectrum: &js_sys::Float64Array,
+        probe: usize,
+        r_load: Option<f64>,
+        pin_dbm: Option<f64>,
+    ) -> Result<js_sys::Object> {
+        let rep = self
+            .plan
+            .imd3_metrics(
+                &spectrum.to_vec(),
+                probe,
+                r_load.unwrap_or(50.0),
+                pin_dbm.unwrap_or(0.0),
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        imd3_report_js(rep)
+    }
+
+    #[wasm_bindgen(js_name = imd3Cotangent)]
+    pub fn imd3_cotangent(
+        &self,
+        spectrum: &js_sys::Float64Array,
+        probe: usize,
+    ) -> Result<js_sys::Float64Array> {
+        let mut out = vec![0.0; self.plan.total_unknowns()];
+        self.plan
+            .imd3_cotangent_into(&spectrum.to_vec(), probe, &mut out)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&out))
+    }
+
+    #[wasm_bindgen(js_name = oip3Cotangent)]
+    pub fn oip3_cotangent(
+        &self,
+        spectrum: &js_sys::Float64Array,
+        probe: usize,
+    ) -> Result<js_sys::Float64Array> {
+        let mut out = vec![0.0; self.plan.total_unknowns()];
+        self.plan
+            .oip3_cotangent_into(&spectrum.to_vec(), probe, &mut out)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&out))
+    }
+}
+
+/// Compiled Harmonic Balance Periodic AC (HB-PAC) plan.
 #[wasm_bindgen]
 pub struct ZymHbPacPlan {
     plan: HbPacPlan,
@@ -3643,6 +4071,22 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*f0));
                     entry.push(&JsValue::from_f64(*harmonics as f64));
                 }
+                SpiceAnalysis::Hb2 { f1, f2, truncation } => {
+                    entry.push(&JsValue::from_str("hb2"));
+                    entry.push(&JsValue::from_f64(*f1));
+                    entry.push(&JsValue::from_f64(*f2));
+                    match truncation {
+                        TwoToneTruncation::Diamond { order } => {
+                            entry.push(&JsValue::from_str("diamond"));
+                            entry.push(&JsValue::from_f64(*order as f64));
+                        }
+                        TwoToneTruncation::Box { h1, h2 } => {
+                            entry.push(&JsValue::from_str("box"));
+                            entry.push(&JsValue::from_f64(*h1 as f64));
+                            entry.push(&JsValue::from_f64(*h2 as f64));
+                        }
+                    }
+                }
                 SpiceAnalysis::HbPac {
                     f0,
                     harmonics,
@@ -3829,6 +4273,64 @@ impl ZymSpiceCircuit {
         let plan =
             HarmonicBalancePlan::compile(net, &config).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymHarmonicBalancePlan { plan })
+    }
+
+    #[wasm_bindgen(js_name = compileTwoToneHbPlan)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_two_tone_hb_plan(
+        &mut self,
+        f1: Option<f64>,
+        f2: Option<f64>,
+        truncation: Option<String>,
+        order: Option<usize>,
+        h1: Option<usize>,
+        h2: Option<usize>,
+        tone_sources: Option<js_sys::Array>,
+        options: Option<js_sys::Object>,
+    ) -> Result<ZymTwoToneHbPlan> {
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Hb2 { f1, f2, truncation } => {
+                Some((*f1, *f2, *truncation))
+            }
+            _ => None,
+        });
+        let (f1_val, f2_val, trunc_def) = match (f1, f2, deck) {
+            (Some(a), Some(b), _) => (
+                a,
+                b,
+                deck.map_or(TwoToneTruncation::Diamond { order: 5 }, |d| d.2),
+            ),
+            (None, None, Some(d)) => d,
+            (Some(a), None, Some(d)) => (a, d.1, d.2),
+            (None, Some(b), Some(d)) => (d.0, b, d.2),
+            _ => {
+                return Err(invalid(
+                    "compileTwoToneHbPlan needs f1 and f2, or a `.hb2` directive",
+                ))
+            }
+        };
+        let trunc = match (truncation.as_deref(), order, h1, h2) {
+            (None, None, None, None) => trunc_def,
+            (Some(k), ord, hh1, hh2) => wasm_two_tone_truncation(Some(k), ord, hh1, hh2)?,
+            (None, Some(ord), None, None) => TwoToneTruncation::Diamond { order: ord },
+            (None, _, Some(hh1), Some(hh2)) => TwoToneTruncation::Box { h1: hh1, h2: hh2 },
+            _ => {
+                return Err(invalid(
+                    "pass both h1 and h2 for Box truncation, or truncation='diamond'/'box'",
+                ))
+            }
+        };
+        let net = self.net.as_mut().ok_or_else(|| {
+            invalid("SpiceCircuit.netlist has already been taken; parse the deck again")
+        })?;
+        let ctx = crate::context::global_state();
+        let sources = match tone_sources {
+            Some(arr) => parse_wasm_two_tone_sources(&ctx, net, &arr)?,
+            None => Vec::new(),
+        };
+        let cfg = wasm_two_tone_hb_config(f1_val, f2_val, trunc, sources, &options)?;
+        let plan = TwoToneHbPlan::compile(net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymTwoToneHbPlan { plan })
     }
 
     #[wasm_bindgen(js_name = compileHbPacPlan)]

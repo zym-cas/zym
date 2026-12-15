@@ -1,0 +1,11 @@
+* Suite 9.2: Two-tone common-source NMOS RF amplifier (f1=100 MHz, f2=110 MHz)
+VDD vdd 0 1.8
+Vbias nb 0 0.72
+V1 n1 nb SIN(0 0.05 100meg)
+V2 in n1 SIN(0 0.05 110meg)
+M1 out in 0 0 NM W=40u L=180n
+Rd vdd out 150
+Cl out 0 0.5p
+.model NM NMOS(VTO=0.45 KP=200u LAMBDA=0.05)
+.hb2 100meg 110meg 5
+.end

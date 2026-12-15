@@ -1564,6 +1564,139 @@ def suite8() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Suite 9: Two-Tone HB IMD2/IMD3 & OIP3 vs settled ngspice transient FFT
+# ---------------------------------------------------------------------------
+
+
+def _two_tone_compare(
+    name: str,
+    probe: str,
+    f1: float,
+    f2: float,
+    r_load: float,
+    cycles: int = 16,
+    nper: int = 2048,
+    tmax_div: float = 10.0,
+    rel_fund: float = 2e-3,
+    rel_imd: float = 5e-3,
+    db_tol: float = 0.08,
+) -> tuple[float, float]:
+    text = deck_text(name)
+    f_beat = math.gcd(int(round(f1)), int(round(f2)))
+    if f_beat <= 0:
+        raise RuntimeError(f"cannot determine integer beat frequency for {f1}, {f2}")
+    t_beat = 1.0 / f_beat
+    b1 = int(round(f1 / f_beat))
+    b2 = int(round(f2 / f_beat))
+
+    tstep = t_beat / nper
+    tstop = cycles * t_beat
+    a = ("tran", tstep, tstop, 0.0)
+    t0_ng = time.perf_counter()
+    ng = ngspice_run(
+        name,
+        text,
+        [f"v({probe})"],
+        a,
+        interp=True,
+        override={"tmax": tstep / tmax_div, "timeout": 1800},
+    )
+    t_ng = time.perf_counter() - t0_ng
+
+    t = ng["scale"]
+    v = ng[f"v({probe})"]
+    if len(t) != cycles * nper + 1:
+        grid = tstop - t_beat + np.arange(nper) * tstep
+        seg = np.interp(grid, t, v)
+    else:
+        seg = v[-nper - 1 : -1]
+    w = np.fft.fft(seg) / nper
+    dc_ng = float(w[0].real)
+
+    c = zym_parse(text)
+    plan = c.compile_two_tone_hb_plan()
+    # Warm compile/solve excluded? Measure steady solve latency cleanly:
+    sol = np.asarray(plan.solve_single([]), dtype=float)
+    t0_z = time.perf_counter()
+    sol = np.asarray(plan.solve_single([]), dtype=float)
+    t_z = time.perf_counter() - t0_z
+
+    probe_u = c.node_id(probe) - 1
+    k_len = plan.spectrum_len
+    dc_z = float(sol[probe_u * k_len])
+    check("S9", name, f"HB2 DC v({probe})", "V", dc_z, dc_ng, 1e-4, 1e-6)
+
+    def ng_mag(bin_idx: int) -> float:
+        return 2.0 * abs(complex(w[abs(bin_idx)]))
+
+    def ng_dbm(mag: float) -> float:
+        return 10.0 * math.log10(((mag * mag) / (2.0 * r_load)) / 1e-3)
+
+    tones = [
+        ((1, 0), b1, "|V(1,0)| fund1", rel_fund),
+        ((0, 1), b2, "|V(0,1)| fund2", rel_fund),
+        ((1, -1), abs(b1 - b2), "|V(1,-1)| IMD2_diff", rel_imd),
+        ((1, 1), b1 + b2, "|V(1,1)| IMD2_sum", rel_imd),
+        ((2, -1), abs(2 * b1 - b2), "|V(2,-1)| IMD3_lo", rel_imd),
+        ((-1, 2), abs(2 * b2 - b1), "|V(-1,2)| IMD3_hi", rel_imd),
+    ]
+    for (k1, k2), bin_idx, label, tol in tones:
+        m_z = plan.tone_mag_phase(sol, probe_u, k1, k2)[0]
+        m_ng = ng_mag(bin_idx)
+        check("S9", name, label, "V", m_z, m_ng, tol, 2e-6)
+
+    rep_z = plan.imd3_metrics(sol, probe_u, r_load, -20.0)
+    pf_ng = 0.5 * (ng_dbm(ng_mag(b1)) + ng_dbm(ng_mag(b2)))
+    pi_ng = 0.5 * (ng_dbm(ng_mag(2 * b1 - b2)) + ng_dbm(ng_mag(2 * b2 - b1)))
+    im3_ng = pi_ng - pf_ng
+    oip3_ng = 1.5 * pf_ng - 0.5 * pi_ng
+
+    check("S9", name, "IM3_dBc", "dBc", rep_z["im3_dbc"], im3_ng, 1e-2, db_tol)
+    check("S9", name, "OIP3_dBm", "dBm", rep_z["oip3_dbm"], oip3_ng, 1e-2, db_tol)
+    speedup = t_ng / max(t_z, 1e-9)
+    print(
+        f"    {name}: OIP3 Zym={rep_z['oip3_dbm']:.3f} vs ng={oip3_ng:.3f} dBm | "
+        f"IM3={rep_z['im3_dbc']:.2f} vs {im3_ng:.2f} dBc | "
+        f"Zym={t_z*1e3:.3f} ms vs ng={t_ng*1e3:.1f} ms ({speedup:.0f}x)"
+    )
+    return t_z, t_ng
+
+
+def suite9() -> None:
+    import zym
+    _two_tone_compare("s9_two_tone_rf_diode.cir", "out", 100e6, 110e6, 50.0, cycles=12)
+    _two_tone_compare("s9_two_tone_mos_amp.cir", "out", 100e6, 110e6, 150.0, cycles=12)
+
+    # Analytical cubic conductance OIP3 reference: i(v) = g1*v + g3*v^3, G_tot = 1/R_L + g1
+    r_load, g1, g3 = 50.0, 0.01, 0.25
+    g_tot = 1.0 / r_load + g1
+    net = zym.NonlinearNetlist()
+    vout = net.node("vout")
+    isrc = net.add_isrc(0, vout, 0.0)
+    net.add_resistor(vout, 0, r_load)
+    net.add_resistor(vout, 0, 1.0 / g1)
+    v_sym = zym.Symbol(zym.NonlinearNetlist.port_symbol_name(0))
+    net.add_nonlinear_current(vout, 0, [(vout, 0)], g3 * (v_sym ** 3))
+    plan = net.compile_two_tone_hb_plan(
+        2.400e9,
+        2.401e9,
+        truncation="diamond",
+        order=5,
+        tone_sources=[(isrc, 1, 0, "i_amp"), (isrc, 0, 1, "i_amp")],
+        abs_tol_v=1e-18,
+        rel_tol_v=1e-15,
+        abs_tol_i=1e-20,
+        gmres_tol=1e-15,
+        gmin=0.0,
+    )
+    sol = plan.solve_single([1.0e-7])
+    rep = plan.imd3_metrics(sol, vout - 1, r_load, -90.0)
+    v_ip3_sq = (4.0 / 3.0) * g_tot / g3
+    oip3_ref = 10.0 * math.log10((v_ip3_sq / (2.0 * r_load)) / 1e-3)
+    check("S9", "s9_cubic_oip3_ref", "OIP3 vs analytical", "dBm", rep["oip3_dbm"], oip3_ref, 1e-7, 1e-7)
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -1577,6 +1710,7 @@ SUITES = {
     6: suite6,
     7: suite7,
     8: suite8,
+    9: suite9,
 }
 
 

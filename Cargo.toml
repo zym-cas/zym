@@ -128,6 +128,11 @@ name = "c13_pac_pss"
 path = "benches/c13_pac_pss.rs"
 harness = false
 
+[[bench]]
+name = "c14_two_tone_hb"
+path = "benches/c14_two_tone_hb.rs"
+harness = false
+
 [workspace.package]
 version = "0.2.1"
 edition = "2021"

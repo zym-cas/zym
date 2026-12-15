@@ -38,6 +38,8 @@ pub mod device_template;
 pub mod ekv;
 mod freq_contract;
 pub mod hb;
+pub mod hb2;
+pub mod hb2_fft;
 pub mod hb_auto;
 pub mod hb_auto_pnoise;
 pub mod hb_fft;
@@ -154,6 +156,11 @@ pub use hb::{
     harmonic_dbm, harmonic_mag_phase, thd, HarmonicBalancePlan, HbBatchResult, HbConfig,
     HbLinearSolver,
 };
+pub use hb2::{
+    default_two_tone_samples, minimal_two_tone_samples, Imd3Report, ToneSlot, TwoToneBatchResult,
+    TwoToneHbConfig, TwoToneHbPlan, TwoToneSource, TwoToneTruncation,
+};
+pub use hb2_fft::RealFft2DPlan;
 pub use hb_auto::{
     AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbResult, AutonomousHbSummary,
 };

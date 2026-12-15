@@ -501,46 +501,149 @@ impl RealFftPlan {
 
     /// In-place `M/2`-point radix-2 Cooley–Tukey transform over `W` lanes.
     fn fft_complex(&self, zre: &mut [f64], zim: &mut [f64], inverse: bool) {
-        let (half, w) = (self.half, self.w);
-        // Bit-reversal permutation (row swaps).
-        for i in 0..half {
-            let j = self.bitrev[i] as usize;
-            if i < j {
-                let (a, b) = (i * w, j * w);
-                for lane in 0..w {
-                    zre.swap(a + lane, b + lane);
-                    zim.swap(a + lane, b + lane);
-                }
+        fft_complex_raw(
+            self.kernel,
+            self.w,
+            self.half,
+            &self.bitrev,
+            &self.tw_cos,
+            &self.tw_sin,
+            zre,
+            zim,
+            inverse,
+        );
+    }
+
+    /// `z[n] = x[2n] + i x[2n+1]`.
+    pub(crate) fn interleave_to_z_slice(
+        half: usize,
+        w: usize,
+        time: &[f64],
+        zre: &mut [f64],
+        zim: &mut [f64],
+    ) {
+        for n in 0..half {
+            let even = 2 * n * w;
+            let odd = (2 * n + 1) * w;
+            let dst = n * w;
+            for lane in 0..w {
+                zre[dst + lane] = time[even + lane];
+                zim[dst + lane] = time[odd + lane];
             }
         }
-        match self.kernel {
-            FftKernel::Scalar => {
-                if inverse {
-                    fft_scalar(&self.tw_cos, &self.tw_sin, zre, zim, half, w, true);
-                } else {
-                    fft_scalar(&self.tw_cos, &self.tw_sin, zre, zim, half, w, false);
-                }
+    }
+
+    /// Forward split: `X[k] = E[k] + W_M^k O[k]` for `k = 0..=kmax`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn split_from_z_slice(
+        half: usize,
+        w: usize,
+        split_cos: &[f64],
+        split_sin: &[f64],
+        zre: &[f64],
+        zim: &[f64],
+        xre: &mut [f64],
+        xim: &mut [f64],
+        kmax: usize,
+    ) {
+        let half_f = 0.5;
+        for k in 0..=kmax {
+            let kk = k % half;
+            let kc = (half - k) % half;
+            let zk = kk * w;
+            let zc = kc * w;
+            let sc = split_cos[k * w];
+            let ss = split_sin[k * w];
+            let dst = k * w;
+            for lane in 0..w {
+                let (ar, ai) = (zre[zk + lane], zim[zk + lane]);
+                let (br, bi) = (zre[zc + lane], -zim[zc + lane]);
+                let er = half_f * (ar + br);
+                let ei = half_f * (ai + bi);
+                let dr = ar - br;
+                let di = ai - bi;
+                let or = half_f * di;
+                let oi = -half_f * dr;
+                xre[dst + lane] = er + (sc * or + ss * oi);
+                xim[dst + lane] = ei + (sc * oi - ss * or);
             }
-            #[cfg(target_arch = "x86_64")]
-            FftKernel::Avx2 => {
-                if inverse {
-                    unsafe { x86::fft_avx2(&self.tw_cos, &self.tw_sin, zre, zim, half, w, true) }
-                } else {
-                    unsafe { x86::fft_avx2(&self.tw_cos, &self.tw_sin, zre, zim, half, w, false) }
-                }
+        }
+    }
+
+    /// Inverse merge: `Z[k] = E[k] + i O[k]` from the half-spectrum.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_to_z_slice(
+        half: usize,
+        w: usize,
+        split_cos: &[f64],
+        split_sin: &[f64],
+        xre: &[f64],
+        xim: &[f64],
+        zre: &mut [f64],
+        zim: &mut [f64],
+    ) {
+        let half_f = 0.5;
+        for k in 0..half {
+            let kc = half - k;
+            let xk = k * w;
+            let xc = kc * w;
+            let sc = split_cos[k * w];
+            let ss = split_sin[k * w];
+            let dst = k * w;
+            for lane in 0..w {
+                let (ar, ai) = (xre[xk + lane], xim[xk + lane]);
+                let (br, bi) = (xre[xc + lane], -xim[xc + lane]);
+                let er = half_f * (ar + br);
+                let ei = half_f * (ai + bi);
+                let dr = half_f * (ar - br);
+                let di = half_f * (ai - bi);
+                let or = sc * dr - ss * di;
+                let oi = sc * di + ss * dr;
+                zre[dst + lane] = er - oi;
+                zim[dst + lane] = ei + or;
             }
-            #[cfg(target_arch = "x86_64")]
-            FftKernel::Avx512 => {
-                if inverse {
-                    unsafe { x86::fft_avx512(&self.tw_cos, &self.tw_sin, zre, zim, half, w, true) }
-                } else {
-                    unsafe { x86::fft_avx512(&self.tw_cos, &self.tw_sin, zre, zim, half, w, false) }
-                }
+        }
+    }
+}
+
+/// In-place `n`-point radix-2 Cooley–Tukey complex FFT over `w` SoA lanes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fft_complex_raw(
+    kernel: FftKernel,
+    w: usize,
+    n: usize,
+    bitrev: &[u32],
+    tw_cos: &[f64],
+    tw_sin: &[f64],
+    zre: &mut [f64],
+    zim: &mut [f64],
+    inverse: bool,
+) {
+    for i in 0..n {
+        let j = bitrev[i] as usize;
+        if i < j {
+            let (a, b) = (i * w, j * w);
+            for lane in 0..w {
+                zre.swap(a + lane, b + lane);
+                zim.swap(a + lane, b + lane);
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            FftKernel::Avx2 | FftKernel::Avx512 => {
-                fft_scalar(&self.tw_cos, &self.tw_sin, zre, zim, half, w, inverse)
-            }
+        }
+    }
+    match kernel {
+        FftKernel::Scalar => {
+            fft_scalar(tw_cos, tw_sin, zre, zim, n, w, inverse);
+        }
+        #[cfg(target_arch = "x86_64")]
+        FftKernel::Avx2 => unsafe {
+            x86::fft_avx2(tw_cos, tw_sin, zre, zim, n, w, inverse);
+        },
+        #[cfg(target_arch = "x86_64")]
+        FftKernel::Avx512 => unsafe {
+            x86::fft_avx512(tw_cos, tw_sin, zre, zim, n, w, inverse);
+        },
+        #[cfg(not(target_arch = "x86_64"))]
+        FftKernel::Avx2 | FftKernel::Avx512 => {
+            fft_scalar(tw_cos, tw_sin, zre, zim, n, w, inverse);
         }
     }
 }

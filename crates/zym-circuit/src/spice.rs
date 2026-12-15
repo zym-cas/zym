@@ -106,6 +106,14 @@ pub enum SpiceAnalysis {
     /// `nharm` harmonics; compile with
     /// [`NonlinearNetlist::compile_hb_plan`](crate::NonlinearNetlist::compile_hb_plan).
     Hb { f0: f64, harmonics: usize },
+    /// `.hb2 f1 f2 order` (diamond) or `.hb2 f1 f2 h1 h2` (box) — two-tone
+    /// periodic steady state; compile with
+    /// [`NonlinearNetlist::compile_two_tone_hb_plan`](crate::NonlinearNetlist::compile_two_tone_hb_plan).
+    Hb2 {
+        f1: f64,
+        f2: f64,
+        truncation: crate::TwoToneTruncation,
+    },
     /// `.hbpac f0 nharm [dec|oct|lin npts fstart fstop] [src=Vname] [sb=k]`
     HbPac {
         f0: f64,
@@ -1256,6 +1264,60 @@ impl<'a> Parser<'a> {
                     });
                 }
                 self.analyses.push(SpiceAnalysis::Hb { f0, harmonics });
+                Ok(())
+            }
+            ".hb2" => {
+                let tokens = tokenize(rest);
+                if tokens.len() < 3 || tokens.len() > 4 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".hb2 needs `f1 f2 order` (diamond) or `f1 f2 h1 h2` (box)".into(),
+                    });
+                }
+                let f1 = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".hb2 f1 '{}' is not numeric", tokens[0]),
+                })?;
+                let f2 = parse_engineering(&tokens[1]).ok_or_else(|| SpiceError::ExprParse {
+                    line: line.number,
+                    message: format!(".hb2 f2 '{}' is not numeric", tokens[1]),
+                })?;
+                if !f1.is_finite() || f1 <= 0.0 || !f2.is_finite() || f2 <= 0.0 {
+                    return Err(SpiceError::Syntax {
+                        line: line.number,
+                        message: ".hb2 frequencies f1 and f2 must be finite and positive".into(),
+                    });
+                }
+                let truncation = if tokens.len() == 3 {
+                    let order = tokens[2].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".hb2 order '{}' is not an integer", tokens[2]),
+                    })?;
+                    if order == 0 {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: ".hb2 order must be at least 1".into(),
+                        });
+                    }
+                    crate::TwoToneTruncation::Diamond { order }
+                } else {
+                    let h1 = tokens[2].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".hb2 h1 '{}' is not an integer", tokens[2]),
+                    })?;
+                    let h2 = tokens[3].parse::<usize>().map_err(|_| SpiceError::Syntax {
+                        line: line.number,
+                        message: format!(".hb2 h2 '{}' is not an integer", tokens[3]),
+                    })?;
+                    if h1 == 0 || h2 == 0 {
+                        return Err(SpiceError::Syntax {
+                            line: line.number,
+                            message: ".hb2 h1 and h2 must both be at least 1".into(),
+                        });
+                    }
+                    crate::TwoToneTruncation::Box { h1, h2 }
+                };
+                self.analyses.push(SpiceAnalysis::Hb2 { f1, f2, truncation });
                 Ok(())
             }
             ".hbpac" | ".pac" => {

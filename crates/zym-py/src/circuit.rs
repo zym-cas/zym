@@ -9,9 +9,10 @@ use zym_circuit::{
     AcPlanConfig, AutoStartup, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbSummary,
     AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseSummary, BodeLossKind,
     CoupledDcAcAdjointPlan, DcSolveConfig, HarmonicBalancePlan, HbBatchResult, HbConfig,
-    HbLinearSolver, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, Netlist, NodeId,
-    NoiseConfig, NoisePlan, NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan,
-    SymbolicSolveConfig,
+    HbLinearSolver, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, Imd3Report, Netlist,
+    NodeId, NoiseConfig, NoisePlan, NonlinearDcPlan, NonlinearNetlist, SimdMode, SparseAcPlan,
+    SymbolicSolveConfig, TwoToneBatchResult, TwoToneHbConfig, TwoToneHbPlan, TwoToneSource,
+    TwoToneTruncation,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -1891,6 +1892,84 @@ impl PyNonlinearNetlist {
         )?;
         let plan = HarmonicBalancePlan::compile(&self.net, &config).map_err(map_error)?;
         Ok(PyHarmonicBalancePlan { plan })
+    }
+
+    /// Compiles a Two-Tone Harmonic Balance plan (`Diamond` or `Box` truncation).
+    #[pyo3(signature = (
+        f1,
+        f2,
+        truncation="diamond",
+        order=5usize,
+        h1=None,
+        h2=None,
+        tone_sources=None,
+        n_samples_1=None,
+        n_samples_2=None,
+        max_iters=50usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        abs_tol_i=1e-11,
+        max_step_v=2.0,
+        gmin=1e-12,
+        dc_warm_start=true,
+        enable_continuation=true,
+        gmres_restart=30usize,
+        gmres_tol=1e-9,
+        gmres_max_iters=150usize,
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_two_tone_hb_plan(
+        &mut self,
+        f1: f64,
+        f2: f64,
+        truncation: &str,
+        order: usize,
+        h1: Option<usize>,
+        h2: Option<usize>,
+        tone_sources: Option<&Bound<'_, PyAny>>,
+        n_samples_1: Option<usize>,
+        n_samples_2: Option<usize>,
+        max_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        enable_continuation: bool,
+        gmres_restart: usize,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyTwoToneHbPlan> {
+        let trunc = parse_two_tone_truncation(truncation, order, h1, h2)?;
+        let sources = match tone_sources {
+            Some(obj) if !obj.is_none() => parse_two_tone_sources_net(&self.ctx, &mut self.net, obj)?,
+            _ => Vec::new(),
+        };
+        let config = two_tone_hb_config(
+            f1,
+            f2,
+            trunc,
+            sources,
+            n_samples_1,
+            n_samples_2,
+            max_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            dc_warm_start,
+            enable_continuation,
+            gmres_restart,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let plan = TwoToneHbPlan::compile(&self.net, &config).map_err(map_error)?;
+        Ok(PyTwoToneHbPlan { plan })
     }
 
     /// Compiles an HB-PAC periodic small-signal frequency-conversion plan.
@@ -3837,6 +3916,504 @@ impl PyHarmonicBalancePlan {
 }
 
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan + coupled HB→PAC adjoint.
+fn parse_two_tone_truncation(
+    truncation: &str,
+    order: usize,
+    h1: Option<usize>,
+    h2: Option<usize>,
+) -> PyResult<TwoToneTruncation> {
+    match truncation.to_ascii_lowercase().as_str() {
+        "diamond" => Ok(TwoToneTruncation::Diamond { order }),
+        "box" => Ok(TwoToneTruncation::Box {
+            h1: h1.unwrap_or(order),
+            h2: h2.unwrap_or(order),
+        }),
+        other => Err(value(format!(
+            "truncation must be 'diamond' or 'box', got {other}"
+        ))),
+    }
+}
+
+fn net_elem_value(
+    ctx: &Arc<CtxState>,
+    net: &mut NonlinearNetlist,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<zym_circuit::ElemValue> {
+    if let Ok(name) = obj.extract::<String>() {
+        if !is_param_identifier(&name) {
+            return Err(value_err(format!(
+                "'{name}' is not a parameter name. Pass a zym.Expr, number, or identifier."
+            )));
+        }
+        let sym = net.param(&name);
+        return Ok(zym_circuit::ElemValue::Sym(sym));
+    }
+    if let Ok(expr) = obj.extract::<PyRef<'_, PyExpr>>() {
+        let src = expr.state().read()?;
+        if let Ok(symbol) = crate::expr::expr_symbol(&src, expr.id()) {
+            let name = src.symbols.name(symbol).to_string();
+            drop(src);
+            let sym = net.param(&name);
+            return Ok(zym_circuit::ElemValue::Sym(sym));
+        }
+        let id = net
+            .arena()
+            .copy_expr_from(&src, expr.id(), RegionKind::Base)
+            .ok_or_else(|| value("expression could not be copied into the netlist"))?;
+        return Ok(zym_circuit::ElemValue::Expr(id));
+    }
+    match coerce_value(ctx, obj)? {
+        zym_circuit::ElemValue::Expr(id) => {
+            let src = ctx.read()?;
+            if let Ok(symbol) = crate::expr::expr_symbol(&src, id) {
+                let name = src.symbols.name(symbol).to_string();
+                drop(src);
+                let sym = net.param(&name);
+                return Ok(zym_circuit::ElemValue::Sym(sym));
+            }
+            let copied = net
+                .arena()
+                .copy_expr_from(&src, id, RegionKind::Base)
+                .ok_or_else(|| value("expression could not be copied into the netlist"))?;
+            Ok(zym_circuit::ElemValue::Expr(copied))
+        }
+        other => Ok(other),
+    }
+}
+
+fn parse_two_tone_sources_net(
+    ctx: &Arc<CtxState>,
+    net: &mut NonlinearNetlist,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<TwoToneSource>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        let seq: Vec<Bound<'_, PyAny>> = item.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+        if seq.len() != 4 && seq.len() != 5 {
+            return Err(value(
+                "each tone_sources item must be (source_idx, k1, k2, cos_amp[, sin_amp])",
+            ));
+        }
+        let source_idx = seq[0].extract::<usize>()?;
+        let k1 = seq[1].extract::<isize>()?;
+        let k2 = seq[2].extract::<isize>()?;
+        let cos_amp = net_elem_value(ctx, net, &seq[3])?;
+        let sin_amp = if seq.len() == 5 {
+            net_elem_value(ctx, net, &seq[4])?
+        } else {
+            zym_circuit::ElemValue::Numeric(0.0)
+        };
+        out.push(TwoToneSource::new(source_idx, k1, k2, cos_amp, sin_amp));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn two_tone_hb_config(
+    f1: f64,
+    f2: f64,
+    truncation: TwoToneTruncation,
+    tone_sources: Vec<TwoToneSource>,
+    n_samples_1: Option<usize>,
+    n_samples_2: Option<usize>,
+    max_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    abs_tol_i: f64,
+    max_step_v: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    enable_continuation: bool,
+    gmres_restart: usize,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+) -> PyResult<TwoToneHbConfig> {
+    if !f1.is_finite() || f1 <= 0.0 || !f2.is_finite() || f2 <= 0.0 {
+        return Err(value(format!(
+            "f1 and f2 must be finite and positive, got ({f1}, {f2})"
+        )));
+    }
+    Ok(TwoToneHbConfig {
+        f1,
+        f2,
+        truncation,
+        tone_sources,
+        n_samples_1,
+        n_samples_2,
+        max_iters,
+        abs_tol_v,
+        rel_tol_v,
+        abs_tol_i,
+        max_step_v,
+        gmin,
+        dc_warm_start,
+        enable_continuation,
+        gmres_restart,
+        gmres_tol,
+        gmres_max_iters,
+        simd: dc_mode(mode)?,
+    })
+}
+
+fn two_tone_stats(py: Python<'_>, result: &TwoToneBatchResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("cases", result.cases)?;
+    d.set_item("converged", result.converged)?;
+    d.set_item("failed", result.failed)?;
+    d.set_item("fallback_cases", result.fallback_cases)?;
+    d.set_item("blocks", result.blocks)?;
+    d.set_item("max_residual", result.max_residual)?;
+    d.set_item("avg_iterations", result.avg_iterations)?;
+    d.set_item(
+        "iterations",
+        f64_array(
+            py,
+            &result
+                .iterations
+                .iter()
+                .map(|&i| i as f64)
+                .collect::<Vec<_>>(),
+        )?,
+    )?;
+    d.set_item("residuals", f64_array(py, &result.residuals)?)?;
+    d.set_item(
+        "converged_mask",
+        PyList::new(py, result.converged_mask.iter().map(|&b| b))?,
+    )?;
+    Ok(d.into_any().unbind())
+}
+
+fn imd3_dict(py: Python<'_>, report: Imd3Report) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("p_fund1_dbm", report.p_fund1_dbm)?;
+    d.set_item("p_fund2_dbm", report.p_fund2_dbm)?;
+    d.set_item("p_im3_low_dbm", report.p_im3_low_dbm)?;
+    d.set_item("p_im3_high_dbm", report.p_im3_high_dbm)?;
+    d.set_item("im3_dbc", report.im3_dbc)?;
+    d.set_item("oip3_dbm", report.oip3_dbm)?;
+    d.set_item("iip3_dbm", report.iip3_dbm)?;
+    Ok(d.into_any().unbind())
+}
+
+/// Compiled Two-Tone Harmonic Balance plan (`Diamond` / `Box`, matrix-free GMRES,
+/// and exact $O(1)$ adjoints).
+#[pyclass(name = "TwoToneHbPlan", module = "zym")]
+pub struct PyTwoToneHbPlan {
+    plan: TwoToneHbPlan,
+}
+
+#[pymethods]
+impl PyTwoToneHbPlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn spectrum_len(&self) -> usize {
+        self.plan.spectrum_len()
+    }
+
+    #[getter]
+    fn total_unknowns(&self) -> usize {
+        self.plan.total_unknowns()
+    }
+
+    #[getter]
+    fn num_tones(&self) -> usize {
+        self.plan.num_tones()
+    }
+
+    #[getter]
+    fn sample_shape(&self) -> (usize, usize) {
+        self.plan.sample_shape()
+    }
+
+    #[getter]
+    fn num_samples(&self) -> usize {
+        self.plan.num_samples()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn tone_pairs(&self) -> Vec<(isize, isize)> {
+        self.plan.tone_pairs().to_vec()
+    }
+
+    #[getter]
+    fn lanes(&self) -> usize {
+        self.plan.lanes()
+    }
+
+    fn tone_slot(&self, k1: isize, k2: isize) -> Option<(usize, Option<usize>, f64)> {
+        self.plan
+            .tone_slot(k1, k2)
+            .map(|s| (s.cos_idx, s.sin_idx, s.sin_sign))
+    }
+
+    #[pyo3(signature = (params=None))]
+    fn solve_single(&self, py: Python<'_>, params: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let p = match params {
+            Some(obj) if !obj.is_none() => input_f64s(obj)?,
+            _ => std::borrow::Cow::Owned(Vec::new()),
+        };
+        let spec = py.detach(|| self.plan.solve_single(&p)).map_err(map_error)?;
+        f64_array(py, &spec)
+    }
+
+    fn solve_single_into(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let p = input_f64s(params)?;
+        let out_slice = output_f64_flat_mut(out, self.plan.total_unknowns())?;
+        check_adjoint_aliasing(&[out_slice], &[p.as_ref()])?;
+        let res = py
+            .detach(|| self.plan.solve_single_into(&p, out_slice))
+            .map_err(map_error)?;
+        two_tone_stats(py, &res)
+    }
+
+    fn solve_batch_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let out_slice = output_f64_flat_mut(out, n_corners * self.plan.total_unknowns())?;
+        check_adjoint_aliasing(&[out_slice], &[corners.as_ref()])?;
+        let mut iterations = vec![0usize; n_corners];
+        let mut residuals = vec![f64::INFINITY; n_corners];
+        let mut converged = vec![false; n_corners];
+        let res = py
+            .detach(|| {
+                self.plan.solve_batch_into_with_status(
+                    &corners,
+                    n_corners,
+                    out_slice,
+                    &mut iterations,
+                    &mut residuals,
+                    &mut converged,
+                )
+            })
+            .map_err(map_error)?;
+        two_tone_stats(py, &res)
+    }
+
+    fn solve_batch(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let (values, res) = py
+            .detach(|| self.plan.solve_batch(&corners, n_corners))
+            .map_err(map_error)?;
+        let stats = two_tone_stats(py, &res)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("solutions", f64_array(py, &values)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    fn solve_sweep_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let out_slice = output_f64_flat_mut(out, n_corners * self.plan.total_unknowns())?;
+        check_adjoint_aliasing(&[out_slice], &[corners.as_ref()])?;
+        let res = py
+            .detach(|| self.plan.solve_sweep_into(&corners, n_corners, out_slice))
+            .map_err(map_error)?;
+        two_tone_stats(py, &res)
+    }
+
+    fn solve_param_sweep_into(
+        &self,
+        py: Python<'_>,
+        param_index: usize,
+        sweep_values: &Bound<'_, PyAny>,
+        base_params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let sweep = input_f64s(sweep_values)?;
+        let base = input_f64s(base_params)?;
+        let out_slice = output_f64_flat_mut(out, sweep.len() * self.plan.total_unknowns())?;
+        check_adjoint_aliasing(&[out_slice], &[sweep.as_ref(), base.as_ref()])?;
+        let res = py
+            .detach(|| {
+                self.plan
+                    .solve_param_sweep_into(param_index, &sweep, &base, out_slice)
+            })
+            .map_err(map_error)?;
+        two_tone_stats(py, &res)
+    }
+
+    fn solve_batch_vjp_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probes: &Bound<'_, PyAny>,
+        d_loss: &Bound<'_, PyAny>,
+        out_probes: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let dloss = input_f64s(d_loss)?;
+        let probes = read_usize_indices(probes)?;
+        let n_params = self.plan.param_count();
+        let n_probek = probes.len() * self.plan.spectrum_len();
+        let n_corners = hb_infer_corners(&corners, n_params, dloss.len(), n_probek)?;
+        let probes_out = output_f64_flat_mut(out_probes, n_corners * n_probek)?;
+        let grads_out = output_f64_flat_mut(out_param_grads, n_corners * n_params)?;
+        check_adjoint_aliasing(
+            &[probes_out, grads_out],
+            &[corners.as_ref(), dloss.as_ref()],
+        )?;
+        let res = py
+            .detach(|| {
+                self.plan
+                    .solve_batch_vjp_into(&corners, &probes, &dloss, probes_out, grads_out)
+            })
+            .map_err(map_error)?;
+        two_tone_stats(py, &res)
+    }
+
+    fn solve_batch_vjp(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        probes: &Bound<'_, PyAny>,
+        d_loss: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = input_f64s(corners)?;
+        let dloss = input_f64s(d_loss)?;
+        let probes = read_usize_indices(probes)?;
+        let (probes_out, grads, res) = py
+            .detach(|| self.plan.solve_batch_vjp(&corners, &probes, &dloss))
+            .map_err(map_error)?;
+        let stats = two_tone_stats(py, &res)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("probes", f64_array(py, &probes_out)?)?;
+        dict.set_item("param_grads", f64_array(py, &grads)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    fn solve_vjp_from_spectrum_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_corners: usize,
+        solutions: &Bound<'_, PyAny>,
+        d_loss_full: &Bound<'_, PyAny>,
+        out_param_grads: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let corners = input_f64s(corners)?;
+        let sols = input_f64s(solutions)?;
+        let dloss = input_f64s(d_loss_full)?;
+        let grads = output_f64_flat_mut(out_param_grads, n_corners * self.plan.param_count())?;
+        check_adjoint_aliasing(&[grads], &[corners.as_ref(), sols.as_ref(), dloss.as_ref()])?;
+        py.detach(|| {
+            self.plan
+                .solve_vjp_from_spectrum_into(&corners, n_corners, &sols, &dloss, grads)
+        })
+        .map_err(map_error)
+    }
+
+    fn tone_mag_phase(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        k1: isize,
+        k2: isize,
+    ) -> PyResult<(f64, f64)> {
+        let spec = input_f64s(spectrum)?;
+        self.plan
+            .tone_mag_phase(&spec, probe, k1, k2)
+            .map_err(map_error)
+    }
+
+    #[pyo3(signature = (spectrum, probe, k1, k2, r_load=50.0))]
+    fn tone_power_dbm(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        k1: isize,
+        k2: isize,
+        r_load: f64,
+    ) -> PyResult<f64> {
+        let spec = input_f64s(spectrum)?;
+        self.plan
+            .tone_power_dbm(&spec, probe, k1, k2, r_load)
+            .map_err(map_error)
+    }
+
+    #[pyo3(signature = (spectrum, probe, r_load=50.0, pin_dbm=0.0))]
+    fn imd3_metrics(
+        &self,
+        py: Python<'_>,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        r_load: f64,
+        pin_dbm: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let spec = input_f64s(spectrum)?;
+        let rep = self
+            .plan
+            .imd3_metrics(&spec, probe, r_load, pin_dbm)
+            .map_err(map_error)?;
+        imd3_dict(py, rep)
+    }
+
+    fn imd3_cotangent_into(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        out_cotangent: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let spec = input_f64s(spectrum)?;
+        let out = output_f64_flat_mut(out_cotangent, self.plan.total_unknowns())?;
+        check_adjoint_aliasing(&[out], &[spec.as_ref()])?;
+        self.plan
+            .imd3_cotangent_into(&spec, probe, out)
+            .map_err(map_error)
+    }
+
+    fn oip3_cotangent_into(
+        &self,
+        spectrum: &Bound<'_, PyAny>,
+        probe: usize,
+        out_cotangent: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let spec = input_f64s(spectrum)?;
+        let out = output_f64_flat_mut(out_cotangent, self.plan.total_unknowns())?;
+        check_adjoint_aliasing(&[out], &[spec.as_ref()])?;
+        self.plan
+            .oip3_cotangent_into(&spec, probe, out)
+            .map_err(map_error)
+    }
+}
+
+/// Compiled Harmonic Balance Periodic AC (HB-PAC) plan + coupled HB→PAC adjoint.
 fn check_disjoint_slices(a: &[f64], b: &[f64]) -> PyResult<()> {
     buffer_check::check_disjoint(&[f64_byte_range(a)], &[f64_byte_range(b)]).map_err(value)
 }
@@ -5282,6 +5859,14 @@ impl PySpiceCircuit {
                     uic,
                 } => list.append(("tran", *t_step, *t_stop, *t_start, *uic))?,
                 SpiceAnalysis::Hb { f0, harmonics } => list.append(("hb", *f0, *harmonics))?,
+                SpiceAnalysis::Hb2 { f1, f2, truncation } => match truncation {
+                    TwoToneTruncation::Diamond { order } => {
+                        list.append(("hb2", *f1, *f2, "diamond", *order))?
+                    }
+                    TwoToneTruncation::Box { h1, h2 } => {
+                        list.append(("hb2", *f1, *f2, "box", *h1, *h2))?
+                    }
+                },
                 SpiceAnalysis::HbPac {
                     f0,
                     harmonics,
@@ -5555,6 +6140,128 @@ impl PySpiceCircuit {
         )?;
         let plan = HarmonicBalancePlan::compile(self.net()?, &config).map_err(map_error)?;
         Ok(PyHarmonicBalancePlan { plan })
+    }
+
+    /// Compiles a Two-Tone Harmonic Balance plan from the deck's `.hb2` directive
+    /// (or explicit `(f1, f2, truncation)` overrides).
+    #[pyo3(signature = (
+        f1=None,
+        f2=None,
+        truncation=None,
+        order=None,
+        h1=None,
+        h2=None,
+        tone_sources=None,
+        n_samples_1=None,
+        n_samples_2=None,
+        max_iters=50usize,
+        abs_tol_v=1e-9,
+        rel_tol_v=1e-6,
+        abs_tol_i=1e-11,
+        max_step_v=2.0,
+        gmin=1e-12,
+        dc_warm_start=true,
+        enable_continuation=true,
+        gmres_restart=30usize,
+        gmres_tol=1e-9,
+        gmres_max_iters=150usize,
+        mode="auto",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_two_tone_hb_plan(
+        &mut self,
+        f1: Option<f64>,
+        f2: Option<f64>,
+        truncation: Option<&str>,
+        order: Option<usize>,
+        h1: Option<usize>,
+        h2: Option<usize>,
+        tone_sources: Option<&Bound<'_, PyAny>>,
+        n_samples_1: Option<usize>,
+        n_samples_2: Option<usize>,
+        max_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        dc_warm_start: bool,
+        enable_continuation: bool,
+        gmres_restart: usize,
+        gmres_tol: f64,
+        gmres_max_iters: usize,
+        mode: &str,
+    ) -> PyResult<PyTwoToneHbPlan> {
+        let deck = self.analyses.iter().find_map(|a| match a {
+            zym_circuit::spice::SpiceAnalysis::Hb2 { f1, f2, truncation } => {
+                Some((*f1, *f2, *truncation))
+            }
+            _ => None,
+        });
+        let (f1_val, f2_val, trunc_def) = match (f1, f2, deck) {
+            (Some(a), Some(b), _) => (
+                a,
+                b,
+                deck.map_or(TwoToneTruncation::Diamond { order: 5 }, |d| d.2),
+            ),
+            (None, None, Some(d)) => d,
+            (Some(a), None, Some(d)) => (a, d.1, d.2),
+            (None, Some(b), Some(d)) => (d.0, b, d.2),
+            _ => {
+                return Err(value(
+                    "compile_two_tone_hb_plan needs f1 and f2, or a `.hb2` directive in the deck",
+                ))
+            }
+        };
+        let trunc = match (truncation, order, h1, h2) {
+            (None, None, None, None) => trunc_def,
+            (Some(kind), ord, hh1, hh2) => {
+                parse_two_tone_truncation(kind, ord.unwrap_or(5), hh1, hh2)?
+            }
+            (None, Some(ord), None, None) => TwoToneTruncation::Diamond { order: ord },
+            (None, _, Some(hh1), Some(hh2)) => TwoToneTruncation::Box { h1: hh1, h2: hh2 },
+            _ => {
+                return Err(value(
+                    "pass both h1 and h2 for Box truncation, or truncation='diamond'/'box'",
+                ))
+            }
+        };
+        let sources = if let Some(obj) = tone_sources {
+            if !obj.is_none() {
+                let net = self.net.as_mut().ok_or_else(|| {
+                    PyValueError::new_err(
+                        "SpiceCircuit.netlist has already been taken; parse the deck again",
+                    )
+                })?;
+                parse_two_tone_sources_net(&global_state(), net, obj)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let config = two_tone_hb_config(
+            f1_val,
+            f2_val,
+            trunc,
+            sources,
+            n_samples_1,
+            n_samples_2,
+            max_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            dc_warm_start,
+            enable_continuation,
+            gmres_restart,
+            gmres_tol,
+            gmres_max_iters,
+            mode,
+        )?;
+        let plan = TwoToneHbPlan::compile(self.net()?, &config).map_err(map_error)?;
+        Ok(PyTwoToneHbPlan { plan })
     }
 
     /// Compiles the transient plan without moving the netlist out.
