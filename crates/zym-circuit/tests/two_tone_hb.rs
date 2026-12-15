@@ -20,8 +20,7 @@ fn simd_modes() -> Vec<SimdMode> {
     let mut modes = vec![SimdMode::Off];
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             modes.push(SimdMode::Avx2);
         }
@@ -84,14 +83,14 @@ fn build_ekv_rf_amp() -> (NonlinearNetlist, usize, usize, Vec<f64>) {
     ];
     let _ = cfg_sources;
     let base_params = vec![
-        0.72,    // v_bias
-        0.04,    // v_rf1
-        0.04,    // v_rf2
-        50.0,    // r_load
-        2.2e-9,  // l_tank
-        1.9e-12, // c_tank
-        80.0e-6, // w_fet
-        30.0e-15,// c_j0
+        0.72,     // v_bias
+        0.04,     // v_rf1
+        0.04,     // v_rf2
+        50.0,     // r_load
+        2.2e-9,   // l_tank
+        1.9e-12,  // c_tank
+        80.0e-6,  // w_fet
+        30.0e-15, // c_j0
     ];
     (net, rf_src, out_unk, base_params)
 }
@@ -124,7 +123,10 @@ fn duality_and_precond_symmetry() {
                 .zip(back.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f64, f64::max);
-            assert!(err_inv < 1e-14, "D2*E2 != I for {trunc:?} {mode:?}: {err_inv:e}");
+            assert!(
+                err_inv < 1e-14,
+                "D2*E2 != I for {trunc:?} {mode:?}: {err_inv:e}"
+            );
 
             let mut f = vec![0.0; m * w];
             let mut lam = vec![0.0; k * w];
@@ -145,11 +147,10 @@ fn duality_and_precond_symmetry() {
             }
         }
 
-        let cfg = TwoToneHbConfig::new(2.400e9, 2.401e9, trunc)
-            .with_tone_sources(vec![
-                TwoToneSource::cos(rf_src, 1, 0, ElemValue::Sym(net.param_symbols()[1])),
-                TwoToneSource::cos(rf_src, 0, 1, ElemValue::Sym(net.param_symbols()[2])),
-            ]);
+        let cfg = TwoToneHbConfig::new(2.400e9, 2.401e9, trunc).with_tone_sources(vec![
+            TwoToneSource::cos(rf_src, 1, 0, ElemValue::Sym(net.param_symbols()[1])),
+            TwoToneSource::cos(rf_src, 0, 1, ElemValue::Sym(net.param_symbols()[2])),
+        ]);
         let plan = TwoToneHbPlan::compile(&net, &cfg).expect("compile");
         let n_hb = plan.total_unknowns();
         let mut x = vec![0.0; n_hb];
@@ -174,8 +175,10 @@ fn duality_and_precond_symmetry() {
 
         let mut pv = vec![0.0; n_hb];
         let mut ptu = vec![0.0; n_hb];
-        plan.apply_precond_at(&base, &x, &v, false, &mut pv).unwrap();
-        plan.apply_precond_at(&base, &x, &u, true, &mut ptu).unwrap();
+        plan.apply_precond_at(&base, &x, &v, false, &mut pv)
+            .unwrap();
+        plan.apply_precond_at(&base, &x, &u, true, &mut ptu)
+            .unwrap();
         let lhs_p: f64 = u.iter().zip(pv.iter()).map(|(a, b)| a * b).sum();
         let rhs_p: f64 = ptu.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
         let rel_p = (lhs_p - rhs_p).abs() / lhs_p.abs().max(1.0);
@@ -288,11 +291,12 @@ fn analytical_cubic_intermodulation_and_3_to_1_slope() {
         // Drain from GND -> vout so vout = +r_load * (g1*vin + g3*vin^3)
         net.add_nonlinear_current(GND, vout, &[(vin, GND)], i_expr);
 
-        let mut cfg = TwoToneHbConfig::new(2.400e9, 2.401e9, TwoToneTruncation::Diamond { order: 5 })
-            .with_tone_sources(vec![
-                TwoToneSource::cos(vsrc, 1, 0, ElemValue::Sym(v_amp)),
-                TwoToneSource::cos(vsrc, 0, 1, ElemValue::Sym(v_amp)),
-            ]);
+        let mut cfg =
+            TwoToneHbConfig::new(2.400e9, 2.401e9, TwoToneTruncation::Diamond { order: 5 })
+                .with_tone_sources(vec![
+                    TwoToneSource::cos(vsrc, 1, 0, ElemValue::Sym(v_amp)),
+                    TwoToneSource::cos(vsrc, 0, 1, ElemValue::Sym(v_amp)),
+                ]);
         cfg.abs_tol_v = 1e-15;
         cfg.rel_tol_v = 1e-14;
         cfg.abs_tol_i = 1e-17;
@@ -446,13 +450,15 @@ fn rf_ekv_amplifier_imd3_oip3_sweep_and_adjoint_fd() {
 
         let mut cot_im3 = vec![0.0; plan.total_unknowns()];
         let mut grads_im3 = vec![0.0; base.len()];
-        plan.imd3_cotangent_into(&spec, out_unk, &mut cot_im3).unwrap();
+        plan.imd3_cotangent_into(&spec, out_unk, &mut cot_im3)
+            .unwrap();
         plan.solve_vjp_from_spectrum_into(&base, 1, &spec, &cot_im3, &mut grads_im3)
             .unwrap();
 
         let mut cot_oip3 = vec![0.0; plan.total_unknowns()];
         let mut grads_oip3 = vec![0.0; base.len()];
-        plan.oip3_cotangent_into(&spec, out_unk, &mut cot_oip3).unwrap();
+        plan.oip3_cotangent_into(&spec, out_unk, &mut cot_oip3)
+            .unwrap();
         plan.solve_vjp_from_spectrum_into(&base, 1, &spec, &cot_oip3, &mut grads_oip3)
             .unwrap();
         // Explicit -10/(LN_10 * r_load) term for r_load (index 3)
@@ -619,8 +625,8 @@ fn strong_lo_rf_mixer_box_truncation_and_adjoint() {
             let (m, _) = plan.tone_mag_phase(&s, out_unk, 1, -1).unwrap();
             m * m
         };
-        let fd = (-eval_f(2.0 * h) + 8.0 * eval_f(h) - 8.0 * eval_f(-h) + eval_f(-2.0 * h))
-            / (12.0 * h);
+        let fd =
+            (-eval_f(2.0 * h) + 8.0 * eval_f(h) - 8.0 * eval_f(-h) + eval_f(-2.0 * h)) / (12.0 * h);
         let rel = (grads[idx] - fd).abs() / fd.abs().max(1e-10);
         assert!(
             rel < 1e-8,
@@ -681,8 +687,14 @@ fn sixty_fet_multi_flavor_ekv_two_tone_compile_and_solve() {
     let plan = TwoToneHbPlan::compile(&net, &cfg).expect("60-FET compile");
     let compile_s = t0.elapsed().as_secs_f64();
     let (dev_ops, chg_ops, pt_ops) = plan.jit_op_counts();
-    assert!(dev_ops <= 1, "expected <=1 placeholder op via templating, got {dev_ops}");
-    assert!(chg_ops <= 1, "expected <=1 placeholder op via templating, got {chg_ops}");
+    assert!(
+        dev_ops <= 1,
+        "expected <=1 placeholder op via templating, got {dev_ops}"
+    );
+    assert!(
+        chg_ops <= 1,
+        "expected <=1 placeholder op via templating, got {chg_ops}"
+    );
     assert_eq!(pt_ops, 0);
     if !cfg!(debug_assertions) {
         assert!(
@@ -725,7 +737,11 @@ R2 out 0 500
     let cfg = TwoToneHbConfig::new(2.4e9, 2.401e9, TwoToneTruncation::Diamond { order: 5 });
     let plan = TwoToneHbPlan::compile(&ckt.netlist, &cfg).expect("compile diamond deck");
     let spec = plan.solve_single(&[]).expect("solve diamond deck");
-    let out_unk = ckt.netlist.net().node_unknown(ckt.node_id("out").unwrap()).unwrap();
+    let out_unk = ckt
+        .netlist
+        .net()
+        .node_unknown(ckt.node_id("out").unwrap())
+        .unwrap();
     let rep = plan.imd3_metrics(&spec, out_unk, 500.0, -20.0).unwrap();
     assert!(rep.p_fund1_dbm.is_finite() && rep.im3_dbc < 0.0);
 

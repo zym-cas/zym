@@ -91,11 +91,7 @@ pub enum ParamBinding {
     /// Global parameter `p[idx]`.
     Global(u32),
     /// Affine function `scale * p[param] + offset`.
-    Affine {
-        param: u32,
-        scale: f64,
-        offset: f64,
-    },
+    Affine { param: u32, scale: f64, offset: f64 },
 }
 
 impl ParamBinding {

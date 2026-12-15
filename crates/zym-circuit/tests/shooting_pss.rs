@@ -270,7 +270,10 @@ fn buck_converter_ccm_analytical_and_floquet() {
     assert!(res.converged, "Buck CCM failed to converge: {res:?}");
     assert!(res.residual_inf < 1e-11, "res_inf={:.3e}", res.residual_inf);
     let rho = res.floquet_spectral_radius.unwrap();
-    assert!(rho < 1.0 && rho > 0.5, "expected high-Q Floquet rho in (0.5, 1), got {rho}");
+    assert!(
+        rho < 1.0 && rho > 0.5,
+        "expected high-Q Floquet rho in (0.5, 1), got {rho}"
+    );
 
     let vout_u = net.net().node_unknown(vout).unwrap();
     let out_metrics = plan.period_metrics(&traj, vout_u).unwrap();
@@ -287,7 +290,11 @@ fn buck_converter_ccm_analytical_and_floquet() {
 
     let il_u = branch_unk(&net, l_idx);
     let il_metrics = plan.period_metrics(&traj, il_u).unwrap();
-    assert!(il_metrics.min > 0.5, "expected CCM I_L_min > 0.5 A, got {}", il_metrics.min);
+    assert!(
+        il_metrics.min > 0.5,
+        "expected CCM I_L_min > 0.5 A, got {}",
+        il_metrics.min
+    );
     let expected_dil = (v_in - out_metrics.mean) * duty * period / l_val;
     assert!(
         (il_metrics.ripple_pp - expected_dil).abs() / expected_dil < 0.12,
@@ -373,15 +380,27 @@ fn boost_converter_ccm_and_dcm_with_5pt_fd_vjp() {
     assert_eq!(n_p, 7);
 
     let corners_to_check = [
-        ("Boost_CCM", vec![5.0, 47.0e-6, 22.0e-6, 0.05, 18.0, 0.08, 0.40], true),
-        ("Boost_DCM", vec![5.0, 3.0e-6, 15.0e-6, 0.05, 90.0, 0.08, 0.35], false),
+        (
+            "Boost_CCM",
+            vec![5.0, 47.0e-6, 22.0e-6, 0.05, 18.0, 0.08, 0.40],
+            true,
+        ),
+        (
+            "Boost_DCM",
+            vec![5.0, 3.0e-6, 15.0e-6, 0.05, 90.0, 0.08, 0.35],
+            false,
+        ),
     ];
 
     for (label, params, expect_ccm) in corners_to_check {
         let mut traj = vec![0.0; stride];
         let res = plan.solve_single_into(&params, &mut traj).unwrap();
         assert!(res.converged, "{label} failed: {res:?}");
-        assert!(res.residual_inf < 1e-10, "{label} res_inf={:.3e}", res.residual_inf);
+        assert!(
+            res.residual_inf < 1e-10,
+            "{label} res_inf={:.3e}",
+            res.residual_inf
+        );
 
         let vo_m = plan.period_metrics(&traj, vout_u).unwrap();
         let il_m = plan.period_metrics(&traj, il_u).unwrap();
@@ -392,7 +411,11 @@ fn boost_converter_ccm_and_dcm_with_5pt_fd_vjp() {
             params[0]
         );
         if expect_ccm {
-            assert!(il_m.min > 0.05, "{label} expected CCM I_L_min > 0.05, got {}", il_m.min);
+            assert!(
+                il_m.min > 0.05,
+                "{label} expected CCM I_L_min > 0.05, got {}",
+                il_m.min
+            );
         } else {
             assert!(
                 il_m.min.abs() < 0.05 && il_m.max > 0.2,
@@ -415,7 +438,8 @@ fn boost_converter_ccm_and_dcm_with_5pt_fd_vjp() {
             vm + 0.1 * srip + 0.2 * irms - 0.05 * iin_avg
         };
         let mut cot = vec![0.0; stride];
-        plan.add_period_mean_cotangent_into(vout_u, 1.0, &mut cot).unwrap();
+        plan.add_period_mean_cotangent_into(vout_u, 1.0, &mut cot)
+            .unwrap();
         plan.add_smooth_ripple_cotangent_into(&traj, vout_u, beta, 0.1, &mut cot)
             .unwrap();
         plan.add_period_rms_cotangent_into(&traj, il_u, 0.2, &mut cot)
@@ -442,7 +466,12 @@ fn boost_converter_ccm_and_dcm_with_5pt_fd_vjp() {
             let step = (params[k].abs() * rel_h).max(1e-12);
             let fd = eval_5pt_fd(&eval_loss, &params, k, step);
             let tol = if grads[k].abs() < 1e-2 { 5e-6 } else { 1e-6 };
-            check_fd_parity(&format!("{label}[{}]", plan.param_names()[k]), grads[k], fd, tol);
+            check_fd_parity(
+                &format!("{label}[{}]", plan.param_names()[k]),
+                grads[k],
+                fd,
+                tol,
+            );
         }
     }
 }
@@ -533,7 +562,11 @@ fn flyback_converter_mutual_inductance_vjp() {
     assert!(res.converged, "Flyback failed to converge: {res:?}");
     assert!(res.residual_inf < 1e-10, "res_inf={:.3e}", res.residual_inf);
     let vo_m = plan.period_metrics(&traj, vout_u).unwrap();
-    assert!(vo_m.mean > 2.0, "expected regulated positive secondary Vout, got {}", vo_m.mean);
+    assert!(
+        vo_m.mean > 2.0,
+        "expected regulated positive secondary Vout, got {}",
+        vo_m.mean
+    );
 
     let stride = plan.traj_len();
     let mut cot = vec![0.0; stride];
@@ -544,7 +577,11 @@ fn flyback_converter_mutual_inductance_vjp() {
         .unwrap();
 
     for k in 0..plan.num_params() {
-        let rel_h = if plan.param_names()[k] == "c_out" { 1e-3 } else { 1e-4 };
+        let rel_h = if plan.param_names()[k] == "c_out" {
+            1e-3
+        } else {
+            1e-4
+        };
         let step = (params[k].abs() * rel_h).max(1e-12);
         let fd = eval_5pt_fd(
             |p| {
@@ -556,7 +593,12 @@ fn flyback_converter_mutual_inductance_vjp() {
             k,
             step,
         );
-        check_fd_parity(&format!("Flyback[{}]", plan.param_names()[k]), grads[k], fd, 5e-6);
+        check_fd_parity(
+            &format!("Flyback[{}]", plan.param_names()[k]),
+            grads[k],
+            fd,
+            5e-6,
+        );
     }
 }
 
@@ -569,7 +611,9 @@ fn large_circuit_gmres_and_50fet_ekv_template() {
     let vdd = net.node("vdd");
     let clk = net.node("clk");
     net.add_vsrc(vdd, GND, 1.8);
-    net.add_vsrc_pulse(clk, GND, 0.0, 1.8, 0.05e-6, 0.03e-6, 0.03e-6, 0.44e-6, period);
+    net.add_vsrc_pulse(
+        clk, GND, 0.0, 1.8, 0.05e-6, 0.03e-6, 0.03e-6, 0.44e-6, period,
+    );
 
     let w_n = net.param("w_n");
     let r_stage = net.param("r_stage");
@@ -592,7 +636,8 @@ fn large_circuit_gmres_and_50fet_ekv_template() {
     for i in 0..n_fets {
         let prev = stage_nodes[i];
         let next = stage_nodes[i + 1];
-        net.add_ekv_mos_values(next, prev, GND, GND, &n_card).unwrap();
+        net.add_ekv_mos_values(next, prev, GND, GND, &n_card)
+            .unwrap();
         net.add_resistor(vdd, next, ElemValue::Sym(r_stage));
         net.add_capacitor(next, GND, 2.5e-12);
     }
@@ -614,7 +659,10 @@ fn large_circuit_gmres_and_50fet_ekv_template() {
 
     assert!(plan.unknowns() > 50);
     assert!(plan.is_matrix_free());
-    assert!(compile_s < 0.5, "50-FET ShootingPssPlan compile took {compile_s:.3}s >= 0.5s");
+    assert!(
+        compile_s < 0.5,
+        "50-FET ShootingPssPlan compile took {compile_s:.3}s >= 0.5s"
+    );
     let (fwd_ops, _chg_ops, _rev_ops) = plan.jit_op_counts();
     assert!(fwd_ops <= u16::MAX as usize, "SSA overflow: {fwd_ops}");
 

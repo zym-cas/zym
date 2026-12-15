@@ -47,10 +47,16 @@ fn build_van_der_pol_tank(
     net.add_resistor(vt, GND, r_tank);
 
     let v0 = net.arena().intern_sym(RegionKind::Base, net.port_symbol(0));
-    let neg_g = net.arena().rat(RegionKind::Base, -(g_neg * 1e6).round() as i64, 1_000_000);
-    let al = net.arena().rat(RegionKind::Base, (alpha3 * 1e6).round() as i64, 1_000_000);
+    let neg_g = net
+        .arena()
+        .rat(RegionKind::Base, -(g_neg * 1e6).round() as i64, 1_000_000);
+    let al = net
+        .arena()
+        .rat(RegionKind::Base, (alpha3 * 1e6).round() as i64, 1_000_000);
     let lin_t = net.arena().mul(RegionKind::Base, &[neg_g, v0]);
-    let v3 = net.arena().pow(RegionKind::Base, v0, net.arena().int(RegionKind::Base, 3));
+    let v3 = net
+        .arena()
+        .pow(RegionKind::Base, v0, net.arena().int(RegionKind::Base, 3));
     let cub_t = net.arena().mul(RegionKind::Base, &[al, v3]);
     let i_neg = net.arena().add(RegionKind::Base, &[lin_t, cub_t]);
     net.add_nonlinear_current(vt, GND, &[(vt, GND)], i_neg);
@@ -73,15 +79,15 @@ fn autonomous_pnoise_exact_analytical_leeson_law() {
     let r_tank = 1.0e3;
     let g_neg = 1.02e-3; // 2% above threshold -> nearly sinusoidal (harmonic distortion < 1e-4)
     let alpha3 = 0.04e-3; // A ~ sqrt(4/3 * 2e-5 / 4e-5) ~ 0.816 V
-    let (net, vt, _l_elem, _ind_br, f0_nom) = build_van_der_pol_tank(l_val, c_val, r_tank, g_neg, alpha3);
+    let (net, vt, _l_elem, _ind_br, f0_nom) =
+        build_van_der_pol_tank(l_val, c_val, r_tank, g_neg, alpha3);
 
     let v_unk = net.net().node_unknown(vt).unwrap();
     let harmonics = 5usize;
     let k = 2 * harmonics + 1;
     let amp0 = ((4.0 / 3.0) * (g_neg - 1.0 / r_tank) / alpha3).sqrt();
 
-    let mut cfg = AutonomousPnoiseConfig::new(f0_nom, harmonics)
-        .with_phase_unknown(v_unk as u32);
+    let mut cfg = AutonomousPnoiseConfig::new(f0_nom, harmonics).with_phase_unknown(v_unk as u32);
     // Clean analytical harmonic initial guess for Van der Pol tank:
     let n_u = net.unknowns();
     let mut x_init = vec![0.0; n_u * k];
@@ -170,10 +176,17 @@ fn autonomous_pnoise_hajimiri_lee_symmetry_and_flicker_upconversion() {
         let m0 = 1.0e-7; // sqrt(S_fl) -> S_fl = m0^2 * (1 + 0.5 * v/amp0)^2
         let v0 = net.arena().intern_sym(RegionKind::Base, net.port_symbol(0));
         let half = net.arena().rat(RegionKind::Base, 1, 2);
-        let inv_a = net.arena().rat(RegionKind::Base, 1_000_000, (amp0 * 1e6).round() as i64);
+        let inv_a = net
+            .arena()
+            .rat(RegionKind::Base, 1_000_000, (amp0 * 1e6).round() as i64);
         let term = net.arena().mul(RegionKind::Base, &[half, v0, inv_a]);
-        let env = net.arena().add(RegionKind::Base, &[net.arena().rat(RegionKind::Base, 1, 1), term]);
-        let env2 = net.arena().pow(RegionKind::Base, env, net.arena().int(RegionKind::Base, 2));
+        let env = net.arena().add(
+            RegionKind::Base,
+            &[net.arena().rat(RegionKind::Base, 1, 1), term],
+        );
+        let env2 = net
+            .arena()
+            .pow(RegionKind::Base, env, net.arena().int(RegionKind::Base, 2));
         let m0_sq = net.arena().rat(RegionKind::Base, 1, 100_000_000_000_000); // 1e-14
         let fl_expr = net.arena().mul(RegionKind::Base, &[m0_sq, env2]);
         let _ = m0;
@@ -186,8 +199,8 @@ fn autonomous_pnoise_hajimiri_lee_symmetry_and_flicker_upconversion() {
         let l_br = if v_unk == 0 { 1 } else { 0 };
         x_init[l_br * k + 2] = amp0 / (w0_nom * l_val);
 
-        let mut cfg = AutonomousPnoiseConfig::new(f0_nom, harmonics)
-            .with_phase_unknown(v_unk as u32);
+        let mut cfg =
+            AutonomousPnoiseConfig::new(f0_nom, harmonics).with_phase_unknown(v_unk as u32);
         cfg.auto.startup = AutoStartup::Guess {
             f0_hz: f0_nom,
             x_init,
@@ -235,7 +248,9 @@ fn autonomous_pnoise_hajimiri_lee_symmetry_and_flicker_upconversion() {
         let kv = net.arena().mul(RegionKind::Base, &[k_rat, v0]);
         let one = net.arena().rat(RegionKind::Base, 1, 1);
         let env = net.arena().add(RegionKind::Base, &[one, kv]);
-        let env2 = net.arena().pow(RegionKind::Base, env, net.arena().int(RegionKind::Base, 2));
+        let env2 = net
+            .arena()
+            .pow(RegionKind::Base, env, net.arena().int(RegionKind::Base, 2));
         let m0_sq = net.arena().rat(RegionKind::Base, 1, 100_000_000_000_000);
         let fl_expr = net.arena().mul(RegionKind::Base, &[m0_sq, env2]);
         net.add_noise_source(vt, GND, &[(vq, GND)], ExprId::ZERO, fl_expr, ef, "quad_fl");
@@ -245,13 +260,19 @@ fn autonomous_pnoise_hajimiri_lee_symmetry_and_flicker_upconversion() {
         let n_u = net.unknowns();
         let mut x_init = vec![0.0; n_u * k];
         x_init[v_unk * k + 1] = amp0;
-        let l_br = if v_unk == 0 { 1 } else if vq_unk == 1 { 2 } else { 1 };
+        let l_br = if v_unk == 0 {
+            1
+        } else if vq_unk == 1 {
+            2
+        } else {
+            1
+        };
         let l_br_actual = (0..n_u).find(|&u| u != v_unk && u != vq_unk).unwrap();
         let _ = l_br;
         x_init[l_br_actual * k + 2] = amp0 / (w0_nom * l_val);
 
-        let mut cfg = AutonomousPnoiseConfig::new(f0_nom, harmonics)
-            .with_phase_unknown(v_unk as u32);
+        let mut cfg =
+            AutonomousPnoiseConfig::new(f0_nom, harmonics).with_phase_unknown(v_unk as u32);
         cfg.auto.startup = AutoStartup::Guess {
             f0_hz: f0_nom,
             x_init,
@@ -457,7 +478,9 @@ fn autonomous_pnoise_ekv_lc_vco_and_exact_5pt_fd_vjp() {
         let r = plan.solve_single(p, &offsets).unwrap();
         let mut l = f_osc_cot * r.summary.hb.f_osc_hz;
         for i in 0..offsets.len() {
-            l += pn_lin_cot[i] * r.pn_linear[i] + dbc_cot[i] * r.dbc_per_hz[i] + fom_cot[i] * r.fom_db[i];
+            l += pn_lin_cot[i] * r.pn_linear[i]
+                + dbc_cot[i] * r.dbc_per_hz[i]
+                + fom_cot[i] * r.fom_db[i];
         }
         l
     };

@@ -1356,7 +1356,8 @@ impl<'a> Parser<'a> {
                     }
                     crate::TwoToneTruncation::Box { h1, h2 }
                 };
-                self.analyses.push(SpiceAnalysis::Hb2 { f1, f2, truncation });
+                self.analyses
+                    .push(SpiceAnalysis::Hb2 { f1, f2, truncation });
                 Ok(())
             }
             ".hbpac" | ".pac" => {
@@ -1364,8 +1365,9 @@ impl<'a> Parser<'a> {
                 if tokens.len() < 2 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
-                        message: ".hbpac needs `f0 nharm [dec|oct|lin n fstart fstop] [src=name] [sb=k]`"
-                            .into(),
+                        message:
+                            ".hbpac needs `f0 nharm [dec|oct|lin n fstart fstop] [src=name] [sb=k]`"
+                                .into(),
                     });
                 }
                 let f0 = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
@@ -1410,24 +1412,40 @@ impl<'a> Parser<'a> {
                                 message: ".hbpac sweep needs `dec|oct|lin n fstart fstop`".into(),
                             });
                         }
-                        n_points = tokens[idx + 1].parse::<usize>().map_err(|_| SpiceError::Syntax {
-                            line: line.number,
-                            message: format!(".hbpac npts '{}' is not an integer", tokens[idx + 1]),
-                        })?;
+                        n_points =
+                            tokens[idx + 1]
+                                .parse::<usize>()
+                                .map_err(|_| SpiceError::Syntax {
+                                    line: line.number,
+                                    message: format!(
+                                        ".hbpac npts '{}' is not an integer",
+                                        tokens[idx + 1]
+                                    ),
+                                })?;
                         f_start = parse_engineering(&tokens[idx + 2]).ok_or_else(|| {
                             SpiceError::ExprParse {
                                 line: line.number,
-                                message: format!(".hbpac fstart '{}' is not numeric", tokens[idx + 2]),
+                                message: format!(
+                                    ".hbpac fstart '{}' is not numeric",
+                                    tokens[idx + 2]
+                                ),
                             }
                         })?;
                         f_stop = parse_engineering(&tokens[idx + 3]).ok_or_else(|| {
                             SpiceError::ExprParse {
                                 line: line.number,
-                                message: format!(".hbpac fstop '{}' is not numeric", tokens[idx + 3]),
+                                message: format!(
+                                    ".hbpac fstop '{}' is not numeric",
+                                    tokens[idx + 3]
+                                ),
                             }
                         })?;
                         idx += 4;
-                    } else if let Some(val) = lower.strip_prefix("src=").and_then(|_| tok.split_once('=')).map(|(_, v)| v) {
+                    } else if let Some(val) = lower
+                        .strip_prefix("src=")
+                        .and_then(|_| tok.split_once('='))
+                        .map(|(_, v)| v)
+                    {
                         input_source = Some(self.sense_element(scope, line.number, val)?);
                         idx += 1;
                     } else if let Some(val) = lower.strip_prefix("sb=") {
@@ -1460,14 +1478,16 @@ impl<'a> Parser<'a> {
                 if tokens.len() < 2 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
-                        message: ".pss needs `f0_hint nharm [phase=node]` or `f0 shooting [steps=N]`"
-                            .into(),
+                        message:
+                            ".pss needs `f0_hint nharm [phase=node]` or `f0 shooting [steps=N]`"
+                                .into(),
                     });
                 }
-                let f0_hint = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
-                    line: line.number,
-                    message: format!(".pss f0 '{}' is not numeric", tokens[0]),
-                })?;
+                let f0_hint =
+                    parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".pss f0 '{}' is not numeric", tokens[0]),
+                    })?;
                 if !f0_hint.is_finite() || f0_hint <= 0.0 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
@@ -1538,14 +1558,18 @@ impl<'a> Parser<'a> {
                         message: ".shooting needs `period [steps=N]`".into(),
                     });
                 }
-                let period = parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
-                    line: line.number,
-                    message: format!(".shooting period '{}' is not numeric", tokens[0]),
-                })?;
+                let period =
+                    parse_engineering(&tokens[0]).ok_or_else(|| SpiceError::ExprParse {
+                        line: line.number,
+                        message: format!(".shooting period '{}' is not numeric", tokens[0]),
+                    })?;
                 if !period.is_finite() || period <= 0.0 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
-                        message: format!(".shooting period '{}' must be finite and positive", tokens[0]),
+                        message: format!(
+                            ".shooting period '{}' must be finite and positive",
+                            tokens[0]
+                        ),
                     });
                 }
                 let mut steps_per_period = None;
@@ -1577,8 +1601,9 @@ impl<'a> Parser<'a> {
                 if tokens.len() < 4 {
                     return Err(SpiceError::Syntax {
                         line: line.number,
-                        message: ".pnoise needs `[v(out[,ref])|auto] dec|oct|lin n fstart fstop ...`"
-                            .into(),
+                        message:
+                            ".pnoise needs `[v(out[,ref])|auto] dec|oct|lin n fstart fstop ...`"
+                                .into(),
                     });
                 }
                 let t0_low = tokens[0].to_ascii_lowercase();
@@ -1603,24 +1628,38 @@ impl<'a> Parser<'a> {
                     other => {
                         return Err(SpiceError::Syntax {
                             line: line.number,
-                            message: format!(".pnoise sweep kind '{other}' must be dec, oct or lin"),
+                            message: format!(
+                                ".pnoise sweep kind '{other}' must be dec, oct or lin"
+                            ),
                         })
                     }
                 };
-                let n_points = tokens[sweep_idx + 1].parse::<usize>().map_err(|_| SpiceError::Syntax {
-                    line: line.number,
-                    message: format!(".pnoise point count '{}' is not an integer", tokens[sweep_idx + 1]),
-                })?;
+                let n_points =
+                    tokens[sweep_idx + 1]
+                        .parse::<usize>()
+                        .map_err(|_| SpiceError::Syntax {
+                            line: line.number,
+                            message: format!(
+                                ".pnoise point count '{}' is not an integer",
+                                tokens[sweep_idx + 1]
+                            ),
+                        })?;
                 let f_start = parse_engineering(&tokens[sweep_idx + 2]).ok_or_else(|| {
                     SpiceError::ExprParse {
                         line: line.number,
-                        message: format!(".pnoise fstart '{}' is not numeric", tokens[sweep_idx + 2]),
+                        message: format!(
+                            ".pnoise fstart '{}' is not numeric",
+                            tokens[sweep_idx + 2]
+                        ),
                     }
                 })?;
                 let f_stop = parse_engineering(&tokens[sweep_idx + 3]).ok_or_else(|| {
                     SpiceError::ExprParse {
                         line: line.number,
-                        message: format!(".pnoise fstop '{}' is not numeric", tokens[sweep_idx + 3]),
+                        message: format!(
+                            ".pnoise fstop '{}' is not numeric",
+                            tokens[sweep_idx + 3]
+                        ),
                     }
                 })?;
                 if !(f_start.is_finite() && f_stop.is_finite() && f_start > 0.0 && f_stop > 0.0) {
@@ -1647,17 +1686,27 @@ impl<'a> Parser<'a> {
                             message: format!(".pnoise insb '{val}' is not an integer"),
                         })?;
                     } else if let Some(val) = lower.strip_prefix("imgsb=") {
-                        image_sideband = Some(val.parse::<isize>().map_err(|_| SpiceError::Syntax {
-                            line: line.number,
-                            message: format!(".pnoise imgsb '{val}' is not an integer"),
-                        })?);
-                    } else if let Some(val) = lower.strip_prefix("src=").and_then(|_| tok.split_once('=')).map(|(_, v)| v) {
+                        image_sideband =
+                            Some(val.parse::<isize>().map_err(|_| SpiceError::Syntax {
+                                line: line.number,
+                                message: format!(".pnoise imgsb '{val}' is not an integer"),
+                            })?);
+                    } else if let Some(val) = lower
+                        .strip_prefix("src=")
+                        .and_then(|_| tok.split_once('='))
+                        .map(|(_, v)| v)
+                    {
                         input_source = Some(self.sense_element(scope, line.number, val)?);
-                    } else if let Some(val) = lower.strip_prefix("rs=").and_then(|_| tok.split_once('=')).map(|(_, v)| v) {
-                        r_source = Some(parse_engineering(val).ok_or_else(|| SpiceError::ExprParse {
-                            line: line.number,
-                            message: format!(".pnoise rs '{val}' is not numeric"),
-                        })?);
+                    } else if let Some(val) = lower
+                        .strip_prefix("rs=")
+                        .and_then(|_| tok.split_once('='))
+                        .map(|(_, v)| v)
+                    {
+                        r_source =
+                            Some(parse_engineering(val).ok_or_else(|| SpiceError::ExprParse {
+                                line: line.number,
+                                message: format!(".pnoise rs '{val}' is not numeric"),
+                            })?);
                     } else {
                         return Err(SpiceError::Syntax {
                             line: line.number,

@@ -1964,7 +1964,9 @@ impl ZymNonlinearNetlist {
     pub fn add_vsrc_expr(&mut self, p: u32, n: u32, expr: JsValue) -> Result<usize> {
         let expr_id = self.expr_arg(&expr, "expr")?;
         let time_sym = self.net.time_symbol();
-        Ok(self.net.add_vsrc_expr(NodeId(p), NodeId(n), expr_id, time_sym))
+        Ok(self
+            .net
+            .add_vsrc_expr(NodeId(p), NodeId(n), expr_id, time_sym))
     }
 
     /// Compiles the Harmonic Balance (periodic steady state) plan for
@@ -2021,8 +2023,7 @@ impl ZymNonlinearNetlist {
             None => Vec::new(),
         };
         let cfg = wasm_two_tone_hb_config(f1, f2, trunc, sources, &options)?;
-        let plan =
-            TwoToneHbPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        let plan = TwoToneHbPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymTwoToneHbPlan { plan })
     }
 
@@ -2034,8 +2035,7 @@ impl ZymNonlinearNetlist {
         options: Option<js_sys::Object>,
     ) -> Result<ZymShootingPssPlan> {
         let cfg = wasm_shooting_pss_config(period, &options)?;
-        let plan =
-            ShootingPssPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
+        let plan = ShootingPssPlan::compile(&self.net, &cfg).map_err(|e| invalid(e.to_string()))?;
         Ok(ZymShootingPssPlan { plan })
     }
 
@@ -3181,10 +3181,10 @@ fn parse_wasm_two_tone_sources(
                 "each toneSources entry must be [sourceIdx, k1, k2, cosAmp, sinAmp?]",
             ));
         }
-        let source_idx = item
-            .get(0)
-            .as_f64()
-            .ok_or_else(|| invalid("tone sourceIdx must be numeric"))? as usize;
+        let source_idx =
+            item.get(0)
+                .as_f64()
+                .ok_or_else(|| invalid("tone sourceIdx must be numeric"))? as usize;
         let k1 = item
             .get(1)
             .as_f64()
@@ -4066,8 +4066,16 @@ impl ZymAutonomousHbPlan {
         js_set_prop(&obj, "fOscHz", &JsValue::from_f64(res.f_osc_hz))?;
         js_set_prop(&obj, "omega0", &JsValue::from_f64(res.omega0))?;
         js_set_prop(&obj, "spectrum", &f64_array(&res.spectrum).into())?;
-        js_set_prop(&obj, "phaseUnknown", &JsValue::from_f64(res.phase_unknown as f64))?;
-        js_set_prop(&obj, "iterations", &JsValue::from_f64(res.iterations as f64))?;
+        js_set_prop(
+            &obj,
+            "phaseUnknown",
+            &JsValue::from_f64(res.phase_unknown as f64),
+        )?;
+        js_set_prop(
+            &obj,
+            "iterations",
+            &JsValue::from_f64(res.iterations as f64),
+        )?;
         js_set_prop(&obj, "residualInf", &JsValue::from_f64(res.residual_inf))?;
         js_set_prop(&obj, "converged", &JsValue::from_bool(res.converged))?;
         Ok(obj.into())
@@ -4086,7 +4094,11 @@ impl ZymAutonomousHbPlan {
         js_set_prop(&obj, "omega0", &JsValue::from_f64(s.omega0))?;
         js_set_prop(&obj, "spectrum", &f64_array(&spectrum).into())?;
         js_set_prop(&obj, "grads", &f64_array(&grads).into())?;
-        js_set_prop(&obj, "phaseUnknown", &JsValue::from_f64(s.phase_unknown as f64))?;
+        js_set_prop(
+            &obj,
+            "phaseUnknown",
+            &JsValue::from_f64(s.phase_unknown as f64),
+        )?;
         js_set_prop(&obj, "iterations", &JsValue::from_f64(s.iterations as f64))?;
         js_set_prop(&obj, "residualInf", &JsValue::from_f64(s.residual_inf))?;
         js_set_prop(&obj, "converged", &JsValue::from_bool(s.converged))?;
@@ -4267,17 +4279,41 @@ impl ZymAutonomousPnoisePlan {
         let obj = js_sys::Object::new();
         js_set_prop(&obj, "fOscHz", &JsValue::from_f64(res.summary.hb.f_osc_hz))?;
         js_set_prop(&obj, "omega0", &JsValue::from_f64(res.summary.hb.omega0))?;
-        js_set_prop(&obj, "converged", &JsValue::from_bool(res.summary.hb.converged))?;
+        js_set_prop(
+            &obj,
+            "converged",
+            &JsValue::from_bool(res.summary.hb.converged),
+        )?;
         js_set_prop(&obj, "ppvNormC", &JsValue::from_f64(res.summary.ppv_norm_c))?;
-        js_set_prop(&obj, "fCorner1f3Hz", &JsValue::from_f64(res.summary.f_corner_1f3_hz))?;
+        js_set_prop(
+            &obj,
+            "fCorner1f3Hz",
+            &JsValue::from_f64(res.summary.f_corner_1f3_hz),
+        )?;
         js_set_prop(&obj, "pDcW", &JsValue::from_f64(res.summary.p_dc_w))?;
-        js_set_prop(&obj, "ppvNullResidual", &JsValue::from_f64(res.summary.ppv_null_residual))?;
-        js_set_prop(&obj, "biorthoError", &JsValue::from_f64(res.summary.biortho_error))?;
+        js_set_prop(
+            &obj,
+            "ppvNullResidual",
+            &JsValue::from_f64(res.summary.ppv_null_residual),
+        )?;
+        js_set_prop(
+            &obj,
+            "biorthoError",
+            &JsValue::from_f64(res.summary.biortho_error),
+        )?;
         js_set_prop(&obj, "spectrum", &f64_array(&res.spectrum).into())?;
         js_set_prop(&obj, "pnLinear", &f64_array(&res.pn_linear).into())?;
         js_set_prop(&obj, "dbcPerHz", &f64_array(&res.dbc_per_hz).into())?;
-        js_set_prop(&obj, "whiteDbcPerHz", &f64_array(&res.white_dbc_per_hz).into())?;
-        js_set_prop(&obj, "flickerDbcPerHz", &f64_array(&res.flicker_dbc_per_hz).into())?;
+        js_set_prop(
+            &obj,
+            "whiteDbcPerHz",
+            &f64_array(&res.white_dbc_per_hz).into(),
+        )?;
+        js_set_prop(
+            &obj,
+            "flickerDbcPerHz",
+            &f64_array(&res.flicker_dbc_per_hz).into(),
+        )?;
         js_set_prop(&obj, "fomDb", &f64_array(&res.fom_db).into())?;
         js_set_prop(&obj, "devicePn", &f64_array(&res.device_pn).into())?;
         Ok(obj.into())
@@ -4534,7 +4570,8 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(*n_points as f64));
                     entry.push(&JsValue::from_f64(*f_start));
                     entry.push(&JsValue::from_f64(*f_stop));
-                    entry.push(&input_source.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
+                    entry
+                        .push(&input_source.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
                     entry.push(&JsValue::from_f64(*input_sideband as f64));
                 }
                 SpiceAnalysis::Pss {
@@ -4545,7 +4582,8 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_str("pss"));
                     entry.push(&JsValue::from_f64(*f0_hint));
                     entry.push(&JsValue::from_f64(*harmonics as f64));
-                    entry.push(&phase_node.map_or(JsValue::NULL, |n| JsValue::from_f64(n.0 as f64)));
+                    entry
+                        .push(&phase_node.map_or(JsValue::NULL, |n| JsValue::from_f64(n.0 as f64)));
                 }
                 SpiceAnalysis::ShootingPss {
                     period,
@@ -4554,8 +4592,7 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_str("shooting_pss"));
                     entry.push(&JsValue::from_f64(*period));
                     entry.push(
-                        &steps_per_period
-                            .map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)),
+                        &steps_per_period.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)),
                     );
                 }
                 SpiceAnalysis::Pnoise {
@@ -4582,9 +4619,12 @@ impl ZymSpiceCircuit {
                     entry.push(&JsValue::from_f64(out_p.0 as f64));
                     entry.push(&JsValue::from_f64(out_n.0 as f64));
                     entry.push(&JsValue::from_f64(*output_sideband as f64));
-                    entry.push(&input_source.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
+                    entry
+                        .push(&input_source.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
                     entry.push(&JsValue::from_f64(*input_sideband as f64));
-                    entry.push(&image_sideband.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)));
+                    entry.push(
+                        &image_sideband.map_or(JsValue::NULL, |s| JsValue::from_f64(s as f64)),
+                    );
                     entry.push(&r_source.map_or(JsValue::NULL, JsValue::from_f64));
                     entry.push(&JsValue::from_str(kind));
                     entry.push(&JsValue::from_f64(*n_points as f64));
@@ -4933,7 +4973,9 @@ impl ZymSpiceCircuit {
         })?;
         let hb_def = self.analyses.iter().find_map(|a| match a {
             zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
-            zym_circuit::spice::SpiceAnalysis::HbPac { f0, harmonics, .. } => Some((*f0, *harmonics)),
+            zym_circuit::spice::SpiceAnalysis::HbPac { f0, harmonics, .. } => {
+                Some((*f0, *harmonics))
+            }
             _ => None,
         });
         let (f0_val, harm_val) = match (f0, harmonics, hb_def) {
@@ -4941,7 +4983,11 @@ impl ZymSpiceCircuit {
             (None, None, Some(d)) => d,
             (Some(f), None, Some(d)) => (f, d.1),
             (None, Some(h), Some(d)) => (d.0, h),
-            _ => return Err(invalid("compileHbPnoisePlan needs f0 and harmonics or `.hb`/`.hbpac`")),
+            _ => {
+                return Err(invalid(
+                    "compileHbPnoisePlan needs f0 and harmonics or `.hb`/`.hbpac`",
+                ))
+            }
         };
         let pn_def = self.analyses.iter().find_map(|a| match a {
             zym_circuit::spice::SpiceAnalysis::Pnoise {
@@ -4953,7 +4999,15 @@ impl ZymSpiceCircuit {
                 image_sideband,
                 r_source,
                 ..
-            } => Some((*out_p, *out_n, *output_sideband, *input_source, *input_sideband, *image_sideband, *r_source)),
+            } => Some((
+                *out_p,
+                *out_n,
+                *output_sideband,
+                *input_source,
+                *input_sideband,
+                *image_sideband,
+                *r_source,
+            )),
             _ => None,
         });
         let (op_def, on_def, osb_def, isrc_def, isb_def, imgsb_def, rs_def) = match pn_def {
@@ -5007,17 +5061,16 @@ impl ZymSpiceCircuit {
             }
             _ => None,
         });
-        let (f0_val, harm_val, pu_def) = match (f0_hint, harmonics, deck) {
-            (Some(f), Some(h), _) => (f, h, None),
-            (None, None, Some(d)) => d,
-            (Some(f), None, Some(d)) => (f, d.1, d.2),
-            (None, Some(h), Some(d)) => (d.0, h, d.2),
-            _ => {
-                return Err(invalid(
+        let (f0_val, harm_val, pu_def) =
+            match (f0_hint, harmonics, deck) {
+                (Some(f), Some(h), _) => (f, h, None),
+                (None, None, Some(d)) => d,
+                (Some(f), None, Some(d)) => (f, d.1, d.2),
+                (None, Some(h), Some(d)) => (d.0, h, d.2),
+                _ => return Err(invalid(
                     "compileAutonomousPnoisePlan needs f0Hint and harmonics or a `.pss` directive",
-                ))
-            }
-        };
+                )),
+            };
         let mut auto_cfg = AutonomousHbConfig::new(f0_val, harm_val);
         auto_cfg.phase_unknown = phase_unknown.or(pu_def);
         auto_cfg.startup = AutoStartup::TransientFft {

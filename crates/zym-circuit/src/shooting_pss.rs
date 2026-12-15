@@ -25,16 +25,16 @@ use zym_core::{ExprId, SimdMode, SymbolId};
 use zym_linalg::{compile_with_ordering, markowitz_order};
 
 use crate::ac_simd::AlignedBuf;
+use crate::adjoint::ParamDeriv;
 use crate::dc_nonlinear::{
     compile_linear_stamps, elem_lin_value, DcSolveConfig, LinValue, LinearStamp, NonlinearDcPlan,
     NonlinearNetlist, ReactiveStamps, RhsStamp, RhsValue,
 };
-use crate::adjoint::ParamDeriv;
 use crate::dc_simd::RealKernel;
 use crate::hb::{
-    givens, hb_kernel, output_rows, param_deriv_factor, param_derivs, port_voltage,
-    register_param, resolve_lin, unknown_of, CurPartial, HbInput, HbMutual, HbProgram, LuTables,
-    NlPort, NlSpec, QPartial, SendPtr, StaticSource, HB_TPL_FWD,
+    givens, hb_kernel, output_rows, param_deriv_factor, param_derivs, port_voltage, register_param,
+    resolve_lin, unknown_of, CurPartial, HbInput, HbMutual, HbProgram, LuTables, NlPort, NlSpec,
+    QPartial, SendPtr, StaticSource, HB_TPL_FWD,
 };
 use crate::netlist::{Element, NodeId, GND};
 use crate::transient::{TransientMethod, Waveform};
@@ -607,12 +607,7 @@ fn dense_lu_solve_transpose_into(
 
 /// Zero-allocation Householder Hessenberg + Francis double-shift real QR eigenvalue computation
 /// on small row-major `h` (`m x m`, overwritten in place). Writes complex eigenvalues into `eigs_out`.
-fn dense_real_eigenvalues(
-    m: usize,
-    h: &mut [f64],
-    hv: &mut [f64],
-    eigs_out: &mut Vec<(f64, f64)>,
-) {
+fn dense_real_eigenvalues(m: usize, h: &mut [f64], hv: &mut [f64], eigs_out: &mut Vec<(f64, f64)>) {
     eigs_out.clear();
     if m == 0 {
         return;
@@ -755,8 +750,7 @@ fn dense_real_eigenvalues(
         // Compute Wilkinson double shift from bottom-right 2x2
         let (s, t) = if iter % 15 == 10 {
             shift_ex += h[(n_cur - 1) * m + (n_cur - 1)].abs();
-            let a = h[(n_cur - 1) * m + (n_cur - 2)].abs()
-                + h[(n_cur - 2) * m + (n_cur - 3)].abs();
+            let a = h[(n_cur - 1) * m + (n_cur - 2)].abs() + h[(n_cur - 2) * m + (n_cur - 3)].abs();
             let _ = shift_ex;
             (1.5 * a, a * a)
         } else {
@@ -1078,7 +1072,10 @@ impl std::fmt::Debug for ShootingPssPlan {
     }
 }
 
-fn waveform_rows(netlist: &NonlinearNetlist, element_index: usize) -> Result<Vec<(u32, f64)>, CircuitError> {
+fn waveform_rows(
+    netlist: &NonlinearNetlist,
+    element_index: usize,
+) -> Result<Vec<(u32, f64)>, CircuitError> {
     let elements = netlist.net().elements();
     let Some(elem) = elements.get(element_index) else {
         return Err(CircuitError::Shape(format!(
@@ -1130,11 +1127,12 @@ impl ShootingPssPlan {
             || !(config.gmres_tol > 0.0)
             || !(config.gmin >= 0.0)
         {
-            return Err(CircuitError::Shape("shooting PSS tolerances are invalid".into()));
+            return Err(CircuitError::Shape(
+                "shooting PSS tolerances are invalid".into(),
+            ));
         }
 
-        let (breakpoints, time_grid, quad_weights, steps) =
-            build_breakpoint_grid(netlist, config)?;
+        let (breakpoints, time_grid, quad_weights, steps) = build_breakpoint_grid(netlist, config)?;
         let n_steps = steps.len();
         let m_pts = time_grid.len();
         let n_nodes = netlist.nodes() as usize - 1;
@@ -1199,21 +1197,22 @@ impl ShootingPssPlan {
         let mut has_q = vec![false; n];
         let mut is_dyn_col = vec![false; n];
 
-        let mut push_lin = |row: u32, col: u32, value: LinValue, sign: f64, is_reactive: bool| -> u32 {
-            let index = lin_values.len() as u32;
-            raw_lin.push(RawLin {
-                row,
-                col,
-                coeff_idx: index,
-                reactive: is_reactive,
-            });
-            lin_values.push((value, sign));
-            if is_reactive && (row as usize) < n && (col as usize) < n {
-                has_q[row as usize] = true;
-                is_dyn_col[col as usize] = true;
-            }
-            index
-        };
+        let mut push_lin =
+            |row: u32, col: u32, value: LinValue, sign: f64, is_reactive: bool| -> u32 {
+                let index = lin_values.len() as u32;
+                raw_lin.push(RawLin {
+                    row,
+                    col,
+                    coeff_idx: index,
+                    reactive: is_reactive,
+                });
+                lin_values.push((value, sign));
+                if is_reactive && (row as usize) < n && (col as usize) < n {
+                    has_q[row as usize] = true;
+                    is_dyn_col[col as usize] = true;
+                }
+                index
+            };
 
         for stamp in &linear {
             push_lin(stamp.row, stamp.col, stamp.value, stamp.sign, false);
@@ -1261,7 +1260,13 @@ impl ShootingPssPlan {
         }
         if config.gmin > 0.0 {
             for u in 0..n_nodes {
-                push_lin(u as u32, u as u32, LinValue::Static(config.gmin), 1.0, false);
+                push_lin(
+                    u as u32,
+                    u as u32,
+                    LinValue::Static(config.gmin),
+                    1.0,
+                    false,
+                );
             }
         }
 
@@ -1366,8 +1371,7 @@ impl ShootingPssPlan {
         let mut outputs: Vec<ExprId> = Vec::new();
         let mut nl_specs: Vec<NlSpec> = Vec::new();
         let mut deriv_out_idxs: Vec<u32> = Vec::new();
-        let mut block_map: HashMap<(u32, u32), (Vec<(u32, f64)>, Vec<(u32, f64)>)> =
-            HashMap::new();
+        let mut block_map: HashMap<(u32, u32), (Vec<(u32, f64)>, Vec<(u32, f64)>)> = HashMap::new();
 
         for (si, &(source, ports, out_p, out_n, is_reactive)) in raw_sources.iter().enumerate() {
             let templated_this = if !is_reactive {
@@ -1552,7 +1556,12 @@ impl ShootingPssPlan {
         let wave_partial_prog = if wave_part_exprs.is_empty() {
             HbProgram::empty()
         } else {
-            HbProgram::compile(arena, &wave_part_exprs, &wave_in_syms, "shooting wave partial")?
+            HbProgram::compile(
+                arena,
+                &wave_part_exprs,
+                &wave_in_syms,
+                "shooting wave partial",
+            )?
         };
 
         // -- compile nonlinear + charge + partial programmes ----------------
@@ -1611,11 +1620,7 @@ impl ShootingPssPlan {
 
         let templated_partials = if skip_inline.iter().any(|&b| b) || skip_charge.iter().any(|&b| b)
         {
-            crate::device_template::build_templated_hb_partials(
-                netlist,
-                &skip_inline,
-                &skip_charge,
-            )
+            crate::device_template::build_templated_hb_partials(netlist, &skip_inline, &skip_charge)
         } else {
             None
         };
@@ -1711,9 +1716,7 @@ impl ShootingPssPlan {
                     })
             })
             .collect();
-        let gmin_diag_slots: Vec<u32> = (0..n_nodes)
-            .map(|u| slot_of[&(u, u)] as u32)
-            .collect();
+        let gmin_diag_slots: Vec<u32> = (0..n_nodes).map(|u| slot_of[&(u, u)] as u32).collect();
 
         // Record merged sparse nonzero entries `(r, c, slot)` for C_m and G_m
         let mut c_entry_set: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
@@ -1969,20 +1972,25 @@ impl ShootingPssPlan {
         wk.params_pad.ensure(self.n_params.max(1) * w);
 
         wk.var_ptrs.resize(self.inputs.len(), std::ptr::null());
-        wk.dev_out_ptrs.resize(self.nl_prog.n_outs(), std::ptr::null_mut());
-        wk.q_out_ptrs.resize(self.nl_charge_prog.n_outs(), std::ptr::null_mut());
+        wk.dev_out_ptrs
+            .resize(self.nl_prog.n_outs(), std::ptr::null_mut());
+        wk.q_out_ptrs
+            .resize(self.nl_charge_prog.n_outs(), std::ptr::null_mut());
 
         // Waveforms
         let w_in = self.wave_in_symbols_len.max(1);
         zero_fill(&mut wk.wave_vars, w_in);
         zero_fill(&mut wk.wave_outs, self.wave_prog.n_outs().max(1));
-        wk.wave_var_ptrs.resize(self.wave_in_symbols_len, std::ptr::null());
-        wk.wave_out_ptrs.resize(self.wave_prog.n_outs(), std::ptr::null_mut());
+        wk.wave_var_ptrs
+            .resize(self.wave_in_symbols_len, std::ptr::null());
+        wk.wave_out_ptrs
+            .resize(self.wave_prog.n_outs(), std::ptr::null_mut());
         zero_fill(&mut wk.wave_b_table, traj);
         wk.wave_pt_vars.ensure(w_in * max_vw);
         wk.wave_pt_outs
             .ensure(self.wave_partial_prog.n_outs().max(1) * max_vw);
-        wk.wave_pt_var_ptrs.resize(self.wave_in_symbols_len, std::ptr::null());
+        wk.wave_pt_var_ptrs
+            .resize(self.wave_in_symbols_len, std::ptr::null());
         wk.wave_pt_out_ptrs
             .resize(self.wave_partial_prog.n_outs(), std::ptr::null_mut());
 
@@ -2006,7 +2014,8 @@ impl ShootingPssPlan {
         wk.pt_vars.ensure(self.inputs.len().max(1) * max_vw);
         wk.pt_outs.ensure(self.pt_prog.n_outs().max(1) * max_vw);
         wk.pt_var_ptrs.resize(self.inputs.len(), std::ptr::null());
-        wk.pt_out_ptrs.resize(self.pt_prog.n_outs(), std::ptr::null_mut());
+        wk.pt_out_ptrs
+            .resize(self.pt_prog.n_outs(), std::ptr::null_mut());
 
         zero_fill(&mut wk.grad_open, self.n_params.max(1));
         zero_fill(&mut wk.grad_total, self.n_params.max(1));
@@ -2093,12 +2102,9 @@ impl ShootingPssPlan {
             }
             for (step_idx, &t) in self.time_grid.iter().enumerate() {
                 wk.wave_vars[0] = t;
-                let _ = self.wave_prog.run(
-                    RealKernel::Scalar,
-                    &wk.wave_var_ptrs,
-                    &wk.wave_out_ptrs,
-                    1,
-                );
+                let _ =
+                    self.wave_prog
+                        .run(RealKernel::Scalar, &wk.wave_var_ptrs, &wk.wave_out_ptrs, 1);
                 for ew in &self.expr_waves {
                     let v = wk.wave_outs[ew.out_idx as usize];
                     for &(row, sign) in &ew.rows {
@@ -2190,7 +2196,8 @@ impl ShootingPssPlan {
                     dev_out_ptrs[k] = unsafe { tout_buf.as_mut_ptr().add(k) };
                 }
                 let _ = jit_outs;
-                self.nl_prog.run(RealKernel::Scalar, var_ptrs, dev_out_ptrs, 1)?;
+                self.nl_prog
+                    .run(RealKernel::Scalar, var_ptrs, dev_out_ptrs, 1)?;
             }
             if self.nl_charge_prog.n_outs() > 0 {
                 let off = self.nl_charge_offset;
@@ -2241,7 +2248,11 @@ impl ShootingPssPlan {
             // Scatter i_nl / q_nl into g_out / q_out and dI/dx / dQ/dx into g_vals_out / c_vals_out
             for spec in &self.nl_specs {
                 let val = tout_buf[spec.value_out as usize];
-                let dst = if spec.reactive { &mut *q_out } else { &mut *g_out };
+                let dst = if spec.reactive {
+                    &mut *q_out
+                } else {
+                    &mut *g_out
+                };
                 for &(row, sign) in &spec.rows {
                     if (row as usize) < n {
                         dst[row as usize] += sign * val;
@@ -2592,7 +2603,7 @@ impl ShootingPssPlan {
                     }
                     alpha *= 0.5;
                 }
-                    if !accepted {
+                if !accepted {
                     return Ok(false);
                 }
                 if converged {
@@ -2651,14 +2662,32 @@ impl ShootingPssPlan {
             let st = self.steps[m - 1];
             wk.tan_rhs[..n].fill(0.0);
             let c_prev = &wk.step_c_vals[(m - 1) * s..m * s];
-            Self::spmv_add(&self.c_entries, c_prev, -st.a1, &wk.tan_dx_prev[..n], &mut wk.tan_rhs[..n]);
+            Self::spmv_add(
+                &self.c_entries,
+                c_prev,
+                -st.a1,
+                &wk.tan_dx_prev[..n],
+                &mut wk.tan_rhs[..n],
+            );
             if st.a2 != 0.0 && m >= 2 {
                 let c_prev2 = &wk.step_c_vals[(m - 2) * s..(m - 1) * s];
-                Self::spmv_add(&self.c_entries, c_prev2, -st.a2, &wk.tan_dx_prev2[..n], &mut wk.tan_rhs[..n]);
+                Self::spmv_add(
+                    &self.c_entries,
+                    c_prev2,
+                    -st.a2,
+                    &wk.tan_dx_prev2[..n],
+                    &mut wk.tan_rhs[..n],
+                );
             }
             if st.kind == StepKind::Trap {
                 let g_prev = &wk.step_g_vals[(m - 1) * s..m * s];
-                Self::spmv_add(&self.g_entries, g_prev, -1.0, &wk.tan_dx_prev[..n], &mut wk.tan_rhs[..n]);
+                Self::spmv_add(
+                    &self.g_entries,
+                    g_prev,
+                    -1.0,
+                    &wk.tan_dx_prev[..n],
+                    &mut wk.tan_rhs[..n],
+                );
             }
             // Enforce row mask `D`: non-dynamic rows (`!has_q[i]`) have zero dependence on previous steps!
             for i in 0..n {
@@ -2950,7 +2979,9 @@ impl ShootingPssPlan {
             wk.res_per[i] = r;
             res_inf = res_inf.max(r.abs());
             res_norm2 += r * r;
-            max_abs_x = max_abs_x.max(wk.x0_cur[i].abs()).max(wk.x_traj[end_off + i].abs());
+            max_abs_x = max_abs_x
+                .max(wk.x0_cur[i].abs())
+                .max(wk.x_traj[end_off + i].abs());
         }
 
         if res_inf <= self.cfg.abs_tol_v + self.cfg.rel_tol_v * max_abs_x {
@@ -2983,7 +3014,8 @@ impl ShootingPssPlan {
                 ResolvedShootingSolver::Gmres => {
                     let rhs_buf = std::mem::take(&mut wk.res_per);
                     let mut dx_buf = std::mem::take(&mut wk.dx0);
-                    let (g_ok, g_its) = self.gmres_solve(&rhs_buf[..n], &mut dx_buf[..n], false, wk);
+                    let (g_ok, g_its) =
+                        self.gmres_solve(&rhs_buf[..n], &mut dx_buf[..n], false, wk);
                     wk.res_per = rhs_buf;
                     wk.dx0 = dx_buf;
                     gmres_iters += g_its;
@@ -3047,7 +3079,9 @@ impl ShootingPssPlan {
                     wk.res_cand[i] = r;
                     cand_inf = cand_inf.max(r.abs());
                     cand_norm2 += r * r;
-                    cand_x = cand_x.max(wk.x0_cand[i].abs()).max(wk.x_traj[end_off + i].abs());
+                    cand_x = cand_x
+                        .max(wk.x0_cand[i].abs())
+                        .max(wk.x_traj[end_off + i].abs());
                 }
                 let tol_here = self.cfg.abs_tol_v + self.cfg.rel_tol_v * cand_x;
                 let _ = max_abs_x;
@@ -3058,7 +3092,9 @@ impl ShootingPssPlan {
                     res_inf = cand_inf;
                     let _ = cand_x;
                     step_accepted = true;
-                    if res_inf <= tol_here && (alpha * max_dx_all <= tol_here || res_inf <= self.cfg.abs_tol_v) {
+                    if res_inf <= tol_here
+                        && (alpha * max_dx_all <= tol_here || res_inf <= self.cfg.abs_tol_v)
+                    {
                         converged = true;
                     }
                     break;
@@ -3085,7 +3121,9 @@ impl ShootingPssPlan {
                         wk.res_cand[i] = r;
                         cand_inf = cand_inf.max(r.abs());
                         cand_norm2 += r * r;
-                        cand_x = cand_x.max(wk.x0_cand[i].abs()).max(wk.x_traj[end_off + i].abs());
+                        cand_x = cand_x
+                            .max(wk.x0_cand[i].abs())
+                            .max(wk.x_traj[end_off + i].abs());
                     }
                     if all_fin && cand_norm2.is_finite() {
                         let tol_here = self.cfg.abs_tol_v + self.cfg.rel_tol_v * cand_x;
@@ -3109,18 +3147,17 @@ impl ShootingPssPlan {
         }
 
         // Cache converged state & factorized Monodromy + Floquet spectral radius if DirectMonodromy!
-        let floquet_spectral_radius = if converged
-            && self.solver == ResolvedShootingSolver::DirectMonodromy
-        {
-            if self.assemble_and_factor_monodromy(wk) {
-                Some(self.compute_floquet_spectral_radius_cached(wk))
+        let floquet_spectral_radius =
+            if converged && self.solver == ResolvedShootingSolver::DirectMonodromy {
+                if self.assemble_and_factor_monodromy(wk) {
+                    Some(self.compute_floquet_spectral_radius_cached(wk))
+                } else {
+                    None
+                }
             } else {
+                wk.cached_has_mono_lu = false;
                 None
-            }
-        } else {
-            wk.cached_has_mono_lu = false;
-            None
-        };
+            };
 
         if converged {
             wk.cached_plan_id = self.plan_id;
@@ -3163,7 +3200,8 @@ impl ShootingPssPlan {
             if !self.integrate_period(params, true, wk)? {
                 wk.cached_valid = false;
                 return Err(CircuitError::Shape(
-                    "shooting PSS forward integration failed while populating VJP/tangent cache".into(),
+                    "shooting PSS forward integration failed while populating VJP/tangent cache"
+                        .into(),
                 ));
             }
             wk.cached_plan_id = self.plan_id;
@@ -3202,7 +3240,8 @@ impl ShootingPssPlan {
         for m in (1..=m_steps).rev() {
             let st_m = self.steps[m - 1];
             for i in 0..n {
-                wk.rev_rhs[i] = d_loss_traj[m * n + i] + if m == m_steps { term_seed[i] } else { 0.0 };
+                wk.rev_rhs[i] =
+                    d_loss_traj[m * n + i] + if m == m_steps { term_seed[i] } else { 0.0 };
             }
             if m < m_steps {
                 let st_p1 = self.steps[m]; // step `m + 1`
@@ -3217,7 +3256,11 @@ impl ShootingPssPlan {
                 );
                 if st_p1.kind == StepKind::Trap {
                     for i in 0..n {
-                        wk.rev_mask_lam[i] = if self.has_q[i] { wk.rev_lam_next[i] } else { 0.0 };
+                        wk.rev_mask_lam[i] = if self.has_q[i] {
+                            wk.rev_lam_next[i]
+                        } else {
+                            0.0
+                        };
                     }
                     let g_m = &wk.step_g_vals[m * s..(m + 1) * s];
                     Self::spmv_transpose_add(
@@ -3297,7 +3340,11 @@ impl ShootingPssPlan {
         );
         if st_1.kind == StepKind::Trap {
             for i in 0..n {
-                wk.rev_mask_lam[i] = if self.has_q[i] { wk.rev_lam_next[i] } else { 0.0 };
+                wk.rev_mask_lam[i] = if self.has_q[i] {
+                    wk.rev_lam_next[i]
+                } else {
+                    0.0
+                };
             }
             Self::spmv_transpose_add(
                 &self.g_entries,
@@ -3440,7 +3487,11 @@ impl ShootingPssPlan {
                 for l in 0..take {
                     vars[l] = self.time_grid[q + l];
                 }
-                let k_eval = if take == vw { self.jit_kernel } else { RealKernel::Scalar };
+                let k_eval = if take == vw {
+                    self.jit_kernel
+                } else {
+                    RealKernel::Scalar
+                };
                 let run_w = if k_eval == RealKernel::Scalar { 1 } else { vw };
                 if k_eval == RealKernel::Scalar {
                     for l in 0..take {
@@ -3596,8 +3647,12 @@ impl ShootingPssPlan {
                                 vars[i] = vt[r as usize * m_pts + step];
                             }
                         }
-                        self.pt_prog
-                            .run(RealKernel::Scalar, &wk.pt_var_ptrs, &wk.pt_out_ptrs, 1)?;
+                        self.pt_prog.run(
+                            RealKernel::Scalar,
+                            &wk.pt_var_ptrs,
+                            &wk.pt_out_ptrs,
+                            1,
+                        )?;
                         for cp in &self.cur_partials {
                             grad_out[cp.param as usize] -=
                                 w_nl[cp.spec as usize * m_pts + step] * outs[cp.out_idx as usize];
@@ -3623,8 +3678,12 @@ impl ShootingPssPlan {
                                 vars[i] = vt[r as usize * m_pts + step];
                             }
                         }
-                        self.pt_prog
-                            .run(RealKernel::Scalar, &wk.pt_var_ptrs, &wk.pt_out_ptrs, 1)?;
+                        self.pt_prog.run(
+                            RealKernel::Scalar,
+                            &wk.pt_var_ptrs,
+                            &wk.pt_out_ptrs,
+                            1,
+                        )?;
                         for cp in &self.cur_partials {
                             grad_out[cp.param as usize] -=
                                 w_nl[cp.spec as usize * m_pts + step] * outs[cp.out_idx as usize];
@@ -3799,7 +3858,10 @@ impl ShootingPssPlan {
     }
 
     /// Allocating single-corner solve returning `(trajectory, result)`.
-    pub fn solve_single(&self, params: &[f64]) -> Result<(Vec<f64>, ShootingPssResult), CircuitError> {
+    pub fn solve_single(
+        &self,
+        params: &[f64],
+    ) -> Result<(Vec<f64>, ShootingPssResult), CircuitError> {
         let mut out = vec![0.0; self.m_pts * self.n];
         let res = self.solve_single_into(params, &mut out)?;
         Ok((out, res))
@@ -3842,11 +3904,14 @@ impl ShootingPssPlan {
         let iter_count = AtomicUsize::new(0);
         let max_res_bits = AtomicU64::new(0);
         let out_ptr = SendPtr(out_trajs.as_mut_ptr());
-        let parallel = n_corners > 1 && zym_core::configured_num_threads() > 1 && !cfg!(target_arch = "wasm32");
+        let parallel = n_corners > 1
+            && zym_core::configured_num_threads() > 1
+            && !cfg!(target_arch = "wasm32");
 
         let run_one = |c: usize| -> Result<(), CircuitError> {
             let p_slice = &corners[c * self.n_params..(c + 1) * self.n_params];
-            let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.offset(c * stride).0, stride) };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.offset(c * stride).0, stride) };
             let r = self.solve_single_into(p_slice, dst)?;
             iter_count.fetch_add(r.shooting_iters, Ordering::Relaxed);
             if r.residual_inf.is_finite() {
@@ -3941,8 +4006,7 @@ impl ShootingPssPlan {
                     // Fallback to full cold + pre-shoot initialization if warm guess strayed
                     res = self.shoot_corner_worker(p_slice, true, wk)?;
                 }
-                out_trajs[c * stride..(c + 1) * stride]
-                    .copy_from_slice(&wk.x_traj[..stride]);
+                out_trajs[c * stride..(c + 1) * stride].copy_from_slice(&wk.x_traj[..stride]);
                 total_shooting_iters += res.shooting_iters;
                 if res.residual_inf.is_finite() {
                     max_residual_inf = max_residual_inf.max(res.residual_inf);
@@ -3981,7 +4045,9 @@ impl ShootingPssPlan {
             || out_trajs.len() < n_corners * stride
             || out_param_grads.len() < n_corners * self.n_params
         {
-            return Err(CircuitError::Shape("shooting VJP buffer length mismatch".into()));
+            return Err(CircuitError::Shape(
+                "shooting VJP buffer length mismatch".into(),
+            ));
         }
         if n_corners == 0 {
             return Ok(ShootingBatchResult {
@@ -3999,7 +4065,9 @@ impl ShootingPssPlan {
         let max_res_bits = AtomicU64::new(0);
         let out_ptr = SendPtr(out_trajs.as_mut_ptr());
         let grad_ptr = SendPtr(out_param_grads.as_mut_ptr());
-        let parallel = n_corners > 1 && zym_core::configured_num_threads() > 1 && !cfg!(target_arch = "wasm32");
+        let parallel = n_corners > 1
+            && zym_core::configured_num_threads() > 1
+            && !cfg!(target_arch = "wasm32");
 
         let run_one = |c: usize| -> Result<(), CircuitError> {
             let p_slice = &corners[c * self.n_params..(c + 1) * self.n_params];
@@ -4075,10 +4143,14 @@ impl ShootingPssPlan {
             || d_loss_traj.len() < n_corners * stride
             || out_param_grads.len() < n_corners * self.n_params
         {
-            return Err(CircuitError::Shape("shooting VJP_from_traj buffer length mismatch".into()));
+            return Err(CircuitError::Shape(
+                "shooting VJP_from_traj buffer length mismatch".into(),
+            ));
         }
         let grad_ptr = SendPtr(out_param_grads.as_mut_ptr());
-        let parallel = n_corners > 1 && zym_core::configured_num_threads() > 1 && !cfg!(target_arch = "wasm32");
+        let parallel = n_corners > 1
+            && zym_core::configured_num_threads() > 1
+            && !cfg!(target_arch = "wasm32");
 
         let run_one = |c: usize| -> Result<(), CircuitError> {
             let p_slice = &corners[c * self.n_params..(c + 1) * self.n_params];
@@ -4129,7 +4201,9 @@ impl ShootingPssPlan {
     ) -> Result<(), CircuitError> {
         self.validate_params_len(params)?;
         if x0.len() < self.n || out_traj.len() < self.m_pts * self.n {
-            return Err(CircuitError::Shape("period map buffer length mismatch".into()));
+            return Err(CircuitError::Shape(
+                "period map buffer length mismatch".into(),
+            ));
         }
         with_shooting_worker(|wk| {
             self.ensure_worker(wk);
@@ -4169,7 +4243,9 @@ impl ShootingPssPlan {
     ) -> Result<(), CircuitError> {
         self.validate_params_len(params)?;
         if x0.len() < self.n || u.len() < self.n || out.len() < self.n {
-            return Err(CircuitError::Shape("transpose vector length mismatch".into()));
+            return Err(CircuitError::Shape(
+                "transpose vector length mismatch".into(),
+            ));
         }
         with_shooting_worker(|wk| {
             self.ensure_worker(wk);
@@ -4264,7 +4340,9 @@ impl ShootingPssPlan {
     ) -> Result<f64, CircuitError> {
         self.check_probe(traj, probe_idx)?;
         if !beta.is_finite() || beta <= 0.0 {
-            return Err(CircuitError::Shape("smooth_ripple_pp beta must be positive".into()));
+            return Err(CircuitError::Shape(
+                "smooth_ripple_pp beta must be positive".into(),
+            ));
         }
         let mut vmin = f64::INFINITY;
         let mut vmax = f64::NEG_INFINITY;
@@ -4320,7 +4398,9 @@ impl ShootingPssPlan {
         cotangent: &mut [f64],
     ) -> Result<(), CircuitError> {
         if probe_idx >= self.n || cotangent.len() < self.m_pts * self.n {
-            return Err(CircuitError::Shape("cotangent buffer shape mismatch".into()));
+            return Err(CircuitError::Shape(
+                "cotangent buffer shape mismatch".into(),
+            ));
         }
         for (m, &w) in self.quad_weights.iter().enumerate() {
             cotangent[m * self.n + probe_idx] += weight * w;
@@ -4392,7 +4472,9 @@ impl ShootingPssPlan {
             return Err(CircuitError::Shape("cotangent buffer too short".into()));
         }
         if !beta.is_finite() || beta <= 0.0 {
-            return Err(CircuitError::Shape("smooth_ripple_pp beta must be positive".into()));
+            return Err(CircuitError::Shape(
+                "smooth_ripple_pp beta must be positive".into(),
+            ));
         }
         let mut vmin = f64::INFINITY;
         let mut vmax = f64::NEG_INFINITY;
@@ -4464,7 +4546,9 @@ impl NonlinearNetlist {
     /// Ensures a node voltage or expression helper builds smoothly without boilerplate.
     pub fn real_expr(&mut self, value: f64) -> Result<ExprId, CircuitError> {
         if !value.is_finite() {
-            return Err(CircuitError::Shape("expression value must be finite".into()));
+            return Err(CircuitError::Shape(
+                "expression value must be finite".into(),
+            ));
         }
         self.f64_expr(value)
     }

@@ -1009,7 +1009,11 @@ pub(crate) fn port_voltage(netlist: &NonlinearNetlist, cp: NodeId, cn: NodeId) -
     }
 }
 
-pub(crate) fn output_rows(netlist: &NonlinearNetlist, out_p: NodeId, out_n: NodeId) -> Vec<(u32, f64)> {
+pub(crate) fn output_rows(
+    netlist: &NonlinearNetlist,
+    out_p: NodeId,
+    out_n: NodeId,
+) -> Vec<(u32, f64)> {
     let mut rows = Vec::new();
     if let Some(row) = netlist.net().node_unknown(out_p) {
         rows.push((row as u32, 1.0));
@@ -2092,11 +2096,7 @@ impl HarmonicBalancePlan {
 
         let templated_partials = if skip_inline.iter().any(|&b| b) || skip_charge.iter().any(|&b| b)
         {
-            crate::device_template::build_templated_hb_partials(
-                netlist,
-                &skip_inline,
-                &skip_charge,
-            )
+            crate::device_template::build_templated_hb_partials(netlist, &skip_inline, &skip_charge)
         } else {
             None
         };
@@ -2845,14 +2845,8 @@ impl HarmonicBalancePlan {
         let lin_len = 2 * self.n_lin;
         with_worker(|wk| -> Result<bool, CircuitError> {
             self.ensure_worker(wk, 1);
-            let (outcome, _fallbacks) = self.forward_block(
-                RealKernel::Scalar,
-                1,
-                1,
-                params,
-                HbStart::DcOp,
-                wk,
-            )?;
+            let (outcome, _fallbacks) =
+                self.forward_block(RealKernel::Scalar, 1, 1, params, HbStart::DcOp, wk)?;
             if outcome.converged & 1 == 0 {
                 return Ok(false);
             }

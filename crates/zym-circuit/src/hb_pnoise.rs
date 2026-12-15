@@ -27,11 +27,13 @@ use zym_rules::{diff, free_symbols, simplify_fast, subs};
 use crate::dc_ac_adjoint::template_instancing_enabled;
 use crate::dc_nonlinear::NonlinearNetlist;
 use crate::dc_simd::RealKernel;
-use crate::device_template::{build_templated_noise_partials, build_templated_noise_values, ekv_slot, TemplatedNoiseValues};
+use crate::device_template::{
+    build_templated_noise_partials, build_templated_noise_values, ekv_slot, TemplatedNoiseValues,
+};
 use crate::hb::HbConfig;
 use crate::hb_pac::{HbPacConfig, HbPacPlan, PacWorker};
 use crate::netlist::{ElemValue, Element, NodeId};
-use crate::noise::{BOLTZMANN, DEFAULT_TEMP_K, TemplatedNoisePartials};
+use crate::noise::{TemplatedNoisePartials, BOLTZMANN, DEFAULT_TEMP_K};
 use crate::{CircuitError, HbLinearSolver};
 
 /// Smooth floor $\epsilon_{\text{fl}}^2$ added inside $m_e(t_m) = \sqrt{S_e^{\text{fl}}(t_m) + \epsilon_{\text{fl}}^2}$
@@ -129,11 +131,7 @@ impl CycloNoiseScratch {
         if self.inline_scratch.len() < n_val_scr {
             self.inline_scratch.resize(n_val_scr, 0.0);
         }
-        let n_part_out = model
-            .part_prog
-            .as_ref()
-            .map_or(0, |p| p.n_outputs())
-            .max(1);
+        let n_part_out = model.part_prog.as_ref().map_or(0, |p| p.n_outputs()).max(1);
         if self.inline_parts.len() < n_part_out {
             self.inline_parts.resize(n_part_out, 0.0);
         }
@@ -223,12 +221,11 @@ impl CyclostationaryNoiseModel {
                 }
                 _ => {
                     let r = value_expr_noise(arena, val);
-                    let inv = arena.pow(
+                    let inv = arena.pow(RegionKind::Base, r, arena.int(RegionKind::Base, -1));
+                    arena.mul(
                         RegionKind::Base,
-                        r,
-                        arena.int(RegionKind::Base, -1),
-                    );
-                    arena.mul(RegionKind::Base, &[constant_expr_noise(arena, 4.0 * kt), inv])
+                        &[constant_expr_noise(arena, 4.0 * kt), inv],
+                    )
                 }
             };
             raw_outputs.push(white);
@@ -385,7 +382,10 @@ impl CyclostationaryNoiseModel {
         let mut partial_outputs: Vec<ExprId> = Vec::new();
         let mut partials: Vec<CycloPartial> = Vec::new();
         for (s, _) in sources.iter().enumerate() {
-            for (kind, expr) in [(0u8, inline_outputs[s * 2]), (1u8, inline_outputs[s * 2 + 1])] {
+            for (kind, expr) in [
+                (0u8, inline_outputs[s * 2]),
+                (1u8, inline_outputs[s * 2 + 1]),
+            ] {
                 if expr == ExprId::ZERO {
                     continue;
                 }
@@ -472,7 +472,10 @@ impl CyclostationaryNoiseModel {
         let n_nodes_max = (netlist.net().nodes() as usize).saturating_add(1);
         let mut node_to_unk = vec![None; n_nodes_max];
         for i in 0..n_nodes_max {
-            node_to_unk[i] = netlist.net().node_unknown(NodeId(i as u32)).map(|u| u as u32);
+            node_to_unk[i] = netlist
+                .net()
+                .node_unknown(NodeId(i as u32))
+                .map(|u| u as u32);
         }
 
         Ok(Self {
@@ -540,7 +543,9 @@ impl CyclostationaryNoiseModel {
                 .map_err(CircuitError::Jit)?;
                 for (s, src) in self.sources.iter().enumerate() {
                     let is_tpl = self.templated_values.is_some()
-                        && src.device.and_then(|d| self.templated_devices.get(d).copied())
+                        && src
+                            .device
+                            .and_then(|d| self.templated_devices.get(d).copied())
                             == Some(true);
                     if !is_tpl {
                         scratch.s_white[s * m + q] = scratch.inline_outs[2 * s].max(0.0);
@@ -917,7 +922,9 @@ impl RsEvaluator {
             let n_p = params.len();
             let n_out = prog.output_count();
             let mut outs = vec![0.0; n_out];
-            let var_ptrs: Vec<*const f64> = (0..n_p).map(|i| unsafe { params.as_ptr().add(i) }).collect();
+            let var_ptrs: Vec<*const f64> = (0..n_p)
+                .map(|i| unsafe { params.as_ptr().add(i) })
+                .collect();
             let out_ptrs: Vec<*mut f64> = (0..n_out)
                 .map(|i| unsafe { outs.as_mut_ptr().add(i) })
                 .collect();
@@ -950,7 +957,9 @@ impl RsEvaluator {
             let n_p = params.len();
             let n_out = prog.output_count();
             let mut outs = vec![0.0; n_out];
-            let var_ptrs: Vec<*const f64> = (0..n_p).map(|i| unsafe { params.as_ptr().add(i) }).collect();
+            let var_ptrs: Vec<*const f64> = (0..n_p)
+                .map(|i| unsafe { params.as_ptr().add(i) })
+                .collect();
             let out_ptrs: Vec<*mut f64> = (0..n_out)
                 .map(|i| unsafe { outs.as_mut_ptr().add(i) })
                 .collect();
@@ -1165,7 +1174,10 @@ pub struct HbPnoisePlan {
 
 impl HbPnoisePlan {
     /// Compiles a cyclostationary HB-PNOISE plan for `netlist` and [`HbPnoiseConfig`].
-    pub fn compile(netlist: &NonlinearNetlist, config: &HbPnoiseConfig) -> Result<Self, CircuitError> {
+    pub fn compile(
+        netlist: &NonlinearNetlist,
+        config: &HbPnoiseConfig,
+    ) -> Result<Self, CircuitError> {
         let h = config.hb.harmonics;
         if h == 0 {
             return Err(CircuitError::Shape(
@@ -1305,7 +1317,9 @@ impl HbPnoisePlan {
         }
         if let Some(ref dp) = out_device_psd {
             if dp.len() < n_freq * n_src {
-                return Err(CircuitError::Shape("out_device_psd buffer too short".into()));
+                return Err(CircuitError::Shape(
+                    "out_device_psd buffer too short".into(),
+                ));
             }
         }
         if n_freq == 0 {
@@ -1318,7 +1332,12 @@ impl HbPnoisePlan {
         };
         let four_kt_rs = rs_val.map(|r| 4.0 * BOLTZMANN * self.temp_k * r);
 
-        let (n, k, m, h) = (self.unknowns(), self.spectrum_len(), self.num_samples(), self.num_harmonics());
+        let (n, k, m, h) = (
+            self.unknowns(),
+            self.spectrum_len(),
+            self.num_samples(),
+            self.num_harmonics(),
+        );
         let n_pac = n * k;
         let inv_m = 1.0 / m as f64;
         let f0 = self.fundamental();
@@ -1361,9 +1380,13 @@ impl HbPnoisePlan {
 
             for (fi, &f_out) in freqs_hz.iter().enumerate() {
                 let omega_out = TAU * f_out;
-                self.pac.stamp_and_factor_at_omega(omega_out, &mut wk.pac_wk)?;
                 self.pac
-                    .solve_transpose_rhs_into(omega_out, &wk.mu_rhs[..n_pac], &mut wk.pac_wk)?;
+                    .stamp_and_factor_at_omega(omega_out, &mut wk.pac_wk)?;
+                self.pac.solve_transpose_rhs_into(
+                    omega_out,
+                    &wk.mu_rhs[..n_pac],
+                    &mut wk.pac_wk,
+                )?;
 
                 let mu = &wk.pac_wk.adj_sol[..n_pac];
                 let mut h_sig = [0.0, 0.0];
@@ -1392,7 +1415,11 @@ impl HbPnoisePlan {
                     buf.fill([0.0, 0.0]);
                     for s in 0..k {
                         let ks = s as isize - h as isize;
-                        let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                        let bin = if ks >= 0 {
+                            ks as usize
+                        } else {
+                            m - (-ks) as usize
+                        };
                         let mut dmu = [0.0, 0.0];
                         if let Some(pu) = src.p_unk {
                             let v = mu[pu as usize * k + s];
@@ -1426,9 +1453,14 @@ impl HbPnoisePlan {
                         let inv_m2 = inv_m * inv_m;
                         for s in 0..k {
                             let ns = s as isize - h as isize;
-                            let bin = if ns >= 0 { ns as usize } else { m - (-ns) as usize };
+                            let bin = if ns >= 0 {
+                                ns as usize
+                            } else {
+                                m - (-ns) as usize
+                            };
                             let f_eff = (f_out + ns as f64 * f0).abs().max(f_floor);
-                            let h2 = (qbuf[bin][0] * qbuf[bin][0] + qbuf[bin][1] * qbuf[bin][1]) * inv_m2;
+                            let h2 = (qbuf[bin][0] * qbuf[bin][0] + qbuf[bin][1] * qbuf[bin][1])
+                                * inv_m2;
                             dev_psd += h2 / f_eff.powf(src.ef);
                         }
                     }
@@ -1477,7 +1509,11 @@ impl HbPnoisePlan {
     }
 
     /// Allocating convenience wrapper returning [`HbPnoiseResult`].
-    pub fn solve_single(&self, params: &[f64], freqs_hz: &[f64]) -> Result<HbPnoiseResult, CircuitError> {
+    pub fn solve_single(
+        &self,
+        params: &[f64],
+        freqs_hz: &[f64],
+    ) -> Result<HbPnoiseResult, CircuitError> {
         let nf = freqs_hz.len();
         let n_src = self.noise.sources.len();
         let mut out_psd = vec![0.0; nf];
@@ -1505,7 +1541,11 @@ impl HbPnoisePlan {
             gain_re,
             gain_im,
             device_psd,
-            device_names: self.device_names().into_iter().map(str::to_string).collect(),
+            device_names: self
+                .device_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         })
     }
 
@@ -1536,7 +1576,9 @@ impl HbPnoisePlan {
         }
         let n_freq = freqs_hz.len();
         if psd_cot.len() < n_freq || out_psd.len() < n_freq {
-            return Err(CircuitError::Shape("out_psd / psd_cot buffer too short".into()));
+            return Err(CircuitError::Shape(
+                "out_psd / psd_cot buffer too short".into(),
+            ));
         }
         if let Some(c) = nf_ssb_db_cot {
             if c.len() < n_freq {
@@ -1562,7 +1604,12 @@ impl HbPnoisePlan {
             return Ok(0.0);
         }
 
-        let (n, k, m, h) = (self.unknowns(), self.spectrum_len(), self.num_samples(), self.num_harmonics());
+        let (n, k, m, h) = (
+            self.unknowns(),
+            self.spectrum_len(),
+            self.num_samples(),
+            self.num_harmonics(),
+        );
         let n_pac = n * k;
         let inv_m = 1.0 / m as f64;
         let inv_m2 = inv_m * inv_m;
@@ -1625,9 +1672,13 @@ impl HbPnoisePlan {
             if need_rms_prepass {
                 for (fi, &f_out) in freqs_hz.iter().enumerate() {
                     let omega_out = TAU * f_out;
-                    self.pac.stamp_and_factor_at_omega(omega_out, &mut wk.pac_wk)?;
                     self.pac
-                        .solve_transpose_rhs_into(omega_out, &wk.mu_rhs[..n_pac], &mut wk.pac_wk)?;
+                        .stamp_and_factor_at_omega(omega_out, &mut wk.pac_wk)?;
+                    self.pac.solve_transpose_rhs_into(
+                        omega_out,
+                        &wk.mu_rhs[..n_pac],
+                        &mut wk.pac_wk,
+                    )?;
                     let mu = &wk.pac_wk.adj_sol[..n_pac];
                     let mut total_psd = 0.0f64;
                     for (e, src) in self.noise.sources.iter().enumerate() {
@@ -1636,7 +1687,11 @@ impl HbPnoisePlan {
                         buf.fill([0.0, 0.0]);
                         for s in 0..k {
                             let ks = s as isize - h as isize;
-                            let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                            let bin = if ks >= 0 {
+                                ks as usize
+                            } else {
+                                m - (-ks) as usize
+                            };
                             let mut dmu = [0.0, 0.0];
                             if let Some(pu) = src.p_unk {
                                 let v = mu[pu as usize * k + s];
@@ -1666,9 +1721,14 @@ impl HbPnoisePlan {
                             cfft.transform_unscaled(qbuf, true);
                             for s in 0..k {
                                 let ns = s as isize - h as isize;
-                                let bin = if ns >= 0 { ns as usize } else { m - (-ns) as usize };
+                                let bin = if ns >= 0 {
+                                    ns as usize
+                                } else {
+                                    m - (-ns) as usize
+                                };
                                 let f_eff = (f_out + ns as f64 * f0).abs().max(f_floor);
-                                let h2 = (qbuf[bin][0] * qbuf[bin][0] + qbuf[bin][1] * qbuf[bin][1])
+                                let h2 = (qbuf[bin][0] * qbuf[bin][0]
+                                    + qbuf[bin][1] * qbuf[bin][1])
                                     * inv_m2;
                                 dev_psd += h2 / f_eff.powf(src.ef);
                             }
@@ -1693,9 +1753,13 @@ impl HbPnoisePlan {
 
             for (fi, &f_out) in freqs_hz.iter().enumerate() {
                 let omega_out = TAU * f_out;
-                self.pac.stamp_and_factor_at_omega(omega_out, &mut wk.pac_wk)?;
                 self.pac
-                    .solve_transpose_rhs_into(omega_out, &wk.mu_rhs[..n_pac], &mut wk.pac_wk)?;
+                    .stamp_and_factor_at_omega(omega_out, &mut wk.pac_wk)?;
+                self.pac.solve_transpose_rhs_into(
+                    omega_out,
+                    &wk.mu_rhs[..n_pac],
+                    &mut wk.pac_wk,
+                )?;
                 let mu = &wk.pac_wk.adj_sol[..n_pac];
 
                 let mut h_sig = [0.0, 0.0];
@@ -1720,7 +1784,11 @@ impl HbPnoisePlan {
                     buf.fill([0.0, 0.0]);
                     for s in 0..k {
                         let ks = s as isize - h as isize;
-                        let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                        let bin = if ks >= 0 {
+                            ks as usize
+                        } else {
+                            m - (-ks) as usize
+                        };
                         let mut dmu = [0.0, 0.0];
                         if let Some(pu) = src.p_unk {
                             let v = mu[pu as usize * k + s];
@@ -1753,7 +1821,11 @@ impl HbPnoisePlan {
                         cfft.transform_unscaled(qbuf, true);
                         for s in 0..k {
                             let ns = s as isize - h as isize;
-                            let bin = if ns >= 0 { ns as usize } else { m - (-ns) as usize };
+                            let bin = if ns >= 0 {
+                                ns as usize
+                            } else {
+                                m - (-ns) as usize
+                            };
                             let f_eff = (f_out + ns as f64 * f0).abs().max(f_floor);
                             let h_n = [qbuf[bin][0] * inv_m, qbuf[bin][1] * inv_m];
                             let h2 = h_n[0] * h_n[0] + h_n[1] * h_n[1];
@@ -1838,10 +1910,8 @@ impl HbPnoisePlan {
                             let mod2 = mut_r * mut_r + mut_i * mut_i;
                             wk.noise_scratch.w_white[sbase + q] += a_inv_m * mod2;
                             // `q_e(t_m) = (2 alpha / M) conj(mu_t) S_white(t_m)`
-                            wk.q_time[q] = [
-                                two_a_inv_m * mut_r * sw[q],
-                                -two_a_inv_m * mut_i * sw[q],
-                            ];
+                            wk.q_time[q] =
+                                [two_a_inv_m * mut_r * sw[q], -two_a_inv_m * mut_i * sw[q]];
                         }
 
                         if !src.flicker_zero {
@@ -1856,18 +1926,26 @@ impl HbPnoisePlan {
                             fbuf.fill([0.0, 0.0]);
                             for s in 0..k {
                                 let ns = s as isize - h as isize;
-                                let bin = if ns >= 0 { ns as usize } else { m - (-ns) as usize };
+                                let bin = if ns >= 0 {
+                                    ns as usize
+                                } else {
+                                    m - (-ns) as usize
+                                };
                                 let f_eff = (f_out + ns as f64 * f0).abs().max(f_floor);
                                 let c_en = f_eff.powf(-src.ef);
                                 let h_conj = [hbuf[bin][0] * inv_m, -hbuf[bin][1] * inv_m];
-                                fbuf[bin] = [two_a_inv_m * c_en * h_conj[0], two_a_inv_m * c_en * h_conj[1]];
+                                fbuf[bin] = [
+                                    two_a_inv_m * c_en * h_conj[0],
+                                    two_a_inv_m * c_en * h_conj[1],
+                                ];
                             }
                             cfft.transform_unscaled(fbuf, true);
                             // `fbuf[q] == psi_e(t_m)`
                             for q in 0..m {
                                 let psi = fbuf[q];
                                 let mt = mu_t[q];
-                                wk.noise_scratch.w_m_fl[sbase + q] += psi[0] * mt[0] - psi[1] * mt[1];
+                                wk.noise_scratch.w_m_fl[sbase + q] +=
+                                    psi[0] * mt[0] - psi[1] * mt[1];
                                 wk.q_time[q][0] += psi[0] * mfl[q];
                                 wk.q_time[q][1] += psi[1] * mfl[q];
                             }
@@ -1876,7 +1954,11 @@ impl HbPnoisePlan {
                         cfft.transform_unscaled(&mut wk.q_time[..m], false);
                         for s in 0..k {
                             let ks = s as isize - h as isize;
-                            let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                            let bin = if ks >= 0 {
+                                ks as usize
+                            } else {
+                                m - (-ks) as usize
+                            };
                             let gk = wk.q_time[bin];
                             if let Some(pu) = src.p_unk {
                                 let idx = pu as usize * k + s;

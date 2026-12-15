@@ -21,9 +21,7 @@ use std::f64::consts::PI;
 
 use zym_circuit::ekv::EkvMosValues;
 use zym_circuit::noise::{NoiseConfig, NoisePlan};
-use zym_circuit::{
-    DcSolveConfig, ElemValue, NonlinearDcPlan, NonlinearNetlist, SimdMode, GND,
-};
+use zym_circuit::{DcSolveConfig, ElemValue, NonlinearDcPlan, NonlinearNetlist, SimdMode, GND};
 
 const VDD: f64 = 1.8;
 
@@ -170,7 +168,13 @@ fn cold_start_batch_converges() {
     }
     let mut out = vec![0.0f64; n_cases * plan.unknowns()];
     let result = plan
-        .solve_batch_into(&corners, n_cases, &mut out, &DcSolveConfig::default(), SimdMode::Off)
+        .solve_batch_into(
+            &corners,
+            n_cases,
+            &mut out,
+            &DcSolveConfig::default(),
+            SimdMode::Off,
+        )
         .expect("batch solve");
     assert_eq!(result.failed, 0, "batch failed: {result:?}");
     for c in 0..n_cases {
@@ -204,10 +208,17 @@ fn cold_start_coupled_ac_vjp_matches_fd() {
     let (x, converged, _, _) = dc
         .solve_single_reported(&[], None, &DcSolveConfig::default(), SimdMode::Off)
         .expect("dc");
-    assert!(converged, "DC must converge before the AC adjoint is meaningful");
+    assert!(
+        converged,
+        "DC must converge before the AC adjoint is meaningful"
+    );
 
     let ac = dc
-        .linearize_ac_plan(&x, &[], zym_circuit::AcPlanConfig::new(zym_circuit::NodeId(o1 as u32 + 1), GND))
+        .linearize_ac_plan(
+            &x,
+            &[],
+            zym_circuit::AcPlanConfig::new(zym_circuit::NodeId(o1 as u32 + 1), GND),
+        )
         .expect("ac plan");
     let omega = 2.0 * PI * 1.0e6;
     let z = ac.solve_omega(omega).expect("ac solve");
@@ -232,7 +243,10 @@ fn cold_start_coupled_ac_vjp_matches_fd() {
     // magnitude is a smooth function of the ones that are present.
     if dc.param_count() == 0 {
         // No symbolic parameters: the linearisation must at least be finite.
-        assert!(re.is_finite() && im.is_finite(), "AC response must be finite");
+        assert!(
+            re.is_finite() && im.is_finite(),
+            "AC response must be finite"
+        );
         return;
     }
     let base = vec![0.0f64; dc.param_count()];
@@ -325,8 +339,24 @@ fn full_32t_opamp(vto_shift: f64, kp_scale: f64) -> (NonlinearNetlist, usize, us
     };
 
     // A: input pair + tail
-    mos(&mut net, foldp, inp, tail, &nmos, ElemValue::Sym(w_in), false);
-    mos(&mut net, foldn, inn, tail, &nmos, ElemValue::Sym(w_in), false);
+    mos(
+        &mut net,
+        foldp,
+        inp,
+        tail,
+        &nmos,
+        ElemValue::Sym(w_in),
+        false,
+    );
+    mos(
+        &mut net,
+        foldn,
+        inn,
+        tail,
+        &nmos,
+        ElemValue::Sym(w_in),
+        false,
+    );
     mos(&mut net, tail, vbn, GND, &nmos, 95.86e-6.into(), false);
     // B: folded cascode
     mos(&mut net, foldp, vcmfb1, vdd, &pmos, 44.19e-6.into(), true);
@@ -345,14 +375,46 @@ fn full_32t_opamp(vto_shift: f64, kp_scale: f64) -> (NonlinearNetlist, usize, us
     // D1: CMFB1
     mos(&mut net, cm1_d, o1, tail_cm1, &nmos, 15.0e-6.into(), false);
     mos(&mut net, cm1_d, o2, tail_cm1, &nmos, 15.0e-6.into(), false);
-    mos(&mut net, vcmfb1, vref1, tail_cm1, &nmos, 30.0e-6.into(), false);
+    mos(
+        &mut net,
+        vcmfb1,
+        vref1,
+        tail_cm1,
+        &nmos,
+        30.0e-6.into(),
+        false,
+    );
     mos(&mut net, tail_cm1, vbn, GND, &nmos, 32.25e-6.into(), false);
     mos(&mut net, cm1_d, cm1_d, vdd, &pmos, 8.23e-6.into(), true);
     mos(&mut net, vcmfb1, cm1_d, vdd, &pmos, 8.23e-6.into(), true);
     // D2: CMFB2
-    mos(&mut net, cm2_d, outp, tail_cm2, &nmos, 15.0e-6.into(), false);
-    mos(&mut net, cm2_d, outn, tail_cm2, &nmos, 15.0e-6.into(), false);
-    mos(&mut net, vcmfb2, vref2, tail_cm2, &nmos, 30.0e-6.into(), false);
+    mos(
+        &mut net,
+        cm2_d,
+        outp,
+        tail_cm2,
+        &nmos,
+        15.0e-6.into(),
+        false,
+    );
+    mos(
+        &mut net,
+        cm2_d,
+        outn,
+        tail_cm2,
+        &nmos,
+        15.0e-6.into(),
+        false,
+    );
+    mos(
+        &mut net,
+        vcmfb2,
+        vref2,
+        tail_cm2,
+        &nmos,
+        30.0e-6.into(),
+        false,
+    );
     mos(&mut net, tail_cm2, vbn, GND, &nmos, 32.25e-6.into(), false);
     mos(&mut net, cm2_d, cm2_d, vdd, &pmos, 8.23e-6.into(), true);
     mos(&mut net, vcmfb2, cm2_d, vdd, &pmos, 8.23e-6.into(), true);
@@ -363,7 +425,12 @@ fn full_32t_opamp(vto_shift: f64, kp_scale: f64) -> (NonlinearNetlist, usize, us
     mos(&mut net, vbp_aux, vbp_aux, vdd, &pmos, 7.44e-6.into(), true);
     mos(&mut net, vcascp, vbn, GND, &nmos, 15.0e-6.into(), false);
 
-    (net, o1.0 as usize - 1, outp.0 as usize - 1, outn.0 as usize - 1)
+    (
+        net,
+        o1.0 as usize - 1,
+        outp.0 as usize - 1,
+        outn.0 as usize - 1,
+    )
 }
 
 #[test]
@@ -377,8 +444,16 @@ fn full_32t_opamp_cold_converges_across_tt_ff_ss() {
         assert!(converged, "{tag}: cold 32-FET DC failed (res={residual:e})");
         assert!(residual < 1e-11, "{tag}: residual {residual:e}");
         assert!((sol[o1] - 0.85).abs() < 0.01, "{tag}: o1 = {}", sol[o1]);
-        assert!((sol[outp] - 0.90).abs() < 0.01, "{tag}: outp = {}", sol[outp]);
-        assert!((sol[outn] - 0.90).abs() < 0.01, "{tag}: outn = {}", sol[outn]);
+        assert!(
+            (sol[outp] - 0.90).abs() < 0.01,
+            "{tag}: outp = {}",
+            sol[outp]
+        );
+        assert!(
+            (sol[outn] - 0.90).abs() < 0.01,
+            "{tag}: outn = {}",
+            sol[outn]
+        );
     }
 }
 
@@ -422,7 +497,11 @@ fn full_32t_opamp_noise_vjp_finite_and_matches_fd() {
         )
         .expect("noise vjp");
     assert_eq!(res.failed, 0, "noise vjp DC failed: {res:?}");
-    assert!(rms[0].is_finite() && rms[0] > 1e-7 && rms[0] < 1e-3, "rms={}", rms[0]);
+    assert!(
+        rms[0].is_finite() && rms[0] > 1e-7 && rms[0] < 1e-3,
+        "rms={}",
+        rms[0]
+    );
     assert!(grads[0].is_finite() && grads[0] < 0.0, "grad={}", grads[0]);
 
     let eval_rms = |w: f64| -> f64 {
@@ -452,7 +531,12 @@ fn full_32t_opamp_noise_vjp_finite_and_matches_fd() {
     let h = 1e-4 * w0;
     let fd = (eval_rms(w0 + h) - eval_rms(w0 - h)) / (2.0 * h);
     let rel = (grads[0] - fd).abs() / fd.abs().max(1e-30);
-    assert!(rel < 1e-6, "noise grad {} vs fd {} (rel {rel:e})", grads[0], fd);
+    assert!(
+        rel < 1e-6,
+        "noise grad {} vs fd {} (rel {rel:e})",
+        grads[0],
+        fd
+    );
 }
 
 #[test]
@@ -521,7 +605,12 @@ fn full_32t_opamp_coupled_ac_vjp_matches_fd() {
     let h = 1e-4 * w0;
     let fd = (eval_re_diff(w0 + h) - eval_re_diff(w0 - h)) / (2.0 * h);
     let rel = (grads[0] - fd).abs() / fd.abs().max(1e-30);
-    assert!(rel < 1e-6, "ac grad {} vs fd {} (rel {rel:e})", grads[0], fd);
+    assert!(
+        rel < 1e-6,
+        "ac grad {} vs fd {} (rel {rel:e})",
+        grads[0],
+        fd
+    );
 }
 
 #[test]

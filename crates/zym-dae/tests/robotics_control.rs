@@ -136,9 +136,24 @@ fn scenario_a1_cart_pole_50step_discrete_adjoint_matches_5pt_fd() {
         .collect();
 
     for (label, method, rannacher, storage) in [
-        ("bdf2_cached", TimeStepper::Bdf2, 0usize, AdjointStorage::CachedLu),
-        ("trap_recomp", TimeStepper::Trapezoidal, 0, AdjointStorage::TrajectoryRecompute),
-        ("rannacher2_trap_ckpt", TimeStepper::Trapezoidal, 2, AdjointStorage::BinomialCheckpoint { max_snapshots: 8 }),
+        (
+            "bdf2_cached",
+            TimeStepper::Bdf2,
+            0usize,
+            AdjointStorage::CachedLu,
+        ),
+        (
+            "trap_recomp",
+            TimeStepper::Trapezoidal,
+            0,
+            AdjointStorage::TrajectoryRecompute,
+        ),
+        (
+            "rannacher2_trap_ckpt",
+            TimeStepper::Trapezoidal,
+            2,
+            AdjointStorage::BinomialCheckpoint { max_snapshots: 8 },
+        ),
     ] {
         let cfg = TransientConfig {
             method,
@@ -246,9 +261,7 @@ fn scenario_a1_cart_pole_50step_discrete_adjoint_matches_5pt_fd() {
             );
         }
 
-        eprintln!(
-            "[{label}] max_rel: u={max_rel_u:.3e}, x0={max_rel_x0:.3e}, p={max_rel_p:.3e}"
-        );
+        eprintln!("[{label}] max_rel: u={max_rel_u:.3e}, x0={max_rel_x0:.3e}, p={max_rel_p:.3e}");
     }
 }
 
@@ -295,11 +308,7 @@ fn scenario_a2_pendulum_baumgarte_index_reduction_and_adjoint() {
     let x2 = arena.pow(RegionKind::Base, x, two);
     let y2 = arena.pow(RegionKind::Base, y, two);
     let l2 = arena.pow(RegionKind::Base, l, two);
-    let h_expr = arena.sub(
-        RegionKind::Base,
-        arena.add(RegionKind::Base, &[x2, y2]),
-        l2,
-    );
+    let h_expr = arena.sub(RegionKind::Base, arena.add(RegionKind::Base, &[x2, y2]), l2);
     b.reduce_index_baumgarte(4, h_expr, &[x_id, y_id], &[vx_id, vy_id], 500.0, 500.0);
     let _ = (g_id, lam_id);
 
@@ -332,7 +341,14 @@ fn scenario_a2_pendulum_baumgarte_index_reduction_and_adjoint() {
     };
 
     let (fwd, resolved) = adj
-        .forward_for_adjoint_into(&params, &x0, ControlSchedule::Zero, &cfg, AdjointStorage::Auto, &mut wk)
+        .forward_for_adjoint_into(
+            &params,
+            &x0,
+            ControlSchedule::Zero,
+            &cfg,
+            AdjointStorage::Auto,
+            &mut wk,
+        )
         .unwrap();
     assert!(fwd.converged);
 

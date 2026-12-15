@@ -122,7 +122,9 @@ impl ZymDaeBuilder {
                 .map(StateId)
                 .ok_or_else(|| invalid("symbol is not registered as a state"));
         }
-        Err(invalid("state must be an index, string name, or ZymExpr symbol"))
+        Err(invalid(
+            "state must be an index, string name, or ZymExpr symbol",
+        ))
     }
 
     fn resolve_coeff_js(&self, value: &JsValue) -> Result<LinearCoeff> {
@@ -142,7 +144,9 @@ impl ZymDaeBuilder {
         }
         if let Some(e) = borrow(value) {
             if !Arc::ptr_eq(&e.ctx, &self.ctx) {
-                return Err(invalid("linear coefficient ZymExpr belongs to another ZymContext"));
+                return Err(invalid(
+                    "linear coefficient ZymExpr belongs to another ZymContext",
+                ));
             }
             let arena = self.ctx.read()?;
             if let Ok(sym) = expr_symbol(&arena, e.id) {
@@ -152,7 +156,9 @@ impl ZymDaeBuilder {
             }
             return Ok(LinearCoeff::Expr(e.id));
         }
-        Err(invalid("linear coefficient must be a finite number, registered param name, or ZymExpr"))
+        Err(invalid(
+            "linear coefficient must be a finite number, registered param name, or ZymExpr",
+        ))
     }
 
     fn coerce_symbol_js(&self, value: &JsValue, what: &str) -> Result<(String, SymbolId)> {
@@ -174,7 +180,9 @@ impl ZymDaeBuilder {
             let name = arena.symbols.name(sym).to_string();
             return Ok((name, sym));
         }
-        Err(invalid(format!("{what} must be a string or single-symbol ZymExpr")))
+        Err(invalid(format!(
+            "{what} must be a string or single-symbol ZymExpr"
+        )))
     }
 
     /// Native helper for tests (`StateId` registration without `JsValue`).
@@ -230,14 +238,16 @@ impl ZymDaeBuilder {
     #[doc(hidden)]
     pub fn stamp_linear_m_const(&mut self, row: usize, col: usize, v: f64) {
         self.n_rows = self.n_rows.max(row + 1);
-        self.linear_m.push((row, StateId(col), LinearCoeff::Const(v)));
+        self.linear_m
+            .push((row, StateId(col), LinearCoeff::Const(v)));
     }
 
     /// Native helper for tests.
     #[doc(hidden)]
     pub fn stamp_linear_g_const(&mut self, row: usize, col: usize, v: f64) {
         self.n_rows = self.n_rows.max(row + 1);
-        self.linear_g.push((row, StateId(col), LinearCoeff::Const(v)));
+        self.linear_g
+            .push((row, StateId(col), LinearCoeff::Const(v)));
     }
 
     /// Native helper for tests.
@@ -258,10 +268,7 @@ impl ZymDaeBuilder {
                 || self.linear_b.iter().any(|&(row, _)| row == r)
                 || self.q_nl.iter().any(|&(row, _)| row == r)
                 || self.f_nl.iter().any(|&(row, _)| row == r)
-                || self
-                    .baumgarte_constraints
-                    .iter()
-                    .any(|&(row, ..)| row == r);
+                || self.baumgarte_constraints.iter().any(|&(row, ..)| row == r);
             if !used {
                 return r;
             }
@@ -556,7 +563,9 @@ impl ZymDaeModel {
             .solve_checked_into(params, u0, &mut x_star, &cfg, &mut wk)
             .map_err(map_dae_err)?;
         self.steady
-            .solve_vjp_into(params, u0, &x_star, dloss_dx, grad_p, grad_u0, &cfg, &mut wk)
+            .solve_vjp_into(
+                params, u0, &x_star, dloss_dx, grad_p, grad_u0, &cfg, &mut wk,
+            )
             .map_err(map_dae_err)
     }
 
@@ -642,16 +651,7 @@ impl ZymDaeModel {
         let mut wk = self.workspace.borrow_mut();
         self.adjoint
             .solve_adjoint_into(
-                params,
-                x0,
-                sched,
-                &cfg,
-                storage,
-                dl_dx_traj,
-                grad_x0,
-                grad_p,
-                grad_u,
-                &mut wk,
+                params, x0, sched, &cfg, storage, dl_dx_traj, grad_x0, grad_p, grad_u, &mut wk,
             )
             .map_err(map_dae_err)?;
         Ok(())

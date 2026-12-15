@@ -16,9 +16,7 @@ use zym_dae::{
     TransientConfig, TransientPlan,
 };
 
-use crate::buffer_check::{
-    self, check_disjoint, check_py_nd_buffer, get_buffer, ByteRange, Elem,
-};
+use crate::buffer_check::{self, check_disjoint, check_py_nd_buffer, get_buffer, ByteRange, Elem};
 use crate::context::{global_state, Context as PyContext, CtxState};
 use crate::error::{runtime, type_err, value};
 use crate::expr::{expr_symbol, prepare, PyExpr};
@@ -85,7 +83,11 @@ fn parse_adjoint_storage(storage: &str) -> PyResult<AdjointStorage> {
     }
 }
 
-fn coerce_symbol(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<(String, SymbolId)> {
+fn coerce_symbol(
+    ctx: &Arc<CtxState>,
+    obj: &Bound<'_, PyAny>,
+    what: &str,
+) -> PyResult<(String, SymbolId)> {
     if let Ok(name) = obj.extract::<String>() {
         if name.trim().is_empty() {
             return Err(value(format!("{what} symbol name cannot be empty")));
@@ -100,11 +102,14 @@ fn coerce_symbol(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>, what: &str) -> PyR
             return Err(value("cannot mix zym.Expr from a different Context"));
         }
         let arena = ctx.read()?;
-        let sym = expr_symbol(&arena, e.id).map_err(|_| value(format!("{what} must be a single symbol")))?;
+        let sym = expr_symbol(&arena, e.id)
+            .map_err(|_| value(format!("{what} must be a single symbol")))?;
         let name = arena.symbols.name(sym).to_string();
         return Ok((name, sym));
     }
-    Err(type_err(format!("{what} must be a str or single-symbol zym.Expr")))
+    Err(type_err(format!(
+        "{what} must be a str or single-symbol zym.Expr"
+    )))
 }
 
 fn coerce_expr_in_ctx(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>) -> PyResult<ExprId> {
@@ -122,7 +127,8 @@ fn extract_f64_vec(obj: &Bound<'_, PyAny>, expected: usize, what: &str) -> PyRes
                 checked.n
             )));
         }
-        let slice = unsafe { std::slice::from_raw_parts(checked.range.start as *const f64, checked.n) };
+        let slice =
+            unsafe { std::slice::from_raw_parts(checked.range.start as *const f64, checked.n) };
         return Ok(slice.to_vec());
     }
     let mut out = Vec::with_capacity(expected);
@@ -451,7 +457,9 @@ impl PyDaeBuilder {
             }
             return Err(value("symbol is not registered as a state"));
         }
-        Err(type_err("state must be an int index, str name, or symbol Expr"))
+        Err(type_err(
+            "state must be an int index, str name, or symbol Expr",
+        ))
     }
 
     fn resolve_control_id(&self, obj: &Bound<'_, PyAny>) -> PyResult<ControlId> {
@@ -479,7 +487,9 @@ impl PyDaeBuilder {
             }
             return Err(value("symbol is not registered as a control"));
         }
-        Err(type_err("control must be an int index, str name, or symbol Expr"))
+        Err(type_err(
+            "control must be an int index, str name, or symbol Expr",
+        ))
     }
 
     fn resolve_param_idx(&self, obj: &Bound<'_, PyAny>) -> PyResult<u32> {
@@ -507,7 +517,9 @@ impl PyDaeBuilder {
             }
             return Err(value("symbol is not registered as a parameter"));
         }
-        Err(type_err("parameter must be an int index, str name, or symbol Expr"))
+        Err(type_err(
+            "parameter must be an int index, str name, or symbol Expr",
+        ))
     }
 
     fn resolve_param_binding(&self, obj: &Bound<'_, PyAny>) -> PyResult<ParamBinding> {
@@ -550,10 +562,7 @@ impl PyDaeBuilder {
                 || self.linear_b.iter().any(|&(row, _)| row == r)
                 || self.q_nl.iter().any(|&(row, _)| row == r)
                 || self.f_nl.iter().any(|&(row, _)| row == r)
-                || self
-                    .baumgarte_constraints
-                    .iter()
-                    .any(|&(row, ..)| row == r);
+                || self.baumgarte_constraints.iter().any(|&(row, ..)| row == r);
             if !used {
                 return r;
             }
@@ -981,7 +990,8 @@ impl PyDaeModel {
             )));
         }
         let n_corners = x_shape[0];
-        let p_checked = check_py_nd_buffer(&p_buf, Elem::F64, false, &[n_corners, np], "params_2d")?;
+        let p_checked =
+            check_py_nd_buffer(&p_buf, Elem::F64, false, &[n_corners, np], "params_2d")?;
         let x_checked = check_py_nd_buffer(&x_buf, Elem::F64, true, &[n_corners, n], "out_x_2d")?;
 
         let u0_guard = match u0_2d {
@@ -1014,7 +1024,9 @@ impl PyDaeModel {
         let x_slice = if x_checked.n == 0 {
             &mut []
         } else {
-            unsafe { std::slice::from_raw_parts_mut(x_checked.range.start as *mut f64, x_checked.n) }
+            unsafe {
+                std::slice::from_raw_parts_mut(x_checked.range.start as *mut f64, x_checked.n)
+            }
         };
         let u_slice = u0_guard.as_ref().map(|ug| ug.as_slice());
 
@@ -1108,34 +1120,35 @@ impl PyDaeModel {
         };
         let mut x_solve_buf = vec![0.0f64; n];
 
-        let converged = py.detach(|| -> Result<bool, DaeError> {
-            let mut wk = self.workspace.lock();
-            let (xs_ref, ok) = match &x_in {
-                Some(xi) => (xi.as_slice(), true),
-                None => {
-                    let r = self.steady.solve_checked_into(
-                        p_in.as_slice(),
-                        u_slice,
-                        &mut x_solve_buf,
-                        &cfg,
-                        &mut wk,
-                    )?;
-                    (&x_solve_buf[..], r.converged)
-                }
-            };
-            self.steady.solve_vjp_into(
-                p_in.as_slice(),
-                u_slice,
-                xs_ref,
-                dl_in.as_slice(),
-                gp_out.as_mut_slice(),
-                gu_slice,
-                &cfg,
-                &mut wk,
-            )?;
-            Ok(ok)
-        })
-        .map_err(map_dae_err)?;
+        let converged = py
+            .detach(|| -> Result<bool, DaeError> {
+                let mut wk = self.workspace.lock();
+                let (xs_ref, ok) = match &x_in {
+                    Some(xi) => (xi.as_slice(), true),
+                    None => {
+                        let r = self.steady.solve_checked_into(
+                            p_in.as_slice(),
+                            u_slice,
+                            &mut x_solve_buf,
+                            &cfg,
+                            &mut wk,
+                        )?;
+                        (&x_solve_buf[..], r.converged)
+                    }
+                };
+                self.steady.solve_vjp_into(
+                    p_in.as_slice(),
+                    u_slice,
+                    xs_ref,
+                    dl_in.as_slice(),
+                    gp_out.as_mut_slice(),
+                    gu_slice,
+                    &cfg,
+                    &mut wk,
+                )?;
+                Ok(ok)
+            })
+            .map_err(map_dae_err)?;
         Ok(converged)
     }
 
@@ -1160,10 +1173,12 @@ impl PyDaeModel {
         let f_buf = get_buffer(freqs_hz)?;
         let f_checked = buffer_check::check_py_buffer_flat(&f_buf, Elem::F64, false)?;
         let n_freqs = f_checked.n;
-        let f_slice = unsafe { std::slice::from_raw_parts(f_checked.range.start as *const f64, n_freqs) };
+        let f_slice =
+            unsafe { std::slice::from_raw_parts(f_checked.range.start as *const f64, n_freqs) };
 
         let out_cols = if ny > 0 { ny } else { n };
-        let mut h_out = borrow_1d_or_2d_c128_out(out_h_complex, n_freqs, out_cols, "out_h_complex")?;
+        let mut h_out =
+            borrow_1d_or_2d_c128_out(out_h_complex, n_freqs, out_cols, "out_h_complex")?;
         let u0_in = match u0 {
             Some(obj) if !obj.is_none() => Some(borrow_nd_f64_in(obj, &[nu], "u0")?),
             _ => None,
@@ -1300,7 +1315,8 @@ impl PyDaeModel {
         let f_buf = get_buffer(freqs_hz)?;
         let f_checked = buffer_check::check_py_buffer_flat(&f_buf, Elem::F64, false)?;
         let n_freqs = f_checked.n;
-        let f_slice = unsafe { std::slice::from_raw_parts(f_checked.range.start as *const f64, n_freqs) };
+        let f_slice =
+            unsafe { std::slice::from_raw_parts(f_checked.range.start as *const f64, n_freqs) };
 
         let out_cols = if ny > 0 { ny } else { n };
         let dh_re = borrow_1d_or_2d_f64_in(dloss_dh_re, n_freqs, out_cols, "dloss_dh_re")?;
@@ -1454,19 +1470,20 @@ impl PyDaeModel {
             ..Default::default()
         };
 
-        let stats = py.detach(|| {
-            let sched = build_schedule(&u_guard, u_kind, nu);
-            let mut wk = self.workspace.lock();
-            self.transient.solve_fixed_step_into(
-                p_in.as_slice(),
-                x0_in.as_slice(),
-                sched,
-                &cfg,
-                traj_out.as_mut_slice(),
-                &mut wk,
-            )
-        })
-        .map_err(map_dae_err)?;
+        let stats = py
+            .detach(|| {
+                let sched = build_schedule(&u_guard, u_kind, nu);
+                let mut wk = self.workspace.lock();
+                self.transient.solve_fixed_step_into(
+                    p_in.as_slice(),
+                    x0_in.as_slice(),
+                    sched,
+                    &cfg,
+                    traj_out.as_mut_slice(),
+                    &mut wk,
+                )
+            })
+            .map_err(map_dae_err)?;
 
         let d = PyDict::new(py);
         d.set_item("converged", stats.converged)?;
@@ -1644,35 +1661,45 @@ impl PyDaeModel {
             None => &mut gu_scratch,
         };
 
-        let adj_res = py.detach(|| -> Result<zym_dae::AdjointResult, DaeError> {
-            let sched = build_schedule(&u_guard, u_kind, nu);
-            let mut wk = self.workspace.lock();
-            let res = self.adjoint.solve_adjoint_into(
-                p_in.as_slice(),
-                x0_in.as_slice(),
-                sched,
-                &cfg,
-                req_storage,
-                dl_in.as_slice(),
-                gx0_out.as_mut_slice(),
-                gp_out.as_mut_slice(),
-                gu_slice,
-                &mut wk,
-            )?;
-            if let Some(to) = traj_out.as_mut() {
-                to.as_mut_slice().copy_from_slice(wk.adjoint_trajectory());
-            }
-            Ok(res)
-        })
-        .map_err(map_dae_err)?;
+        let adj_res = py
+            .detach(|| -> Result<zym_dae::AdjointResult, DaeError> {
+                let sched = build_schedule(&u_guard, u_kind, nu);
+                let mut wk = self.workspace.lock();
+                let res = self.adjoint.solve_adjoint_into(
+                    p_in.as_slice(),
+                    x0_in.as_slice(),
+                    sched,
+                    &cfg,
+                    req_storage,
+                    dl_in.as_slice(),
+                    gx0_out.as_mut_slice(),
+                    gp_out.as_mut_slice(),
+                    gu_slice,
+                    &mut wk,
+                )?;
+                if let Some(to) = traj_out.as_mut() {
+                    to.as_mut_slice().copy_from_slice(wk.adjoint_trajectory());
+                }
+                Ok(res)
+            })
+            .map_err(map_dae_err)?;
 
         let d = PyDict::new(py);
         d.set_item("converged", adj_res.forward_stats.converged)?;
         d.set_item("steps", adj_res.forward_stats.steps)?;
         d.set_item("newton_iters", adj_res.forward_stats.newton_iters)?;
-        d.set_item("forward_lu_factorizations", adj_res.forward_stats.lu_factorizations)?;
-        d.set_item("reverse_lu_factorizations", adj_res.reverse_lu_factorizations)?;
-        d.set_item("used_linear_fast_path", adj_res.forward_stats.used_linear_fast_path)?;
+        d.set_item(
+            "forward_lu_factorizations",
+            adj_res.forward_stats.lu_factorizations,
+        )?;
+        d.set_item(
+            "reverse_lu_factorizations",
+            adj_res.reverse_lu_factorizations,
+        )?;
+        d.set_item(
+            "used_linear_fast_path",
+            adj_res.forward_stats.used_linear_fast_path,
+        )?;
         d.set_item(
             "used_storage",
             match adj_res.storage_used {

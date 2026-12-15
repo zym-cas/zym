@@ -63,8 +63,7 @@ fn modes_to_test() -> Vec<SimdMode> {
     let mut modes = vec![SimdMode::Off, SimdMode::Auto];
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             modes.push(SimdMode::Avx2);
         }
@@ -189,7 +188,10 @@ fn verify_plan_zero_alloc(plan: &TwoToneHbPlan, out_unk: usize, base: &[f64], la
 
     let (r_fwd1, a_fwd1) = measure_allocs(|| plan.solve_batch_into(base, 1, &mut spec1).unwrap());
     assert!(r_fwd1.all_converged());
-    assert_eq!(a_fwd1, 0, "{label} 1-corner solve_batch_into allocated {a_fwd1}");
+    assert_eq!(
+        a_fwd1, 0,
+        "{label} 1-corner solve_batch_into allocated {a_fwd1}"
+    );
 
     let (_, a_vjp_spec) = measure_allocs(|| {
         plan.solve_vjp_from_spectrum_into(base, 1, &spec1, &cot_full, &mut grad1)
@@ -205,7 +207,10 @@ fn verify_plan_zero_alloc(plan: &TwoToneHbPlan, out_unk: usize, base: &[f64], la
             .unwrap()
     });
     assert!(r_vjp1.all_converged());
-    assert_eq!(a_vjp1, 0, "{label} 1-corner solve_batch_vjp_into allocated {a_vjp1}");
+    assert_eq!(
+        a_vjp1, 0,
+        "{label} 1-corner solve_batch_vjp_into allocated {a_vjp1}"
+    );
 
     // 2. Multi-corner batch: warm all pool workers first (`WARM_BLOCKS * w`),
     //    then measure 16-corner batch forward + VJP.
@@ -242,17 +247,24 @@ fn verify_plan_zero_alloc(plan: &TwoToneHbPlan, out_unk: usize, base: &[f64], la
     let mut grad_m = vec![0.0; n_multi * np];
 
     for _ in 0..2 {
-        let r = plan.solve_batch_into(&corners, n_multi, &mut spec_m).unwrap();
+        let r = plan
+            .solve_batch_into(&corners, n_multi, &mut spec_m)
+            .unwrap();
         assert!(r.all_converged());
         let rv = plan
             .solve_batch_vjp_into(&corners, &[out_unk], &d_loss_m, &mut probe_m, &mut grad_m)
             .unwrap();
         assert!(rv.all_converged());
     }
-    let (r_fwd_m, a_fwd_m) =
-        measure_allocs(|| plan.solve_batch_into(&corners, n_multi, &mut spec_m).unwrap());
+    let (r_fwd_m, a_fwd_m) = measure_allocs(|| {
+        plan.solve_batch_into(&corners, n_multi, &mut spec_m)
+            .unwrap()
+    });
     assert!(r_fwd_m.all_converged());
-    assert_eq!(a_fwd_m, 0, "{label} multi-corner solve_batch_into allocated {a_fwd_m}");
+    assert_eq!(
+        a_fwd_m, 0,
+        "{label} multi-corner solve_batch_into allocated {a_fwd_m}"
+    );
 
     let (r_vjp_m, a_vjp_m) = measure_allocs(|| {
         plan.solve_batch_vjp_into(&corners, &[out_unk], &d_loss_m, &mut probe_m, &mut grad_m)
@@ -274,11 +286,15 @@ fn verify_plan_zero_alloc(plan: &TwoToneHbPlan, out_unk: usize, base: &[f64], la
         }
         let mut sw_out = vec![0.0; n_sweep * n_hb];
         for _ in 0..4 {
-            let r = plan.solve_sweep_into(&sw_corners, n_sweep, &mut sw_out).unwrap();
+            let r = plan
+                .solve_sweep_into(&sw_corners, n_sweep, &mut sw_out)
+                .unwrap();
             assert!(r.all_converged());
         }
-        let (r_sw, a_sw) =
-            measure_allocs(|| plan.solve_sweep_into(&sw_corners, n_sweep, &mut sw_out).unwrap());
+        let (r_sw, a_sw) = measure_allocs(|| {
+            plan.solve_sweep_into(&sw_corners, n_sweep, &mut sw_out)
+                .unwrap()
+        });
         assert!(r_sw.all_converged());
         assert_eq!(
             a_sw, 0,

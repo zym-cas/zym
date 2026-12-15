@@ -27,9 +27,13 @@ use crate::dc_ac_adjoint::{HessProgram, HessTarget};
 use crate::dc_nonlinear::NonlinearNetlist;
 use crate::dc_simd::RealKernel;
 use crate::hb::{mutual_param_slots, param_deriv_factor, resolve_lin};
-use crate::hb_auto::{AutoStartup, AutoWorker, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbSummary};
+use crate::hb_auto::{
+    AutoStartup, AutoWorker, AutonomousHbConfig, AutonomousHbPlan, AutonomousHbSummary,
+};
 use crate::hb_pac::ComplexFftPlan;
-use crate::hb_pnoise::{synthesize_active_nodes_time, CycloNoiseScratch, CyclostationaryNoiseModel};
+use crate::hb_pnoise::{
+    synthesize_active_nodes_time, CycloNoiseScratch, CyclostationaryNoiseModel,
+};
 use crate::netlist::{Element, GND};
 use crate::CircuitError;
 
@@ -512,7 +516,12 @@ impl AutonomousPnoisePlan {
         wk: &mut AutoPnoiseWorker,
     ) -> Result<AutonomousPnoiseSummary, CircuitError> {
         let hb = self.auto.hb_plan();
-        let (n, k, m, h) = (self.unknowns(), self.spectrum_len(), hb.num_samples(), self.harmonics());
+        let (n, k, m, h) = (
+            self.unknowns(),
+            self.spectrum_len(),
+            hb.num_samples(),
+            self.harmonics(),
+        );
         let n_hb = self.total_unknowns();
         let lu = self.auto.auto_lu();
         let n_slots = lu.plan.n_slots;
@@ -571,7 +580,10 @@ impl AutonomousPnoisePlan {
         // Exact Demir bi-orthogonality error: | (1/M) sum_u,m v1(t_m) q_dot(t_m) - 1 |.
         let mut biortho_acc = 0.0f64;
         for u in 0..n {
-            fft.idft_to_time(&wk.auto_wk.j_omega[u * k..(u + 1) * k], &mut wk.tmp_time[..m]);
+            fft.idft_to_time(
+                &wk.auto_wk.j_omega[u * k..(u + 1) * k],
+                &mut wk.tmp_time[..m],
+            );
             let v1u = &wk.v1_time[u * m..(u + 1) * m];
             for q in 0..m {
                 biortho_acc += v1u[q] * (omega0 * wk.tmp_time[q]);
@@ -589,13 +601,8 @@ impl AutonomousPnoisePlan {
             m,
             &mut wk.x_time_full,
         );
-        self.noise.eval_time_values_into(
-            params,
-            &wk.x_time_full,
-            n,
-            m,
-            &mut wk.noise_scratch,
-        )?;
+        self.noise
+            .eval_time_values_into(params, &wk.x_time_full, n, m, &mut wk.noise_scratch)?;
 
         let inv_m = 1.0 / m as f64;
         let mut c_total = 0.0f64;
@@ -663,7 +670,11 @@ impl AutonomousPnoisePlan {
                 self.cfft.transform_unscaled(buf, false);
                 for s in 0..k {
                     let ns = s as isize - h as isize;
-                    let bin = if ns >= 0 { ns as usize } else { m - (-ns) as usize };
+                    let bin = if ns >= 0 {
+                        ns as usize
+                    } else {
+                        m - (-ns) as usize
+                    };
                     wk.gamma[gbase + s] = [buf[bin][0] * inv_m, buf[bin][1] * inv_m];
                 }
             }
@@ -747,17 +758,12 @@ impl AutonomousPnoisePlan {
         if !(c_total > 0.0) || self.noise.sources.iter().all(|s| s.flicker_zero) {
             return 0.0;
         }
-        let has_nonzero_gamma = self
-            .noise
-            .sources
-            .iter()
-            .enumerate()
-            .any(|(e, src)| {
-                !src.flicker_zero
-                    && wk.gamma[e * self.spectrum_len()..(e + 1) * self.spectrum_len()]
-                        .iter()
-                        .any(|g| g[0] != 0.0 || g[1] != 0.0)
-            });
+        let has_nonzero_gamma = self.noise.sources.iter().enumerate().any(|(e, src)| {
+            !src.flicker_zero
+                && wk.gamma[e * self.spectrum_len()..(e + 1) * self.spectrum_len()]
+                    .iter()
+                    .any(|g| g[0] != 0.0 || g[1] != 0.0)
+        });
         if !has_nonzero_gamma {
             return 0.0;
         }
@@ -880,7 +886,12 @@ impl AutonomousPnoisePlan {
         wk: &mut AutoPnoiseWorker,
     ) -> Result<AutonomousPnoiseSummary, CircuitError> {
         let hb = self.auto.hb_plan();
-        let (n, k, m, h) = (self.unknowns(), self.spectrum_len(), hb.num_samples(), self.harmonics());
+        let (n, k, m, h) = (
+            self.unknowns(),
+            self.spectrum_len(),
+            hb.num_samples(),
+            self.harmonics(),
+        );
         let n_hb = self.total_unknowns();
         self.auto.ensure_worker_buffers(&mut wk.auto_wk);
         wk.ensure(
@@ -977,7 +988,8 @@ impl AutonomousPnoisePlan {
         out_fom_db: &mut [f64],
         out_device_pn: Option<&mut [f64]>,
     ) -> Result<AutonomousPnoiseSummary, CircuitError> {
-        if x_init.len() != self.total_unknowns() || !(f0_guess_hz.is_finite() && f0_guess_hz > 0.0) {
+        if x_init.len() != self.total_unknowns() || !(f0_guess_hz.is_finite() && f0_guess_hz > 0.0)
+        {
             return Err(CircuitError::Shape("invalid PSS initial guess".into()));
         }
         self.check_forward_buffers(
@@ -1070,7 +1082,11 @@ impl AutonomousPnoisePlan {
             flicker_dbc_per_hz,
             fom_db,
             device_pn,
-            device_names: self.device_names().into_iter().map(str::to_string).collect(),
+            device_names: self
+                .device_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         })
     }
 
@@ -1211,7 +1227,12 @@ impl AutonomousPnoisePlan {
 
         out_grads[..n_params].fill(0.0);
         let hb = self.auto.hb_plan();
-        let (n, k, m, h) = (self.unknowns(), self.spectrum_len(), hb.num_samples(), self.harmonics());
+        let (n, k, m, h) = (
+            self.unknowns(),
+            self.spectrum_len(),
+            hb.num_samples(),
+            self.harmonics(),
+        );
         let inv_m = 1.0 / m as f64;
         let inv_ln10 = 1.0 / std::f64::consts::LN_10;
         let inv_ln10_10 = 10.0 * inv_ln10;
@@ -1368,8 +1389,8 @@ impl AutonomousPnoisePlan {
             for (e, src) in self.noise.sources.iter().enumerate() {
                 let sbase = e * m;
                 let gbase = e * k;
-                let has_fl = !src.flicker_zero
-                    && wk.kappa[gbase..gbase + k].iter().any(|&v| v != 0.0);
+                let has_fl =
+                    !src.flicker_zero && wk.kappa[gbase..gbase + k].iter().any(|&v| v != 0.0);
                 if has_fl {
                     let fbuf = &mut wk.fft_buf[..m];
                     fbuf.fill([0.0, 0.0]);
@@ -1379,7 +1400,11 @@ impl AutonomousPnoisePlan {
                             continue;
                         }
                         let ns = s as isize - h as isize;
-                        let bin = if ns >= 0 { ns as usize } else { m - (-ns) as usize };
+                        let bin = if ns >= 0 {
+                            ns as usize
+                        } else {
+                            m - (-ns) as usize
+                        };
                         let gm = wk.gamma[gbase + s];
                         fbuf[bin] = [kap * gm[0], -kap * gm[1]];
                     }
@@ -1606,8 +1631,8 @@ impl AutonomousPnoisePlan {
                         for (ji, port) in spec.ports.iter().enumerate() {
                             let slot = self.chg_port_of_spec[si - n_devs][ji] as usize;
                             let dst = &mut wk.w_c[slot * m..(slot + 1) * m];
-                            let c_arr =
-                                &wk.auto_wk.tout[derivs[port.deriv as usize].out_idx as usize * m..][..m];
+                            let c_arr = &wk.auto_wk.tout
+                                [derivs[port.deriv as usize].out_idx as usize * m..][..m];
                             let mut acc_w = 0.0f64;
                             match (port.cp_unk, port.cn_unk) {
                                 (Some(cp), Some(cn)) => {
@@ -1684,12 +1709,30 @@ impl AutonomousPnoisePlan {
                                     let wj = wk.w_g[(base + j as usize) * m + q];
                                     let wl = wk.w_g[(base + l as usize) * m + q];
                                     if wj != 0.0 {
-                                        let (cp, cn) = self.hess.device_ports[device as usize][l as usize];
-                                        add_full_node_wt(unk, &mut wk.v_bar_full, m, q, cp, cn, wj * val);
+                                        let (cp, cn) =
+                                            self.hess.device_ports[device as usize][l as usize];
+                                        add_full_node_wt(
+                                            unk,
+                                            &mut wk.v_bar_full,
+                                            m,
+                                            q,
+                                            cp,
+                                            cn,
+                                            wj * val,
+                                        );
                                     }
                                     if l > j && wl != 0.0 {
-                                        let (cp, cn) = self.hess.device_ports[device as usize][j as usize];
-                                        add_full_node_wt(unk, &mut wk.v_bar_full, m, q, cp, cn, wl * val);
+                                        let (cp, cn) =
+                                            self.hess.device_ports[device as usize][j as usize];
+                                        add_full_node_wt(
+                                            unk,
+                                            &mut wk.v_bar_full,
+                                            m,
+                                            q,
+                                            cp,
+                                            cn,
+                                            wl * val,
+                                        );
                                     }
                                 }
                                 HessTarget::StateCharge { charge, j, l } => {
@@ -1697,12 +1740,30 @@ impl AutonomousPnoisePlan {
                                     let wj = wk.w_c[(base + j as usize) * m + q];
                                     let wl = wk.w_c[(base + l as usize) * m + q];
                                     if wj != 0.0 {
-                                        let (cp, cn) = self.hess.charge_ports[charge as usize][l as usize];
-                                        add_full_node_wt(unk, &mut wk.v_bar_full, m, q, cp, cn, wj * val);
+                                        let (cp, cn) =
+                                            self.hess.charge_ports[charge as usize][l as usize];
+                                        add_full_node_wt(
+                                            unk,
+                                            &mut wk.v_bar_full,
+                                            m,
+                                            q,
+                                            cp,
+                                            cn,
+                                            wj * val,
+                                        );
                                     }
                                     if l > j && wl != 0.0 {
-                                        let (cp, cn) = self.hess.charge_ports[charge as usize][j as usize];
-                                        add_full_node_wt(unk, &mut wk.v_bar_full, m, q, cp, cn, wl * val);
+                                        let (cp, cn) =
+                                            self.hess.charge_ports[charge as usize][j as usize];
+                                        add_full_node_wt(
+                                            unk,
+                                            &mut wk.v_bar_full,
+                                            m,
+                                            q,
+                                            cp,
+                                            cn,
+                                            wl * val,
+                                        );
                                     }
                                 }
                                 HessTarget::MixedCurrent { device, j, param } => {

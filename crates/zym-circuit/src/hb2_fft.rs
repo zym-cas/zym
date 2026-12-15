@@ -717,10 +717,7 @@ mod tests {
     #[test]
     fn truncation_counts_and_slots() {
         assert_eq!(TwoToneTruncation::Diamond { order: 5 }.spectrum_len(), 61);
-        assert_eq!(
-            TwoToneTruncation::Box { h1: 7, h2: 3 }.spectrum_len(),
-            105
-        );
+        assert_eq!(TwoToneTruncation::Box { h1: 7, h2: 3 }.spectrum_len(), 105);
         let plan = RealFft2DPlan::new(
             TwoToneTruncation::Diamond { order: 3 },
             None,
@@ -805,17 +802,13 @@ mod tests {
                     let lhs_d: f64 = (0..k)
                         .map(|j| lambda[j * w + lane] * df[j * w + lane])
                         .sum();
-                    let rhs_d: f64 = (0..m)
-                        .map(|q| dt_lam[q * w + lane] * f[q * w + lane])
-                        .sum();
+                    let rhs_d: f64 = (0..m).map(|q| dt_lam[q * w + lane] * f[q * w + lane]).sum();
                     assert!(
                         (lhs_d - rhs_d).abs() < 1e-13,
                         "D2^T duality mismatch: lhs={lhs_d} rhs={rhs_d}"
                     );
 
-                    let lhs_e: f64 = (0..m)
-                        .map(|q| f[q * w + lane] * e_lam[q * w + lane])
-                        .sum();
+                    let lhs_e: f64 = (0..m).map(|q| f[q * w + lane] * e_lam[q * w + lane]).sum();
                     let rhs_e: f64 = (0..k)
                         .map(|j| et_f[j * w + lane] * lambda[j * w + lane])
                         .sum();

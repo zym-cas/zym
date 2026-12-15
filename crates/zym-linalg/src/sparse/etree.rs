@@ -344,11 +344,7 @@ impl SparseLuPlan {
 
     /// Zero-allocation in-place complex `[re, im]` static-slot LU factorization
     /// using Smith's overflow-safe reciprocal.
-    pub fn factor_complex_into(
-        &self,
-        vals: &mut [[f64; 2]],
-        inv_pivots: &mut [[f64; 2]],
-    ) -> bool {
+    pub fn factor_complex_into(&self, vals: &mut [[f64; 2]], inv_pivots: &mut [[f64; 2]]) -> bool {
         debug_assert!(vals.len() >= self.n_slots);
         debug_assert!(inv_pivots.len() >= self.n);
         let mut ok = true;
@@ -780,11 +776,15 @@ mod tests {
         plan.solve_transpose_into(&vals, &inv, &l_off, &l_op, &rhs, &mut xt, &mut tmp);
         for r in 0..n {
             let atx: f64 = (0..n).map(|c| dense[c][r] * xt[c]).sum();
-            assert!((atx - rhs[r]).abs() < 1e-12, "t-row {r}: {atx} != {}", rhs[r]);
+            assert!(
+                (atx - rhs[r]).abs() < 1e-12,
+                "t-row {r}: {atx} != {}",
+                rhs[r]
+            );
         }
 
         // Complex check
-        let cdense: [[ [f64; 2]; 4 ]; 4] = [
+        let cdense: [[[f64; 2]; 4]; 4] = [
             [[0.0, 0.0], [2.5, 0.3], [-1.0, 0.4], [0.0, 0.0]],
             [[3.0, -0.5], [0.0, 0.0], [0.5, 0.2], [4.0, -1.1]],
             [[0.0, 0.0], [-1.5, 0.7], [0.0, 0.0], [2.0, 0.6]],

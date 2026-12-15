@@ -21,7 +21,9 @@ use crate::dc_simd::RealKernel;
 use crate::hb::{HarmonicBalancePlan, HbConfig, HbLinearSolver, LuTables};
 use crate::hb_fft::default_samples;
 use crate::hb_kernels::{hb_stamp_conversion, HbNlBlock};
-use crate::transient::{InitialCondition, NonlinearTransientPlan, TransientConfig, TransientMethod};
+use crate::transient::{
+    InitialCondition, NonlinearTransientPlan, TransientConfig, TransientMethod,
+};
 use crate::CircuitError;
 
 static NEXT_AUTO_PLAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -531,7 +533,9 @@ impl AutonomousHbPlan {
             abs_tol_i: 1e-10,
             ..TransientConfig::default()
         };
-        let tran_plan = NonlinearTransientPlan::compile(netlist, t_cfg).ok().map(Arc::new);
+        let tran_plan = NonlinearTransientPlan::compile(netlist, t_cfg)
+            .ok()
+            .map(Arc::new);
 
         let default_kick_u = hb
             .nl_nodes()
@@ -658,8 +662,7 @@ impl AutonomousHbPlan {
         }
 
         if !self.hb.nl_specs().is_empty() {
-            self.hb
-                .eval_time_state_with_x_into(params, x, vt, tout)?;
+            self.hb.eval_time_state_with_x_into(params, x, vt, tout)?;
             let fft = self.hb.fft_scalar();
             for nl in self.hb.nl_specs() {
                 fft.dft_from_time(&tout[nl.value_out as usize * m..][..m], &mut spec[..k]);
@@ -711,7 +714,12 @@ impl AutonomousHbPlan {
         let fft = self.hb.fft_scalar();
         for deriv in self.hb.derivs() {
             let src = &wk.tout[deriv.out_idx as usize * m..][..m];
-            fft.dft_for_conversion(src, &mut wk.g0[..1], &mut wk.gc[..spec_conv], &mut wk.gs[..spec_conv]);
+            fft.dft_for_conversion(
+                src,
+                &mut wk.g0[..1],
+                &mut wk.gc[..spec_conv],
+                &mut wk.gs[..spec_conv],
+            );
             hb_stamp_conversion(
                 RealKernel::Scalar,
                 1,
@@ -734,8 +742,8 @@ impl AutonomousHbPlan {
             }
         }
         let beta = max_diag.max(1.0);
-        let ph_slot = self.s1_diag_slot[phase_u]
-            .expect("phase_unknown must have an s1 diagonal slot");
+        let ph_slot =
+            self.s1_diag_slot[phase_u].expect("phase_unknown must have an s1 diagonal slot");
         vals[ph_slot] += beta;
         wk.vals_orig[..n_slots].copy_from_slice(vals);
         beta
@@ -792,11 +800,16 @@ impl AutonomousHbPlan {
         let steps = n_steps.max(64);
         let t_end = t_stop.unwrap_or_else(|| 32.0 / self.cfg.f0_hint_hz.max(1.0));
         if !(t_end.is_finite() && t_end > 0.0) {
-            return Err(CircuitError::Shape("transient t_stop must be positive".into()));
+            return Err(CircuitError::Shape(
+                "transient t_stop must be positive".into(),
+            ));
         }
 
         // Compute DC operating point and apply small asymmetry kick.
-        if !self.hb.eval_dc_warm_start_single(params, &mut wk.x[..self.n_hb]) {
+        if !self
+            .hb
+            .eval_dc_warm_start_single(params, &mut wk.x[..self.n_hb])
+        {
             wk.x[..self.n_hb].fill(0.0);
         }
         for u in 0..n {
@@ -961,9 +974,7 @@ impl AutonomousHbPlan {
                 &mut wk.j_omega[..n_hb],
             )?;
 
-            res_inf = wk.r[..n_hb]
-                .iter()
-                .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+            res_inf = wk.r[..n_hb].iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
             let c_ph = -wk.x[ph_s1];
             if !res_inf.is_finite() {
                 return Err(CircuitError::Singular);
@@ -1161,9 +1172,7 @@ impl AutonomousHbPlan {
                 &mut wk.r[..n_hb],
                 &mut wk.j_omega[..n_hb],
             )?;
-            res_inf = wk.r[..n_hb]
-                .iter()
-                .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+            res_inf = wk.r[..n_hb].iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
             beta = self.assemble_bordered_jacobian(omega0, phase_u, wk);
             if !self
                 .auto_lu
@@ -1238,7 +1247,9 @@ impl AutonomousHbPlan {
                     n_steps,
                     kick_node,
                     kick_v,
-                } => self.startup_transient_fft(params, *t_stop, *n_steps, *kick_node, *kick_v, wk)?,
+                } => {
+                    self.startup_transient_fft(params, *t_stop, *n_steps, *kick_node, *kick_v, wk)?
+                }
                 AutoStartup::Guess { f0_hz, x_init } => {
                     wk.x[..self.n_hb].copy_from_slice(x_init);
                     let phase_u = match self.cfg.phase_unknown {
@@ -1443,10 +1454,7 @@ impl AutonomousHbPlan {
         if params.len() < n_params {
             return Err(CircuitError::Shape("params slice too short".into()));
         }
-        if x_bar.len() != self.n_hb
-            || out_spectrum.len() < self.n_hb
-            || out_grad.len() < n_params
-        {
+        if x_bar.len() != self.n_hb || out_spectrum.len() < self.n_hb || out_grad.len() < n_params {
             return Err(CircuitError::Shape("VJP buffer length mismatch".into()));
         }
         let params = &params[..n_params];
@@ -1481,7 +1489,9 @@ impl AutonomousHbPlan {
             || out_f_osc_hz.len() < n_corners
             || out_grads.len() < n_corners * n_params
         {
-            return Err(CircuitError::Shape("sweep freq-grad buffer mismatch".into()));
+            return Err(CircuitError::Shape(
+                "sweep freq-grad buffer mismatch".into(),
+            ));
         }
         let mut converged_count = 0usize;
         let mut prev: Option<(f64, usize)> = None;

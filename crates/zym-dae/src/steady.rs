@@ -577,7 +577,10 @@ impl SteadyPlan {
         let max_w = kernel.width();
         wk.ensure_batch(max_w);
 
-        if max_w == 1 || n_corners == 1 || (matches!(cfg.simd_mode, SimdMode::Auto) && n_corners <= 2) {
+        if max_w == 1
+            || n_corners == 1
+            || (matches!(cfg.simd_mode, SimdMode::Auto) && n_corners <= 2)
+        {
             for c in 0..n_corners {
                 let p = &params_batch[c * np..(c + 1) * np];
                 let x = &mut x_io_batch[c * n..(c + 1) * n];

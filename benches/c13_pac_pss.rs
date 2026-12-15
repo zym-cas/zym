@@ -154,22 +154,28 @@ fn bench_hb_pac(harmonics: usize) {
     let mut grads = vec![0.0; base.len()];
 
     // Warmup
-    plan.solve_pac_into(&base, &freqs, &mut re, &mut im).unwrap();
-    plan.solve_pac_vjp_into(&base, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads)
+    plan.solve_pac_into(&base, &freqs, &mut re, &mut im)
         .unwrap();
+    plan.solve_pac_vjp_into(
+        &base, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads,
+    )
+    .unwrap();
 
     let reps = 50usize;
     let t0 = Instant::now();
     for _ in 0..reps {
-        plan.solve_pac_into(&base, &freqs, &mut re, &mut im).unwrap();
+        plan.solve_pac_into(&base, &freqs, &mut re, &mut im)
+            .unwrap();
         black_box(&re);
     }
     let fwd_ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
 
     let t1 = Instant::now();
     for _ in 0..reps {
-        plan.solve_pac_vjp_into(&base, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads)
-            .unwrap();
+        plan.solve_pac_vjp_into(
+            &base, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads,
+        )
+        .unwrap();
         black_box(&grads);
     }
     let vjp_ms = t1.elapsed().as_secs_f64() * 1e3 / reps as f64;
@@ -256,7 +262,9 @@ fn bench_autonomous_vco_and_ring() {
     let warm_plan = AutonomousHbPlan::compile(&net, &warm_cfg).unwrap();
     let mut spec = vec![0.0; warm_plan.total_unknowns()];
     let mut grad = vec![0.0; base.len()];
-    warm_plan.solve_freq_grad_into(&base, &mut spec, &mut grad).unwrap();
+    warm_plan
+        .solve_freq_grad_into(&base, &mut spec, &mut grad)
+        .unwrap();
 
     let reps = 200usize;
     let t_w0 = Instant::now();
@@ -271,7 +279,11 @@ fn bench_autonomous_vco_and_ring() {
     for rep in 0..reps {
         let mut p = base.clone();
         p[0] = base[0] * (1.0 + 0.001 * ((rep % 2) as f64 + 1.0));
-        black_box(warm_plan.solve_freq_grad_into(&p, &mut spec, &mut grad).unwrap());
+        black_box(
+            warm_plan
+                .solve_freq_grad_into(&p, &mut spec, &mut grad)
+                .unwrap(),
+        );
     }
     let warm_fg_ms = t_g0.elapsed().as_secs_f64() * 1e3 / reps as f64;
 
@@ -280,12 +292,20 @@ fn bench_autonomous_vco_and_ring() {
     warm_plan.solve_into(&p_fixed, &mut spec).unwrap();
     let t_c0 = Instant::now();
     for _ in 0..reps {
-        black_box(warm_plan.solve_freq_grad_into(&p_fixed, &mut spec, &mut grad).unwrap());
+        black_box(
+            warm_plan
+                .solve_freq_grad_into(&p_fixed, &mut spec, &mut grad)
+                .unwrap(),
+        );
     }
     let cached_grad_ms = t_c0.elapsed().as_secs_f64() * 1e3 / reps as f64;
 
     // 64-pt varactor tuning sweep (f_osc + K_VCO)
-    let vt_idx = cold_plan.param_names().iter().position(|s| s == "v_tune").unwrap();
+    let vt_idx = cold_plan
+        .param_names()
+        .iter()
+        .position(|s| s == "v_tune")
+        .unwrap();
     let n_pts = 64usize;
     let mut corners = Vec::with_capacity(n_pts * base.len());
     for i in 0..n_pts {
@@ -755,7 +775,11 @@ fn bench_autonomous_pnoise_vco_and_ring() {
 
         // 64-pt V_tune phase-noise sweep
         let n_pts = 64usize;
-        let vt_idx = warm.param_names().iter().position(|s| s == "vtune_val").unwrap();
+        let vt_idx = warm
+            .param_names()
+            .iter()
+            .position(|s| s == "vtune_val")
+            .unwrap();
         let mut corners = Vec::with_capacity(n_pts * base.len());
         for i in 0..n_pts {
             let mut row = base.clone();
@@ -765,8 +789,15 @@ fn bench_autonomous_pnoise_vco_and_ring() {
         let mut f_sw = vec![0.0; n_pts];
         let mut dbc_sw = vec![0.0; n_pts * n_off];
         let mut fom_sw = vec![0.0; n_pts * n_off];
-        warm.solve_sweep_into(&corners, n_pts, &offsets, &mut f_sw, &mut dbc_sw, Some(&mut fom_sw))
-            .unwrap();
+        warm.solve_sweep_into(
+            &corners,
+            n_pts,
+            &offsets,
+            &mut f_sw,
+            &mut dbc_sw,
+            Some(&mut fom_sw),
+        )
+        .unwrap();
         let t_s0 = Instant::now();
         for _ in 0..10 {
             black_box(

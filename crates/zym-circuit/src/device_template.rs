@@ -2292,10 +2292,7 @@ fn clamp_junction_bindings(
     [cjo, vj, m, fc]
 }
 
-fn collect_ekv_junctions(
-    netlist: &NonlinearNetlist,
-    skip_devices: &[bool],
-) -> Vec<HbJunctionMeta> {
+fn collect_ekv_junctions(netlist: &NonlinearNetlist, skip_devices: &[bool]) -> Vec<HbJunctionMeta> {
     let mut out = Vec::new();
     if !crate::dc_ac_adjoint::template_instancing_enabled() {
         return out;
@@ -2381,8 +2378,10 @@ fn collect_ekv_junctions(
     out
 }
 
-fn build_junction_template_programs(
-) -> Option<(crate::adjoint::AdjointProgram, crate::adjoint::AdjointProgram)> {
+fn build_junction_template_programs() -> Option<(
+    crate::adjoint::AdjointProgram,
+    crate::adjoint::AdjointProgram,
+)> {
     use zym_rules::{diff, simplify_fast};
     let mut jnet = NonlinearNetlist::new();
     let p = jnet.node("p");
@@ -2410,8 +2409,9 @@ fn build_junction_template_programs(
     let dq_dm = simplify_fast(arena, diff(arena, q_expr, m_s));
     let dq_dfc = simplify_fast(arena, diff(arena, q_expr, fc_s));
     let inputs = [port0, cjo_s, vj_s, m_s, fc_s];
-    let fwd = crate::adjoint::AdjointProgram::compile(arena, &[], &[q_expr, dq_dvd], &inputs, false)
-        .ok()?;
+    let fwd =
+        crate::adjoint::AdjointProgram::compile(arena, &[], &[q_expr, dq_dvd], &inputs, false)
+            .ok()?;
     let part = crate::adjoint::AdjointProgram::compile(
         arena,
         &[],
@@ -2563,8 +2563,8 @@ pub(crate) fn build_hb_templated_charge(
         None
     };
 
-    let has_intrinsic = !val_entries.iter().all(|v| v.is_empty())
-        || !deriv_entries.iter().all(|v| v.is_empty());
+    let has_intrinsic =
+        !val_entries.iter().all(|v| v.is_empty()) || !deriv_entries.iter().all(|v| v.is_empty());
     if !has_intrinsic && junction_instances.is_empty() {
         return None;
     }
@@ -2688,7 +2688,12 @@ pub(crate) fn eval_hb_charge_rows_sampled(
                                 .out_ptrs
                                 .push(unsafe { scratch.outs.as_mut_ptr().add(k * inst_w) });
                         }
-                        deriv_prog.run_real(kernel, &scratch.var_ptrs, &scratch.out_ptrs, inst_w)?;
+                        deriv_prog.run_real(
+                            kernel,
+                            &scratch.var_ptrs,
+                            &scratch.out_ptrs,
+                            inst_w,
+                        )?;
                         for l in 0..inst_w {
                             let pos = lane0 + l;
                             if pos >= insts.len() {
@@ -2720,11 +2725,15 @@ pub(crate) fn eval_hb_charge_rows_sampled(
         }
         scratch.var_ptrs.clear();
         for i in 0..j_in {
-            scratch.var_ptrs.push(unsafe { scratch.vars.as_ptr().add(i) });
+            scratch
+                .var_ptrs
+                .push(unsafe { scratch.vars.as_ptr().add(i) });
         }
         scratch.out_ptrs.clear();
         for i in 0..2 {
-            scratch.out_ptrs.push(unsafe { scratch.outs.as_mut_ptr().add(i) });
+            scratch
+                .out_ptrs
+                .push(unsafe { scratch.outs.as_mut_ptr().add(i) });
         }
         let prow = &params[lane * n_params..(lane + 1) * n_params];
         for j in &tpl.junction_instances {
@@ -3101,11 +3110,15 @@ pub(crate) fn eval_hb_partials_sampled_into(
         }
         scratch.var_ptrs.clear();
         for i in 0..j_in {
-            scratch.var_ptrs.push(unsafe { scratch.vars.as_ptr().add(i) });
+            scratch
+                .var_ptrs
+                .push(unsafe { scratch.vars.as_ptr().add(i) });
         }
         scratch.out_ptrs.clear();
         for i in 0..4 {
-            scratch.out_ptrs.push(unsafe { scratch.outs.as_mut_ptr().add(i) });
+            scratch
+                .out_ptrs
+                .push(unsafe { scratch.outs.as_mut_ptr().add(i) });
         }
         let prow = &params[lane * n_params..(lane + 1) * n_params];
         for (j, spec, prows) in &tpl.junction_rows {
@@ -3227,12 +3240,10 @@ pub(crate) fn eval_forward_rows_sampled_simd(
                 let valid = (m - q0).min(sw);
                 for l in 0..sw {
                     let q = q0 + l.min(valid - 1);
-                    scratch.vars[l] =
-                        sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
-                            - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
-                    scratch.vars[sw + l] =
-                        sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
-                            - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
+                    scratch.vars[l] = sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
+                        - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
+                    scratch.vars[sw + l] = sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
+                        - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
                     scratch.vars[2 * sw + l] =
                         sample_at_node(node_row, vt, m, w, lane, q, ports[2][0])
                             - sample_at_node(node_row, vt, m, w, lane, q, ports[2][1]);
@@ -3326,9 +3337,8 @@ pub(crate) fn eval_hb_charge_rows_sampled_simd(
                     let valid = (m - q0).min(sw);
                     for l in 0..sw {
                         let q = q0 + l.min(valid - 1);
-                        scratch.vars[l] =
-                            sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
-                                - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
+                        scratch.vars[l] = sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
+                            - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
                         scratch.vars[sw + l] =
                             sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
                                 - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
@@ -3343,7 +3353,12 @@ pub(crate) fn eval_hb_charge_rows_sampled_simd(
                                 .out_ptrs
                                 .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
                         }
-                        val_prog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                        val_prog.run_real(
+                            sample_kernel,
+                            &scratch.var_ptrs,
+                            &scratch.out_ptrs,
+                            sw,
+                        )?;
                         for &(local, global_row) in &ve[vlo..vhi] {
                             let src_base = local as usize * sw;
                             for l in 0..valid {
@@ -3361,7 +3376,12 @@ pub(crate) fn eval_hb_charge_rows_sampled_simd(
                                 .out_ptrs
                                 .push(unsafe { scratch.outs.as_mut_ptr().add(k * sw) });
                         }
-                        deriv_prog.run_real(sample_kernel, &scratch.var_ptrs, &scratch.out_ptrs, sw)?;
+                        deriv_prog.run_real(
+                            sample_kernel,
+                            &scratch.var_ptrs,
+                            &scratch.out_ptrs,
+                            sw,
+                        )?;
                         for &(local, global_row) in &de[dlo..dhi] {
                             let src_base = local as usize * sw;
                             for l in 0..valid {
@@ -3498,12 +3518,10 @@ pub(crate) fn eval_hb_partials_sampled_simd_into(
                 let valid = (m - q0).min(sw);
                 for l in 0..sw {
                     let q = q0 + l.min(valid - 1);
-                    scratch.vars[l] =
-                        sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
-                            - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
-                    scratch.vars[sw + l] =
-                        sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
-                            - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
+                    scratch.vars[l] = sample_at_node(node_row, vt, m, w, lane, q, ports[0][0])
+                        - sample_at_node(node_row, vt, m, w, lane, q, ports[0][1]);
+                    scratch.vars[sw + l] = sample_at_node(node_row, vt, m, w, lane, q, ports[1][0])
+                        - sample_at_node(node_row, vt, m, w, lane, q, ports[1][1]);
                     scratch.vars[2 * sw + l] =
                         sample_at_node(node_row, vt, m, w, lane, q, ports[2][0])
                             - sample_at_node(node_row, vt, m, w, lane, q, ports[2][1]);

@@ -194,7 +194,10 @@ impl LinearizedFreqPlan {
             for i in 0..s {
                 let e = wk.c_m_slots[i];
                 let j = wk.c_j_slots[i];
-                wk.c_vals[i] = [sk[0] * e[0] - sk[1] * e[1] + j[0], sk[0] * e[1] + sk[1] * e[0] + j[1]];
+                wk.c_vals[i] = [
+                    sk[0] * e[0] - sk[1] * e[1] + j[0],
+                    sk[0] * e[1] + sk[1] * e[0] + j[1],
+                ];
             }
             let uk = if nu > 0 {
                 &u_in[k * nu..(k + 1) * nu]
@@ -214,8 +217,13 @@ impl LinearizedFreqPlan {
                 return Err(DaeError::SingularJacobian("frequency sweep"));
             }
             let xk = &mut x_out[k * n..(k + 1) * n];
-            m.lu_plan
-                .solve_factored_complex_into(&wk.c_vals, &wk.c_inv, &wk.c_rhs, xk, &mut wk.c_tmp);
+            m.lu_plan.solve_factored_complex_into(
+                &wk.c_vals,
+                &wk.c_inv,
+                &wk.c_rhs,
+                xk,
+                &mut wk.c_tmp,
+            );
 
             if ny > 0 {
                 let yk = &mut y_out[k * ny..(k + 1) * ny];
@@ -327,7 +335,10 @@ impl LinearizedFreqPlan {
             for i in 0..s {
                 let e = wk.c_m_slots[i];
                 let j = wk.c_j_slots[i];
-                wk.c_vals[i] = [sk[0] * e[0] - sk[1] * e[1] + j[0], sk[0] * e[1] + sk[1] * e[0] + j[1]];
+                wk.c_vals[i] = [
+                    sk[0] * e[0] - sk[1] * e[1] + j[0],
+                    sk[0] * e[1] + sk[1] * e[0] + j[1],
+                ];
             }
             let uk = if nu > 0 {
                 &u_in[k * nu..(k + 1) * nu]
@@ -371,7 +382,8 @@ impl LinearizedFreqPlan {
                         let coj = wk.c_mat[o * n + j];
                         wk.c_rhs[j][0] += coj * g_tilde[0];
                         wk.c_rhs[j][1] += coj * g_tilde[1];
-                        wk.w_c[o * n + j] += g_tilde[0] * wk.c_sol[j][0] - g_tilde[1] * wk.c_sol[j][1];
+                        wk.w_c[o * n + j] +=
+                            g_tilde[0] * wk.c_sol[j][0] - g_tilde[1] * wk.c_sol[j][1];
                     }
                     for c in 0..nu {
                         wk.w_d[o * nu + c] += g_tilde[0] * uk[c][0] - g_tilde[1] * uk[c][1];

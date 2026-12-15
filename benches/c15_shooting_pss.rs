@@ -146,7 +146,11 @@ fn bench_buck_high_q() {
         let mut trajs_vjp = vec![0.0; stride];
         let mut grads = vec![0.0; n_p];
 
-        assert!(plan.solve_single_into(&params, &mut traj).unwrap().converged);
+        assert!(
+            plan.solve_single_into(&params, &mut traj)
+                .unwrap()
+                .converged
+        );
         assert_eq!(
             plan.solve_vjp_into(&params, 1, &cot, &mut trajs_vjp, &mut grads)
                 .unwrap()
@@ -353,19 +357,33 @@ fn bench_boost_dcm() {
     }
     let mut out_batch = vec![0.0; n_c * stride];
     let mut out_sweep = vec![0.0; n_c * stride];
-    assert_eq!(plan.solve_batch_into(&corners, n_c, &mut out_batch).unwrap().converged, n_c);
-    assert_eq!(plan.solve_sweep_into(&corners, n_c, &mut out_sweep).unwrap().converged, n_c);
+    assert_eq!(
+        plan.solve_batch_into(&corners, n_c, &mut out_batch)
+            .unwrap()
+            .converged,
+        n_c
+    );
+    assert_eq!(
+        plan.solve_sweep_into(&corners, n_c, &mut out_sweep)
+            .unwrap()
+            .converged,
+        n_c
+    );
 
     let mut b_s = Vec::with_capacity(5);
     let mut s_s = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = Instant::now();
-        let rb = plan.solve_batch_into(&corners, n_c, &mut out_batch).unwrap();
+        let rb = plan
+            .solve_batch_into(&corners, n_c, &mut out_batch)
+            .unwrap();
         black_box(rb.converged);
         b_s.push(t0.elapsed().as_secs_f64() * 1e3);
 
         let t1 = Instant::now();
-        let rs = plan.solve_sweep_into(&corners, n_c, &mut out_sweep).unwrap();
+        let rs = plan
+            .solve_sweep_into(&corners, n_c, &mut out_sweep)
+            .unwrap();
         black_box(rs.converged);
         s_s.push(t1.elapsed().as_secs_f64() * 1e3);
     }
@@ -398,7 +416,17 @@ fn bench_flyback_k() {
     let p_rl = net.param("r_load");
 
     net.add_vsrc(vin_n, GND, 12.0);
-    net.add_vsrc_pulse(ctrl, GND, 0.0, 5.0, 0.04 * period, 0.02 * period, 0.02 * period, 0.38 * period, period);
+    net.add_vsrc_pulse(
+        ctrl,
+        GND,
+        0.0,
+        5.0,
+        0.04 * period,
+        0.02 * period,
+        0.02 * period,
+        0.38 * period,
+        period,
+    );
     let lp_idx = net.add_inductor(vin_n, lp_sw, ElemValue::Sym(p_lp));
     net.add_smooth_switch(
         lp_sw,
@@ -414,7 +442,8 @@ fn bench_flyback_k() {
     net.add_resistor(lp_sw, vin_n, 2.0e3);
 
     let ls_idx = net.add_inductor(GND, sec_d, ElemValue::Sym(p_ls));
-    net.add_mutual_inductance(lp_idx, ls_idx, ElemValue::Sym(p_k)).unwrap();
+    net.add_mutual_inductance(lp_idx, ls_idx, ElemValue::Sym(p_k))
+        .unwrap();
     net.add_resistor(sec_d, sec_hi, 0.05);
     net.add_diode_with_cap(
         sec_hi,
@@ -454,7 +483,12 @@ fn bench_flyback_k() {
     let mut grads = vec![0.0; n_p];
 
     assert!(plan.solve_single_into(&base, &mut traj).unwrap().converged);
-    assert_eq!(plan.solve_vjp_into(&base, 1, &cot, &mut trajs_vjp, &mut grads).unwrap().converged, 1);
+    assert_eq!(
+        plan.solve_vjp_into(&base, 1, &cot, &mut trajs_vjp, &mut grads)
+            .unwrap()
+            .converged,
+        1
+    );
 
     let mut f_s = Vec::with_capacity(7);
     let mut v_s = Vec::with_capacity(7);
@@ -465,7 +499,9 @@ fn bench_flyback_k() {
         f_s.push(t0.elapsed().as_secs_f64() * 1e3);
 
         let t1 = Instant::now();
-        let rv = plan.solve_vjp_into(&base, 1, &cot, &mut trajs_vjp, &mut grads).unwrap();
+        let rv = plan
+            .solve_vjp_into(&base, 1, &cot, &mut trajs_vjp, &mut grads)
+            .unwrap();
         black_box((rv.converged, grads[0]));
         v_s.push(t1.elapsed().as_secs_f64() * 1e3);
     }
@@ -476,24 +512,38 @@ fn bench_flyback_k() {
         let frac = i as f64 / (n_c - 1) as f64;
         let mut row = base.clone();
         row[2] = 0.980 + 0.015 * frac; // k_cpl
-        row[4] = 15.0 + 15.0 * frac;   // r_load
+        row[4] = 15.0 + 15.0 * frac; // r_load
         corners.extend_from_slice(&row);
     }
     let mut out_batch = vec![0.0; n_c * stride];
     let mut out_sweep = vec![0.0; n_c * stride];
-    assert_eq!(plan.solve_batch_into(&corners, n_c, &mut out_batch).unwrap().converged, n_c);
-    assert_eq!(plan.solve_sweep_into(&corners, n_c, &mut out_sweep).unwrap().converged, n_c);
+    assert_eq!(
+        plan.solve_batch_into(&corners, n_c, &mut out_batch)
+            .unwrap()
+            .converged,
+        n_c
+    );
+    assert_eq!(
+        plan.solve_sweep_into(&corners, n_c, &mut out_sweep)
+            .unwrap()
+            .converged,
+        n_c
+    );
 
     let mut b_s = Vec::with_capacity(5);
     let mut s_s = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = Instant::now();
-        let rb = plan.solve_batch_into(&corners, n_c, &mut out_batch).unwrap();
+        let rb = plan
+            .solve_batch_into(&corners, n_c, &mut out_batch)
+            .unwrap();
         black_box(rb.converged);
         b_s.push(t0.elapsed().as_secs_f64() * 1e3);
 
         let t1 = Instant::now();
-        let rs = plan.solve_sweep_into(&corners, n_c, &mut out_sweep).unwrap();
+        let rs = plan
+            .solve_sweep_into(&corners, n_c, &mut out_sweep)
+            .unwrap();
         black_box(rs.converged);
         s_s.push(t1.elapsed().as_secs_f64() * 1e3);
     }
@@ -516,7 +566,9 @@ fn bench_50_fet_ekv() {
     let vdd = net.node("vdd");
     let clk = net.node("clk");
     net.add_vsrc(vdd, GND, 1.8);
-    net.add_vsrc_pulse(clk, GND, 0.0, 1.8, 0.05e-6, 0.03e-6, 0.03e-6, 0.44e-6, period);
+    net.add_vsrc_pulse(
+        clk, GND, 0.0, 1.8, 0.05e-6, 0.03e-6, 0.03e-6, 0.44e-6, period,
+    );
 
     let w_n = net.param("w_n");
     let r_stage = net.param("r_stage");
@@ -539,7 +591,8 @@ fn bench_50_fet_ekv() {
     for i in 0..n_fets {
         let prev = stage_nodes[i];
         let next = stage_nodes[i + 1];
-        net.add_ekv_mos_values(next, prev, GND, GND, &n_card).unwrap();
+        net.add_ekv_mos_values(next, prev, GND, GND, &n_card)
+            .unwrap();
         net.add_resistor(vdd, next, ElemValue::Sym(r_stage));
         net.add_capacitor(next, GND, 2.5e-12);
     }
@@ -574,8 +627,17 @@ fn bench_50_fet_ekv() {
     let mut trajs_vjp = vec![0.0; stride];
     let mut grads = vec![0.0; plan.num_params()];
 
-    assert!(plan.solve_single_into(&params, &mut traj).unwrap().converged);
-    assert_eq!(plan.solve_vjp_into(&params, 1, &cot, &mut trajs_vjp, &mut grads).unwrap().converged, 1);
+    assert!(
+        plan.solve_single_into(&params, &mut traj)
+            .unwrap()
+            .converged
+    );
+    assert_eq!(
+        plan.solve_vjp_into(&params, 1, &cot, &mut trajs_vjp, &mut grads)
+            .unwrap()
+            .converged,
+        1
+    );
 
     let mut f_s = Vec::with_capacity(7);
     let mut v_s = Vec::with_capacity(7);
@@ -586,7 +648,9 @@ fn bench_50_fet_ekv() {
         f_s.push(t0.elapsed().as_secs_f64() * 1e3);
 
         let t1 = Instant::now();
-        let rv = plan.solve_vjp_into(&params, 1, &cot, &mut trajs_vjp, &mut grads).unwrap();
+        let rv = plan
+            .solve_vjp_into(&params, 1, &cot, &mut trajs_vjp, &mut grads)
+            .unwrap();
         black_box((rv.converged, grads[0]));
         v_s.push(t1.elapsed().as_secs_f64() * 1e3);
     }

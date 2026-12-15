@@ -107,7 +107,13 @@ fn hb_pnoise_lti_limit_matches_c12_noise_plan() {
 
 fn build_mixer_netlist(
     symbolic: bool,
-) -> (NonlinearNetlist, zym_circuit::NodeId, usize, usize, Vec<f64>) {
+) -> (
+    NonlinearNetlist,
+    zym_circuit::NodeId,
+    usize,
+    usize,
+    Vec<f64>,
+) {
     let mut net = NonlinearNetlist::new();
     let f_lo = 10.0e6;
 
@@ -144,9 +150,15 @@ fn build_mixer_netlist(
 
     net.add_vsrc(n_bias, GND, v_bias_v);
     if symbolic {
-        net.add_vsrc_sine_expr(n_lo, n_bias, ExprId::ZERO, match v_lo_v {
-            e => e,
-        }, f_lo);
+        net.add_vsrc_sine_expr(
+            n_lo,
+            n_bias,
+            ExprId::ZERO,
+            match v_lo_v {
+                e => e,
+            },
+            f_lo,
+        );
     } else {
         net.add_vsrc_sine(n_lo, n_bias, 0.0, 0.30, f_lo, 0.0, 0.0, 0.0);
     }
@@ -226,8 +238,7 @@ fn hb_pnoise_parseval_matches_explicit_dense_sideband_correlation() {
 
     // Get exact PXF vector `mu` at `out_u = n_if`, `output_sideband = 0` from HbPacPlan::solve_pac_pxf_into.
     let out_u = net.net().node_unknown(n_if).unwrap();
-    let pac_plan =
-        HbPacPlan::compile(&net, &HbPacConfig::new(f_lo, h, vec![out_u])).expect("pac");
+    let pac_plan = HbPacPlan::compile(&net, &HbPacConfig::new(f_lo, h, vec![out_u])).expect("pac");
     let n_u = pac_plan.unknowns();
     let mut pxf_re = vec![0.0; freqs.len() * n_u * k];
     let mut pxf_im = vec![0.0; freqs.len() * n_u * k];
@@ -281,7 +292,8 @@ fn hb_pnoise_parseval_matches_explicit_dense_sideband_correlation() {
     let fc = dnet.arena().rat(RegionKind::Base, 1, 2);
     let tt = dnet.arena().rat(RegionKind::Base, 1, 10_000_000_000);
     dnet.add_diode(va, vb, is, nvt).expect("diode");
-    dnet.add_junction_cap(va, vb, cjo, vj, mj, fc).expect("djcap");
+    dnet.add_junction_cap(va, vb, cjo, vj, mj, fc)
+        .expect("djcap");
     let _ = tt;
     dnet.add_resistor(vb, GND, r_load);
     dnet.add_capacitor(vb, GND, 10.0e-12);
@@ -354,7 +366,7 @@ fn hb_pnoise_parseval_matches_explicit_dense_sideband_correlation() {
             let _ = m2_d_re;
             let m2_re = d_re[u_va * k + l2] - d_re[u_vb * k + l2];
             let m2_im = -(d_im[u_va * k + l2] - d_im[u_vb * k + l2]); // conj
-            // Re( dmu_1 * conj(dmu_2) * S_{k1-k2} )
+                                                                      // Re( dmu_1 * conj(dmu_2) * S_{k1-k2} )
             let z_re = m1_d_re * m2_re - m1_d_im * m2_im;
             let z_im = m1_d_re * m2_im + m1_d_im * m2_re;
             dense_tot += z_re * sr - z_im * si;
@@ -398,7 +410,10 @@ fn hb_pnoise_analytical_passive_switching_mixer_nf() {
     let half = net.arena().rat(RegionKind::Base, 1, 2);
     let mod_expr = {
         let a = net.arena().mul(RegionKind::Base, &[half, v1]);
-        let one_plus = net.arena().add(RegionKind::Base, &[net.arena().rat(RegionKind::Base, 1, 1), a]);
+        let one_plus = net.arena().add(
+            RegionKind::Base,
+            &[net.arena().rat(RegionKind::Base, 1, 1), a],
+        );
         net.arena().mul(RegionKind::Base, &[g_base, v0, one_plus])
     };
     net.add_nonlinear_current(n_out, GND, &[(n_out, GND), (n_lo, GND)], mod_expr);
@@ -572,7 +587,8 @@ fn hb_pnoise_symbolic_r_source_nf_vjp_matches_5pt_fd() {
     ekv.vto = 0.45.into();
     ekv.cox = 8.5e-3.into();
     ekv.kf = 1.0e-23.into();
-    net.add_ekv_mos_values(n_d, n_g, GND, GND, &ekv).expect("ekv");
+    net.add_ekv_mos_values(n_d, n_g, GND, GND, &ekv)
+        .expect("ekv");
 
     let cfg = HbPnoiseConfig::new(10.0e6, 5, n_d, GND)
         .with_input_port(rf_src, -1, 50.0)
@@ -654,8 +670,7 @@ fn hb_pnoise_60_fet_multi_flavor_templated_compiles_and_solves() {
         prev = out;
     }
 
-    let cfg = HbPnoiseConfig::new(1.0e9, 3, prev, GND)
-        .with_linear_solver(HbLinearSolver::Gmres);
+    let cfg = HbPnoiseConfig::new(1.0e9, 3, prev, GND).with_linear_solver(HbLinearSolver::Gmres);
     let plan = HbPnoisePlan::compile(&net, &cfg).expect("60-FET HB-PNOISE compile");
     let res = plan.solve_single(&[], &[1.0e5]).expect("60-FET solve");
     assert!(res.out_psd[0].is_finite() && res.out_psd[0] > 0.0);

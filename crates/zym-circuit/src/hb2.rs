@@ -41,9 +41,8 @@ use crate::dc_simd::RealKernel;
 use crate::hb::{
     eval_time_prog, givens, hb_env_mode, hb_kernel, inf_norm, lane_mask, lane_sqrt,
     mutual_param_slots, output_rows, param_deriv_factor, param_derivs, port_voltage,
-    register_param, resolve_lin, set_out_ptrs, set_ptrs, unknown_of, CurPartial, HbInput,
-    HbMutual, HbProgram, LuTables, NlPort, NlSpec, QPartial, SendPtr, StaticSource, StatusBufs,
-    HB_TPL_FWD,
+    register_param, resolve_lin, set_out_ptrs, set_ptrs, unknown_of, CurPartial, HbInput, HbMutual,
+    HbProgram, LuTables, NlPort, NlSpec, QPartial, SendPtr, StaticSource, StatusBufs, HB_TPL_FWD,
 };
 use crate::hb2_fft::RealFft2DPlan;
 pub use crate::hb2_fft::{
@@ -583,7 +582,10 @@ enum Hb2Start {
 // Compilation Helpers
 // ----------------------------------------------------------------------
 
-fn source_rows(netlist: &NonlinearNetlist, source_idx: usize) -> Result<Vec<(u32, f64)>, CircuitError> {
+fn source_rows(
+    netlist: &NonlinearNetlist,
+    source_idx: usize,
+) -> Result<Vec<(u32, f64)>, CircuitError> {
     let elements = netlist.net().elements();
     let Some(elem) = elements.get(source_idx) else {
         return Err(CircuitError::Shape(format!(
@@ -611,7 +613,12 @@ fn source_rows(netlist: &NonlinearNetlist, source_idx: usize) -> Result<Vec<(u32
     }
 }
 
-fn match_frequency_pair(fft: &RealFft2DPlan, f1: f64, f2: f64, freq_hz: f64) -> Option<(isize, isize, f64)> {
+fn match_frequency_pair(
+    fft: &RealFft2DPlan,
+    f1: f64,
+    f2: f64,
+    freq_hz: f64,
+) -> Option<(isize, isize, f64)> {
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.max(1.0);
     // Prefer exact fundamentals (1, 0) / (0, 1) first, then other pairs in S^+.
     if near(f1, freq_hz) {
@@ -642,13 +649,17 @@ fn compile_tone_amp(
     match *val {
         ElemValue::Numeric(v) => {
             if !v.is_finite() {
-                return Err(CircuitError::Shape("two-tone amplitude must be finite".into()));
+                return Err(CircuitError::Shape(
+                    "two-tone amplitude must be finite".into(),
+                ));
             }
             Ok(ToneAmp::Const(v))
         }
         ElemValue::Rational(num, den) => {
             if den == 0 {
-                return Err(CircuitError::Shape("two-tone rational denominator is zero".into()));
+                return Err(CircuitError::Shape(
+                    "two-tone rational denominator is zero".into(),
+                ));
             }
             Ok(ToneAmp::Const(num as f64 / den as f64))
         }
@@ -682,7 +693,10 @@ fn compile_tone_amp(
 
 impl TwoToneHbPlan {
     /// Compiles a Two-Tone Harmonic Balance plan for `netlist` and `config`.
-    pub fn compile(netlist: &NonlinearNetlist, config: &TwoToneHbConfig) -> Result<Self, CircuitError> {
+    pub fn compile(
+        netlist: &NonlinearNetlist,
+        config: &TwoToneHbConfig,
+    ) -> Result<Self, CircuitError> {
         let n = netlist.net().unknowns();
         if n == 0 {
             return Err(CircuitError::Empty);
@@ -704,7 +718,9 @@ impl TwoToneHbPlan {
             || !(config.max_step_v > 0.0)
             || !(config.gmin >= 0.0)
         {
-            return Err(CircuitError::Shape("two-tone HB tolerances are invalid".into()));
+            return Err(CircuitError::Shape(
+                "two-tone HB tolerances are invalid".into(),
+            ));
         }
 
         let kernel = hb_kernel(config.simd);
@@ -940,8 +956,7 @@ impl TwoToneHbPlan {
         let mut outputs: Vec<ExprId> = Vec::new();
         let mut nl_specs: Vec<NlSpec> = Vec::new();
         let mut derivs: Vec<HbNlDeriv> = Vec::new();
-        let mut block_map: HashMap<(u32, u32), (Vec<(u32, f64)>, Vec<(u32, f64)>)> =
-            HashMap::new();
+        let mut block_map: HashMap<(u32, u32), (Vec<(u32, f64)>, Vec<(u32, f64)>)> = HashMap::new();
 
         let skip_inline: Vec<bool> = if crate::dc_ac_adjoint::template_instancing_enabled() {
             crate::device_template::templated_forward_devices(netlist)
@@ -1292,11 +1307,7 @@ impl TwoToneHbPlan {
 
         let templated_partials = if skip_inline.iter().any(|&b| b) || skip_charge.iter().any(|&b| b)
         {
-            crate::device_template::build_templated_hb_partials(
-                netlist,
-                &skip_inline,
-                &skip_charge,
-            )
+            crate::device_template::build_templated_hb_partials(netlist, &skip_inline, &skip_charge)
         } else {
             None
         };
@@ -1396,9 +1407,7 @@ impl TwoToneHbPlan {
                 }
             })
             .collect();
-        let gmin_diag_slots: Vec<u32> = (0..n_nodes)
-            .map(|u| slot_of[&(u, u)] as u32)
-            .collect();
+        let gmin_diag_slots: Vec<u32> = (0..n_nodes).map(|u| slot_of[&(u, u)] as u32).collect();
         let nl_slots: Vec<PreNlBlockSlot> = block_map
             .into_iter()
             .map(|((r, c), (cur_targets, q_targets))| PreNlBlockSlot {
@@ -1623,7 +1632,9 @@ impl TwoToneHbPlan {
         r_load: f64,
     ) -> Result<f64, CircuitError> {
         if !r_load.is_finite() || r_load <= 0.0 {
-            return Err(CircuitError::Shape("r_load must be finite and positive".into()));
+            return Err(CircuitError::Shape(
+                "r_load must be finite and positive".into(),
+            ));
         }
         let (mag, _) = self.tone_mag_phase(spectrum, probe_idx, k1, k2)?;
         Ok(10.0 * ((mag * mag / (2.0 * r_load)) / 1e-3).log10())
@@ -1803,7 +1814,12 @@ impl TwoToneHbPlan {
         let dev_outs = self.nl_prog.n_outs().max(1);
         let q_outs = self.nl_charge_prog.n_outs().max(1);
         wk.jit_outs.ensure(dev_outs.max(q_outs) * vw);
-        set_ptrs(&mut wk.var_ptrs, wk.jit_vars.as_slice().as_ptr(), n_inputs, vw);
+        set_ptrs(
+            &mut wk.var_ptrs,
+            wk.jit_vars.as_slice().as_ptr(),
+            n_inputs,
+            vw,
+        );
         set_out_ptrs(
             &mut wk.dev_out_ptrs,
             wk.jit_outs.as_mut_slice().as_mut_ptr(),
@@ -2005,7 +2021,12 @@ impl TwoToneHbPlan {
         Ok(())
     }
 
-    fn build_source_spectrum(&self, w: usize, _real: usize, wk: &mut Hb2Worker) -> Result<(), CircuitError> {
+    fn build_source_spectrum(
+        &self,
+        w: usize,
+        _real: usize,
+        wk: &mut Hb2Worker,
+    ) -> Result<(), CircuitError> {
         self.eval_tone_exprs(w, wk)?;
         let k = self.k;
         let b = wk.b_hat.as_mut_slice();
@@ -2239,7 +2260,8 @@ impl TwoToneHbPlan {
                 sample.fill(0.0);
                 let tout = wk.tout.as_slice();
                 for &(si, sign) in &active.specs {
-                    let src = &tout[self.nl_specs[si as usize].value_out as usize * m * w..][..m * w];
+                    let src =
+                        &tout[self.nl_specs[si as usize].value_out as usize * m * w..][..m * w];
                     for i in 0..m * w {
                         sample[i] += sign * src[i];
                     }
@@ -2257,7 +2279,8 @@ impl TwoToneHbPlan {
                 sample.fill(0.0);
                 let tout = wk.tout.as_slice();
                 for &(si, sign) in &active.specs {
-                    let src = &tout[self.nl_specs[si as usize].value_out as usize * m * w..][..m * w];
+                    let src =
+                        &tout[self.nl_specs[si as usize].value_out as usize * m * w..][..m * w];
                     for i in 0..m * w {
                         sample[i] += sign * src[i];
                     }
@@ -2356,7 +2379,15 @@ impl TwoToneHbPlan {
         }
     }
 
-    fn apply_precond_lanes(&self, w: usize, real: usize, transpose: bool, v: &[f64], z: &mut [f64], wk: &mut Hb2Worker) {
+    fn apply_precond_lanes(
+        &self,
+        w: usize,
+        real: usize,
+        transpose: bool,
+        v: &[f64],
+        z: &mut [f64],
+        wk: &mut Hb2Worker,
+    ) {
         let n = self.n;
         let k = self.k;
         let n_slots = self.pre.tables.plan.n_slots;
@@ -3160,8 +3191,8 @@ impl TwoToneHbPlan {
                         for lane in 0..real {
                             let bit = 1u32 << lane;
                             if pending & bit != 0 {
-                                x[row + lane] =
-                                    x_save[row + lane] + trial_scale[lane] * scale[lane] * dx[row + lane];
+                                x[row + lane] = x_save[row + lane]
+                                    + trial_scale[lane] * scale[lane] * dx[row + lane];
                             }
                         }
                     }
@@ -3199,8 +3230,8 @@ impl TwoToneHbPlan {
                     for lane in 0..real {
                         let bit = 1u32 << lane;
                         if pending & bit != 0 {
-                            x[row + lane] =
-                                x_save[row + lane] + trial_scale[lane] * scale[lane] * dx[row + lane];
+                            x[row + lane] = x_save[row + lane]
+                                + trial_scale[lane] * scale[lane] * dx[row + lane];
                         }
                     }
                 }
@@ -3213,7 +3244,11 @@ impl TwoToneHbPlan {
             let bit = 1u32 << lane;
             if done & bit == 0 {
                 outcome.iterations[lane] = limit;
-                outcome.residuals[lane] = if bad & bit != 0 { f64::NAN } else { res_final[lane] };
+                outcome.residuals[lane] = if bad & bit != 0 {
+                    f64::NAN
+                } else {
+                    res_final[lane]
+                };
             }
         }
         outcome.converged = done;
@@ -3253,7 +3288,11 @@ impl TwoToneHbPlan {
         let mut refinements = 0usize;
         let mut total_iters = 0usize;
         let mut last_residual = f64::NAN;
-        let cold_start = if dc_ok { Hb2Start::DcOp } else { Hb2Start::Zero };
+        let cold_start = if dc_ok {
+            Hb2Start::DcOp
+        } else {
+            Hb2Start::Zero
+        };
         let mut start = cold_start;
         while stage < stages {
             let alpha = ladder[stage];
@@ -3494,20 +3533,18 @@ impl TwoToneHbPlan {
         converged: &mut [bool],
     ) -> Result<TwoToneBatchResult, CircuitError> {
         self.check_batch_args(corners, n_corners, out)?;
-        if iterations.len() < n_corners || residuals.len() < n_corners || converged.len() < n_corners
+        if iterations.len() < n_corners
+            || residuals.len() < n_corners
+            || converged.len() < n_corners
         {
-            return Err(CircuitError::Shape("status buffer shorter than n_corners".into()));
+            return Err(CircuitError::Shape(
+                "status buffer shorter than n_corners".into(),
+            ));
         }
         let (fallbacks, n_blocks) =
             self.solve_batch_driver(corners, n_corners, out, iterations, residuals, converged)?;
         Ok(TwoToneBatchResult::aggregate(
-            n_corners,
-            fallbacks,
-            n_blocks,
-            iterations,
-            residuals,
-            converged,
-            true,
+            n_corners, fallbacks, n_blocks, iterations, residuals, converged, true,
         ))
     }
 
@@ -3593,8 +3630,7 @@ impl TwoToneHbPlan {
                     real * this.n_hb,
                 )
             };
-            let it_slice =
-                unsafe { std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real) };
+            let it_slice = unsafe { std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real) };
             let res_slice =
                 unsafe { std::slice::from_raw_parts_mut(res_ptr.offset(case0).0, real) };
             let conv_slice =
@@ -3711,13 +3747,7 @@ impl TwoToneHbPlan {
                     let conv_slice =
                         unsafe { std::slice::from_raw_parts_mut(conv_ptr.offset(start).0, count) };
                     match this.sweep_chunk_w1(
-                        corners,
-                        start,
-                        end,
-                        out_slice,
-                        it_slice,
-                        res_slice,
-                        conv_slice,
+                        corners, start, end, out_slice, it_slice, res_slice, conv_slice,
                     ) {
                         Ok(fb) => {
                             fb_total.fetch_add(fb, std::sync::atomic::Ordering::Relaxed);
@@ -3942,8 +3972,9 @@ impl TwoToneHbPlan {
                         let xc = cb + (1 + 2 * p) * w;
                         let xs = cb + (2 + 2 * p) * w;
                         for lane in 0..w {
-                            acc[lane] +=
-                                wp * (lambda[c + lane] * x[xs + lane] - lambda[s + lane] * x[xc + lane]);
+                            acc[lane] += wp
+                                * (lambda[c + lane] * x[xs + lane]
+                                    - lambda[s + lane] * x[xc + lane]);
                         }
                     }
                 }
@@ -3979,8 +4010,9 @@ impl TwoToneHbPlan {
                         let xc = cb + (1 + 2 * p) * w;
                         let xs = cb + (2 + 2 * p) * w;
                         for lane in 0..w {
-                            acc[lane] +=
-                                wp * (lambda[c + lane] * x[xs + lane] - lambda[s + lane] * x[xc + lane]);
+                            acc[lane] += wp
+                                * (lambda[c + lane] * x[xs + lane]
+                                    - lambda[s + lane] * x[xc + lane]);
                         }
                     }
                     for lane in 0..w {
@@ -4287,7 +4319,8 @@ impl TwoToneHbPlan {
                             real * this.n_params,
                         )
                     };
-                    let it = unsafe { std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real) };
+                    let it =
+                        unsafe { std::slice::from_raw_parts_mut(it_ptr.offset(case0).0, real) };
                     let rs =
                         unsafe { std::slice::from_raw_parts_mut(res_ptr.offset(case0).0, real) };
                     let cv =
@@ -4544,9 +4577,14 @@ impl TwoToneHbPlan {
         transpose: bool,
         y: &mut [f64],
     ) -> Result<(), CircuitError> {
-        if params.len() != self.n_params || x.len() < self.n_hb || v.len() < self.n_hb || y.len() < self.n_hb
+        if params.len() != self.n_params
+            || x.len() < self.n_hb
+            || v.len() < self.n_hb
+            || y.len() < self.n_hb
         {
-            return Err(CircuitError::Shape("invalid buffer size in apply_jvp_at".into()));
+            return Err(CircuitError::Shape(
+                "invalid buffer size in apply_jvp_at".into(),
+            ));
         }
         let fft = &self.fft_scalar;
         let kernel = RealKernel::Scalar;
@@ -4555,7 +4593,15 @@ impl TwoToneHbPlan {
             self.prepare_block(kernel, 1, 1, params, wk)?;
             wk.x.as_mut_slice()[..self.n_hb].copy_from_slice(&x[..self.n_hb]);
             self.eval_time_state(fft, 1, 1, wk)?;
-            self.jvp(fft, kernel, 1, transpose, &v[..self.n_hb], &mut y[..self.n_hb], wk);
+            self.jvp(
+                fft,
+                kernel,
+                1,
+                transpose,
+                &v[..self.n_hb],
+                &mut y[..self.n_hb],
+                wk,
+            );
             Ok(())
         })
     }
@@ -4570,9 +4616,14 @@ impl TwoToneHbPlan {
         transpose: bool,
         z: &mut [f64],
     ) -> Result<(), CircuitError> {
-        if params.len() != self.n_params || x.len() < self.n_hb || v.len() < self.n_hb || z.len() < self.n_hb
+        if params.len() != self.n_params
+            || x.len() < self.n_hb
+            || v.len() < self.n_hb
+            || z.len() < self.n_hb
         {
-            return Err(CircuitError::Shape("invalid buffer size in apply_precond_at".into()));
+            return Err(CircuitError::Shape(
+                "invalid buffer size in apply_precond_at".into(),
+            ));
         }
         let fft = &self.fft_scalar;
         let kernel = RealKernel::Scalar;

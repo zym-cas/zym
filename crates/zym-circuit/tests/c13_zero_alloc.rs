@@ -114,23 +114,37 @@ fn hb_pac_forward_pxf_and_vjp_zero_alloc_after_warmup() {
             .expect("warm fwd");
         plan.solve_pac_pxf_into(&params, &freqs, 0, -1, &mut pxf_re, &mut pxf_im)
             .expect("warm pxf");
-        plan.solve_pac_vjp_into(&params, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads)
-            .expect("warm vjp");
+        plan.solve_pac_vjp_into(
+            &params, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads,
+        )
+        .expect("warm vjp");
 
         let (r1, a_fwd) = measure_allocs(|| plan.solve_pac_into(&params, &freqs, &mut re, &mut im));
         r1.expect("fwd");
-        assert_eq!(a_fwd, 0, "HbPac {solver:?} solve_pac_into allocated {a_fwd} times");
+        assert_eq!(
+            a_fwd, 0,
+            "HbPac {solver:?} solve_pac_into allocated {a_fwd} times"
+        );
 
-        let (r2, a_pxf) =
-            measure_allocs(|| plan.solve_pac_pxf_into(&params, &freqs, 0, -1, &mut pxf_re, &mut pxf_im));
+        let (r2, a_pxf) = measure_allocs(|| {
+            plan.solve_pac_pxf_into(&params, &freqs, 0, -1, &mut pxf_re, &mut pxf_im)
+        });
         r2.expect("pxf");
-        assert_eq!(a_pxf, 0, "HbPac {solver:?} solve_pac_pxf_into allocated {a_pxf} times");
+        assert_eq!(
+            a_pxf, 0,
+            "HbPac {solver:?} solve_pac_pxf_into allocated {a_pxf} times"
+        );
 
         let (r3, a_vjp) = measure_allocs(|| {
-            plan.solve_pac_vjp_into(&params, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads)
+            plan.solve_pac_vjp_into(
+                &params, &freqs, &cot_re, &cot_im, &mut re, &mut im, &mut grads,
+            )
         });
         r3.expect("vjp");
-        assert_eq!(a_vjp, 0, "HbPac {solver:?} solve_pac_vjp_into allocated {a_vjp} times");
+        assert_eq!(
+            a_vjp, 0,
+            "HbPac {solver:?} solve_pac_vjp_into allocated {a_vjp} times"
+        );
     }
 }
 
@@ -205,16 +219,25 @@ fn autonomous_pss_solve_freq_grad_and_vjp_zero_alloc_after_warmup() {
     p2[0] *= 1.01;
     let (r_solve, a_solve) = measure_allocs(|| plan.solve_into(&p2, &mut spec));
     assert!(r_solve.expect("solve").converged);
-    assert_eq!(a_solve, 0, "AutonomousHbPlan::solve_into allocated {a_solve} times");
+    assert_eq!(
+        a_solve, 0,
+        "AutonomousHbPlan::solve_into allocated {a_solve} times"
+    );
 
     let (r_fg, a_fg) = measure_allocs(|| plan.solve_freq_grad_into(&p2, &mut spec, &mut grads));
     assert!(r_fg.expect("fg").converged);
-    assert_eq!(a_fg, 0, "AutonomousHbPlan::solve_freq_grad_into allocated {a_fg} times");
+    assert_eq!(
+        a_fg, 0,
+        "AutonomousHbPlan::solve_freq_grad_into allocated {a_fg} times"
+    );
 
     let (r_vjp, a_vjp) =
         measure_allocs(|| plan.solve_vjp_into(&p2, &x_bar, 1.0, &mut spec, &mut grads));
     assert!(r_vjp.expect("vjp").converged);
-    assert_eq!(a_vjp, 0, "AutonomousHbPlan::solve_vjp_into allocated {a_vjp} times");
+    assert_eq!(
+        a_vjp, 0,
+        "AutonomousHbPlan::solve_vjp_into allocated {a_vjp} times"
+    );
 }
 
 #[test]
@@ -307,7 +330,10 @@ fn hb_pnoise_forward_and_vjp_zero_alloc_after_warmup() {
             )
         });
         assert!(r1.expect("fwd") >= 0.0);
-        assert_eq!(a_fwd, 0, "HbPnoisePlan {solver:?} solve_pnoise_into allocated {a_fwd} times");
+        assert_eq!(
+            a_fwd, 0,
+            "HbPnoisePlan {solver:?} solve_pnoise_into allocated {a_fwd} times"
+        );
 
         let (r2, a_vjp) = measure_allocs(|| {
             plan.solve_pnoise_vjp_into(
@@ -324,7 +350,10 @@ fn hb_pnoise_forward_and_vjp_zero_alloc_after_warmup() {
             )
         });
         assert!(r2.expect("vjp") >= 0.0);
-        assert_eq!(a_vjp, 0, "HbPnoisePlan {solver:?} solve_pnoise_vjp_into allocated {a_vjp} times");
+        assert_eq!(
+            a_vjp, 0,
+            "HbPnoisePlan {solver:?} solve_pnoise_vjp_into allocated {a_vjp} times"
+        );
     }
 }
 
@@ -353,8 +382,10 @@ fn autonomous_pnoise_forward_and_vjp_zero_alloc_after_warmup() {
     nmos.vto = 0.45.into();
     nmos.cox = 8.5e-3.into();
     nmos.kf = 1.0e-23.into();
-    net.add_ekv_mos_values(n_vp, n_vn, GND, GND, &nmos).expect("m1");
-    net.add_ekv_mos_values(n_vn, n_vp, GND, GND, &nmos).expect("m2");
+    net.add_ekv_mos_values(n_vp, n_vn, GND, GND, &nmos)
+        .expect("m1");
+    net.add_ekv_mos_values(n_vn, n_vp, GND, GND, &nmos)
+        .expect("m2");
 
     let u_vp = net.net().node_unknown(n_vp).unwrap() as u32;
     let mut cold_cfg = AutonomousHbConfig::new(1.0e9, 5).with_phase_unknown(u_vp);
@@ -444,7 +475,10 @@ fn autonomous_pnoise_forward_and_vjp_zero_alloc_after_warmup() {
         )
     });
     assert!(r1.expect("fwd").hb.converged);
-    assert_eq!(a_fwd, 0, "AutonomousPnoisePlan::solve_into allocated {a_fwd} times");
+    assert_eq!(
+        a_fwd, 0,
+        "AutonomousPnoisePlan::solve_into allocated {a_fwd} times"
+    );
 
     let (r2, a_vjp) = measure_allocs(|| {
         plan.solve_pnoise_vjp_into(
@@ -463,5 +497,8 @@ fn autonomous_pnoise_forward_and_vjp_zero_alloc_after_warmup() {
         )
     });
     assert!(r2.expect("vjp").hb.converged);
-    assert_eq!(a_vjp, 0, "AutonomousPnoisePlan::solve_pnoise_vjp_into allocated {a_vjp} times");
+    assert_eq!(
+        a_vjp, 0,
+        "AutonomousPnoisePlan::solve_pnoise_vjp_into allocated {a_vjp} times"
+    );
 }

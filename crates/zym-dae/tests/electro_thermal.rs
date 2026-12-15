@@ -40,20 +40,71 @@ fn build_electro_thermal() -> (Arena, DaeCompiledModel) {
     // Linear electrical & thermal conductances
     b.add_linear_g(0, v1_id, LinearCoeff::Param(g_in_id));
     b.add_linear_g(0, v1_id, LinearCoeff::Param(g_12_id));
-    b.add_linear_g(0, v2_id, LinearCoeff::AffineParam { param: g_12_id, scale: -1.0, offset: 0.0 });
-    b.add_linear_g(1, v1_id, LinearCoeff::AffineParam { param: g_12_id, scale: -1.0, offset: 0.0 });
+    b.add_linear_g(
+        0,
+        v2_id,
+        LinearCoeff::AffineParam {
+            param: g_12_id,
+            scale: -1.0,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        1,
+        v1_id,
+        LinearCoeff::AffineParam {
+            param: g_12_id,
+            scale: -1.0,
+            offset: 0.0,
+        },
+    );
     b.add_linear_g(1, v2_id, LinearCoeff::Param(g_12_id));
 
     // b_lin[0] = g_in * vin
     let g_in_e = sym_e(&arena, "g_in");
     let vin_e = sym_e(&arena, "vin");
-    b.add_linear_b(0, LinearCoeff::Expr(arena.mul(RegionKind::Base, &[g_in_e, vin_e])));
+    b.add_linear_b(
+        0,
+        LinearCoeff::Expr(arena.mul(RegionKind::Base, &[g_in_e, vin_e])),
+    );
 
     // Thermal linear conductances: 1.2 * g_th * t1 - 0.2 * g_th * t2
-    b.add_linear_g(2, t1_id, LinearCoeff::AffineParam { param: g_th_id, scale: 1.2, offset: 0.0 });
-    b.add_linear_g(2, t2_id, LinearCoeff::AffineParam { param: g_th_id, scale: -0.2, offset: 0.0 });
-    b.add_linear_g(3, t1_id, LinearCoeff::AffineParam { param: g_th_id, scale: -0.2, offset: 0.0 });
-    b.add_linear_g(3, t2_id, LinearCoeff::AffineParam { param: g_th_id, scale: 1.2, offset: 0.0 });
+    b.add_linear_g(
+        2,
+        t1_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: 1.2,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        2,
+        t2_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: -0.2,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        3,
+        t1_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: -0.2,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        3,
+        t2_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: 1.2,
+            offset: 0.0,
+        },
+    );
 
     // Reusable 2-port nonlinear electro-thermal cell template:
     // Ports: (v, temp); Slots: (r0_s, alpha_s, c_th0_s, beta_c_s)
@@ -123,7 +174,10 @@ fn build_electro_thermal() -> (Arena, DaeCompiledModel) {
         RegionKind::Base,
         &[
             v2_e,
-            arena.mul(RegionKind::Base, &[arena.float(RegionKind::Base, 0.05), t2_sq]),
+            arena.mul(
+                RegionKind::Base,
+                &[arena.float(RegionKind::Base, 0.05), t2_sq],
+            ),
         ],
     );
     b.add_observable(obs);
@@ -149,15 +203,30 @@ fn scenario_b1_steady_ptc_and_implicit_vjp() {
         abs_tol: 1e-13,
         ..Default::default()
     };
-    let res = sp.solve_checked_into(&params, &u0, &mut x, &cfg, &mut wk).unwrap();
-    assert!(res.converged && res.residual < 1e-12, "res={}", res.residual);
+    let res = sp
+        .solve_checked_into(&params, &u0, &mut x, &cfg, &mut wk)
+        .unwrap();
+    assert!(
+        res.converged && res.residual < 1e-12,
+        "res={}",
+        res.residual
+    );
 
     // Steady VJP check: L(x*) = 0.5 * (v2^2 + t1^2 + 0.3 * t2^2)
     let dl_dx = [0.0, x[1], x[2], 0.3 * x[3]];
     let mut grad_p = vec![0.0; params.len()];
     let mut grad_u = vec![0.0; 1];
-    sp.solve_vjp_into(&params, &u0, &x, &dl_dx, &mut grad_p, &mut grad_u, &cfg, &mut wk)
-        .unwrap();
+    sp.solve_vjp_into(
+        &params,
+        &u0,
+        &x,
+        &dl_dx,
+        &mut grad_p,
+        &mut grad_u,
+        &cfg,
+        &mut wk,
+    )
+    .unwrap();
 
     let eval_ss = |p_v: &[f64], u_v: &[f64], wk: &mut zym_dae::DaeWorkspace| -> f64 {
         let mut xv = [0.0; 4];
@@ -193,7 +262,11 @@ fn scenario_b1_steady_ptc_and_implicit_vjp() {
     };
     let fd_u = (-fu(2.0 * eps) + 8.0 * fu(eps) - 8.0 * fu(-eps) + fu(-2.0 * eps)) / (12.0 * eps);
     let ru = rel_err(grad_u[0], fd_u);
-    assert!(ru < 1e-9, "steady grad_u0: adj={} fd={fd_u} rel={ru}", grad_u[0]);
+    assert!(
+        ru < 1e-9,
+        "steady grad_u0: adj={} fd={fd_u} rel={ru}",
+        grad_u[0]
+    );
 
     // Dedicated cold-start PTC test:
     // System with zero Jacobian at origin x = [0, 0]:
@@ -241,7 +314,10 @@ fn scenario_b1_steady_ptc_and_implicit_vjp() {
     let r_ptc = sp2
         .solve_checked_into(&[], &[], &mut x_ptc, &ptc_cfg, &mut wk2)
         .unwrap();
-    assert!(r_ptc.converged && r_ptc.used_ptc && r_ptc.residual < 1e-12, "r_ptc={r_ptc:?}");
+    assert!(
+        r_ptc.converged && r_ptc.used_ptc && r_ptc.residual < 1e-12,
+        "r_ptc={r_ptc:?}"
+    );
 }
 
 #[test]
@@ -262,7 +338,11 @@ fn scenario_b2_transient_steady_init_discrete_adjoint() {
 
     for (label, method, rannacher) in [
         ("bdf2_steady_ic", TimeStepper::Bdf2, 0usize),
-        ("rannacher2_trap_steady_ic", TimeStepper::Trapezoidal, 2usize),
+        (
+            "rannacher2_trap_steady_ic",
+            TimeStepper::Trapezoidal,
+            2usize,
+        ),
     ] {
         let cfg = TransientConfig {
             method,
@@ -281,7 +361,14 @@ fn scenario_b2_transient_steady_init_discrete_adjoint() {
             n_controls: 1,
         };
         let (fwd, resolved) = adj
-            .forward_for_adjoint_into(&params, &x0_guess, ctrl, &cfg, AdjointStorage::Auto, &mut wk)
+            .forward_for_adjoint_into(
+                &params,
+                &x0_guess,
+                ctrl,
+                &cfg,
+                AdjointStorage::Auto,
+                &mut wk,
+            )
             .unwrap();
         assert!(fwd.converged);
 
@@ -394,8 +481,10 @@ fn scenario_b3_coupled_equilibrium_to_frequency_adjoint() {
     let mut x_out = vec![[0.0, 0.0]; k_len * 4];
     let mut y_out = vec![[0.0, 0.0]; k_len];
 
-    fp.sweep_into(&params, &u0, &x_star, &freqs_s, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk)
-        .unwrap();
+    fp.sweep_into(
+        &params, &u0, &x_star, &freqs_s, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk,
+    )
+    .unwrap();
 
     // Loss L = 0.5 * sum_k (|Y_k|^2 + 0.1 * |X_{k, 2}|^2)
     let mut dl_dy = vec![[0.0, 0.0]; k_len];

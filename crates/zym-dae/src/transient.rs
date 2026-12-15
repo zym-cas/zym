@@ -63,10 +63,7 @@ pub enum ControlSchedule<'a> {
     ///
     /// Supports both `N_steps` slices (step `0` uses `0`, step `k >= 1` uses `k - 1`)
     /// and `N_steps + 1` knot slices (step `k` uses `k`).
-    PiecewiseConstant {
-        data: &'a [f64],
-        n_controls: usize,
-    },
+    PiecewiseConstant { data: &'a [f64], n_controls: usize },
     /// Piecewise-linear interpolation across sorted `(times, data)` knots.
     PiecewiseLinear {
         times: &'a [f64],
@@ -94,7 +91,10 @@ impl<'a> ControlSchedule<'a> {
                 data,
                 n_controls: nc,
             } => {
-                if nc != n_controls || (nc > 0 && !data.len().is_multiple_of(nc)) || (nc == 0 && !data.is_empty()) {
+                if nc != n_controls
+                    || (nc > 0 && !data.len().is_multiple_of(nc))
+                    || (nc == 0 && !data.is_empty())
+                {
                     Err(DaeError::LengthMismatch {
                         what: "piecewise-constant control data",
                         expected: n_controls,
@@ -123,14 +123,7 @@ impl<'a> ControlSchedule<'a> {
     }
 
     #[inline]
-    pub(crate) fn eval_at(
-        &self,
-        step: usize,
-        n_steps: usize,
-        t: f64,
-        nu: usize,
-        out: &mut [f64],
-    ) {
+    pub(crate) fn eval_at(&self, step: usize, n_steps: usize, t: f64, nu: usize, out: &mut [f64]) {
         if nu == 0 {
             return;
         }
@@ -684,7 +677,14 @@ impl TransientPlan {
             let u0 = std::mem::take(&mut wk.u_buf);
             m.eval_linear_matrices(params, &u0[..nu], cfg.t_start, wk)?;
             m.eval_linear_rhs(params, &u0[..nu], cfg.t_start, wk)?;
-            m.eval_nonlinear_point(params, &u0[..nu], cfg.t_start, &x_traj_out[..n], cfg.simd_mode, wk)?;
+            m.eval_nonlinear_point(
+                params,
+                &u0[..nu],
+                cfg.t_start,
+                &x_traj_out[..n],
+                cfg.simd_mode,
+                wk,
+            )?;
             wk.u_buf = u0;
         }
 
@@ -1607,7 +1607,13 @@ impl TransientPlan {
             let u_owned = std::mem::take(&mut wk.u_buf);
             let mut x_init = std::mem::take(&mut wk.x_save);
             x_init[..n].copy_from_slice(&wk.adap_states[..n]);
-            let res = steady.solve_checked_into(params, &u_owned[..nu], &mut x_init[..n], &steady_cfg, wk)?;
+            let res = steady.solve_checked_into(
+                params,
+                &u_owned[..nu],
+                &mut x_init[..n],
+                &steady_cfg,
+                wk,
+            )?;
             wk.adap_states[..n].copy_from_slice(&x_init[..n]);
             wk.x_save = x_init;
             wk.u_buf = u_owned;
@@ -1760,7 +1766,11 @@ impl TransientPlan {
 
             // Predictor-corrector LTE estimate on differential variables
             let mut lte_err = 0.0f64;
-            let c_lte = if sm == StepMethod::Bdf1 { 0.5 } else { 1.0 / 6.0 };
+            let c_lte = if sm == StepMethod::Bdf1 {
+                0.5
+            } else {
+                1.0 / 6.0
+            };
             for i in 0..n {
                 if m.is_differential[i] {
                     let diff_x = (wk.x_pred[i] - wk.x_save[i]).abs() * c_lte;

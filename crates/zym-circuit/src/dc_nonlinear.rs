@@ -4894,8 +4894,7 @@ impl NonlinearDcPlan {
                             for node in 0..self.n_nodes {
                                 for lane in 0..w {
                                     let anchor = ctx.x_prev[node * w + lane];
-                                    r[node * w + lane] +=
-                                        ctx.g * (x[node * w + lane] - anchor);
+                                    r[node * w + lane] += ctx.g * (x[node * w + lane] - anchor);
                                 }
                             }
                         }
@@ -5056,8 +5055,15 @@ impl NonlinearDcPlan {
         };
 
         if !config.enable_continuation {
-            let ok = attempt(self, x, config.gmin, 1.0, config.dv_max_fallback_v,
-                             &mut total_iters, &mut last_res)?;
+            let ok = attempt(
+                self,
+                x,
+                config.gmin,
+                1.0,
+                config.dv_max_fallback_v,
+                &mut total_iters,
+                &mut last_res,
+            )?;
             return Ok((total_iters, last_res, ok));
         }
 
@@ -5123,9 +5129,7 @@ impl NonlinearDcPlan {
                             None,
                         )?;
                         total_ptc += polish.iters[0];
-                        with_worker(|wk| {
-                            x.copy_from_slice(&wk.x.as_mut_slice()[..self.n])
-                        });
+                        with_worker(|wk| x.copy_from_slice(&wk.x.as_mut_slice()[..self.n]));
                         if polish.converged & 1 != 0
                             && x.iter().all(|v| v.is_finite())
                             && polish.residuals[0] <= config.abs_tol_i.max(1e-11)
@@ -5200,7 +5204,7 @@ impl NonlinearDcPlan {
                     target,
                     warm_cfg.max_iters,
                     f64::INFINITY,
-                None,
+                    None,
                 )?;
                 total_ss += outcome.iters[0];
                 res_ss = outcome.residuals[0];
@@ -5243,8 +5247,15 @@ impl NonlinearDcPlan {
         // only the final `config.gmin` residual can certify the real one.
         let mut ok = false;
         for &g in &[1e-3, 1e-6, 1e-9, config.gmin] {
-            let outcome = attempt(self, x, g, 1.0, f64::INFINITY,
-                                  &mut total_iters, &mut last_res)?;
+            let outcome = attempt(
+                self,
+                x,
+                g,
+                1.0,
+                f64::INFINITY,
+                &mut total_iters,
+                &mut last_res,
+            )?;
             if outcome && g == config.gmin {
                 ok = true;
                 break;
@@ -5261,8 +5272,15 @@ impl NonlinearDcPlan {
             // converged would hand back a solution that does not satisfy the
             // real KCL (and every adjoint taken at it would be wrong).
             for &a in &[0.1, 0.25, 0.5, 0.75, 1.0] {
-                ok = attempt(self, x, config.gmin, a, f64::INFINITY,
-                             &mut total_iters, &mut last_res)?;
+                ok = attempt(
+                    self,
+                    x,
+                    config.gmin,
+                    a,
+                    f64::INFINITY,
+                    &mut total_iters,
+                    &mut last_res,
+                )?;
             }
             ok = ok && last_res <= config.abs_tol_i.max(1e-10);
         }
@@ -5298,7 +5316,7 @@ impl NonlinearDcPlan {
             1.0,
             config.max_iters,
             config.dv_max_v,
-                None,
+            None,
         )?;
         // Publish the fast-path state for every lane first.
         with_worker(|wk| {

@@ -1946,7 +1946,9 @@ impl PyNonlinearNetlist {
     ) -> PyResult<PyTwoToneHbPlan> {
         let trunc = parse_two_tone_truncation(truncation, order, h1, h2)?;
         let sources = match tone_sources {
-            Some(obj) if !obj.is_none() => parse_two_tone_sources_net(&self.ctx, &mut self.net, obj)?,
+            Some(obj) if !obj.is_none() => {
+                parse_two_tone_sources_net(&self.ctx, &mut self.net, obj)?
+            }
             _ => Vec::new(),
         };
         let config = two_tone_hb_config(
@@ -2163,7 +2165,11 @@ impl PyNonlinearNetlist {
                 kick_node,
                 kick_v,
             },
-            _ => return Err(value("f0_guess and x_init must both be provided for Guess startup")),
+            _ => {
+                return Err(value(
+                    "f0_guess and x_init must both be provided for Guess startup",
+                ))
+            }
         };
         let plan = AutonomousHbPlan::compile(&self.net, &cfg).map_err(map_error)?;
         Ok(PyAutonomousHbPlan { plan })
@@ -2313,7 +2319,11 @@ impl PyNonlinearNetlist {
                 kick_node,
                 kick_v,
             },
-            _ => return Err(value("f0_guess and x_init must both be provided for Guess startup")),
+            _ => {
+                return Err(value(
+                    "f0_guess and x_init must both be provided for Guess startup",
+                ))
+            }
         };
         let mut cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
             .with_temp_k(temp_k)
@@ -2391,7 +2401,9 @@ impl PyNonlinearDcPlan {
         cfg.gmin = gmin;
         let solution = py
             .detach(|| match init.as_deref() {
-                Some(v) => self.plan.solve_single_with_initial(&params, Some(v), &cfg, mode),
+                Some(v) => self
+                    .plan
+                    .solve_single_with_initial(&params, Some(v), &cfg, mode),
                 None => self.plan.solve_single(&params, &cfg, mode),
             })
             .map_err(map_error)?;
@@ -2430,7 +2442,10 @@ impl PyNonlinearDcPlan {
             cfg.gmin = g;
         }
         let (solution, converged, iters, residual) = py
-            .detach(|| self.plan.solve_single_reported(&params, init.as_deref(), &cfg, mode))
+            .detach(|| {
+                self.plan
+                    .solve_single_reported(&params, init.as_deref(), &cfg, mode)
+            })
             .map_err(map_error)?;
         Ok((solution, converged, iters, residual)
             .into_pyobject(py)?
@@ -4235,12 +4250,18 @@ impl PyTwoToneHbPlan {
     }
 
     #[pyo3(signature = (params=None))]
-    fn solve_single(&self, py: Python<'_>, params: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
         let p = match params {
             Some(obj) if !obj.is_none() => input_f64s(obj)?,
             _ => std::borrow::Cow::Owned(Vec::new()),
         };
-        let spec = py.detach(|| self.plan.solve_single(&p)).map_err(map_error)?;
+        let spec = py
+            .detach(|| self.plan.solve_single(&p))
+            .map_err(map_error)?;
         f64_array(py, &spec)
     }
 
@@ -4650,9 +4671,7 @@ impl PyShootingPssPlan {
                 &zeros
             }
         };
-        let (traj, res) = py
-            .detach(|| self.plan.solve_single(p))
-            .map_err(map_error)?;
+        let (traj, res) = py.detach(|| self.plan.solve_single(p)).map_err(map_error)?;
         let out = shooting_result_dict(py, &res)?;
         let dict = out.bind(py).cast::<PyDict>()?;
         dict.set_item("traj", f64_array(py, &traj)?)?;
@@ -4685,7 +4704,10 @@ impl PyShootingPssPlan {
         let out_slice = output_f64_flat_mut(out, n_corners * self.plan.traj_len())?;
         check_adjoint_aliasing(&[out_slice], &[corners_buf.as_ref()])?;
         let res = py
-            .detach(|| self.plan.solve_batch_into(&corners_buf, n_corners, out_slice))
+            .detach(|| {
+                self.plan
+                    .solve_batch_into(&corners_buf, n_corners, out_slice)
+            })
             .map_err(map_error)?;
         shooting_batch_dict(py, &res)
     }
@@ -4701,7 +4723,10 @@ impl PyShootingPssPlan {
         let out_slice = output_f64_flat_mut(out, n_corners * self.plan.traj_len())?;
         check_adjoint_aliasing(&[out_slice], &[corners_buf.as_ref()])?;
         let res = py
-            .detach(|| self.plan.solve_sweep_into(&corners_buf, n_corners, out_slice))
+            .detach(|| {
+                self.plan
+                    .solve_sweep_into(&corners_buf, n_corners, out_slice)
+            })
             .map_err(map_error)?;
         shooting_batch_dict(py, &res)
     }
@@ -4750,8 +4775,13 @@ impl PyShootingPssPlan {
             &[corners_buf.as_ref(), trajs_buf.as_ref(), d_loss.as_ref()],
         )?;
         py.detach(|| {
-            self.plan
-                .solve_vjp_from_traj_into(&corners_buf, n_corners, &trajs_buf, &d_loss, grads_out)
+            self.plan.solve_vjp_from_traj_into(
+                &corners_buf,
+                n_corners,
+                &trajs_buf,
+                &d_loss,
+                grads_out,
+            )
         })
         .map_err(map_error)
     }
@@ -4918,7 +4948,9 @@ impl PyHbPacPlan {
         check_disjoint_slices(out_re, out_im)?;
         check_adjoint_aliasing(&[out_re, out_im], &[params.as_ref(), freqs.as_ref()])?;
         py.detach(|| match input_sideband {
-            Some(sb) => self.plan.solve_pac_with_sideband_into(&params, &freqs, sb, out_re, out_im),
+            Some(sb) => self
+                .plan
+                .solve_pac_with_sideband_into(&params, &freqs, sb, out_re, out_im),
             None => self.plan.solve_pac_into(&params, &freqs, out_re, out_im),
         })
         .map_err(map_error)
@@ -4939,7 +4971,9 @@ impl PyHbPacPlan {
         let mut re = vec![0.0; needed];
         let mut im = vec![0.0; needed];
         py.detach(|| match input_sideband {
-            Some(sb) => self.plan.solve_pac_with_sideband_into(&params, &freqs, sb, &mut re, &mut im),
+            Some(sb) => self
+                .plan
+                .solve_pac_with_sideband_into(&params, &freqs, sb, &mut re, &mut im),
             None => self.plan.solve_pac_into(&params, &freqs, &mut re, &mut im),
         })
         .map_err(map_error)?;
@@ -5001,15 +5035,20 @@ impl PyHbPacPlan {
         check_disjoint_slices(out_im, out_grads)?;
         check_adjoint_aliasing(
             &[out_re, out_im, out_grads],
-            &[params.as_ref(), freqs.as_ref(), cot_re.as_ref(), cot_im.as_ref()],
+            &[
+                params.as_ref(),
+                freqs.as_ref(),
+                cot_re.as_ref(),
+                cot_im.as_ref(),
+            ],
         )?;
         py.detach(|| match input_sideband {
             Some(sb) => self.plan.solve_pac_vjp_with_sideband_into(
                 &params, &freqs, sb, &cot_re, &cot_im, out_re, out_im, out_grads,
             ),
-            None => self.plan.solve_pac_vjp_into(
-                &params, &freqs, &cot_re, &cot_im, out_re, out_im, out_grads,
-            ),
+            None => self
+                .plan
+                .solve_pac_vjp_into(&params, &freqs, &cot_re, &cot_im, out_re, out_im, out_grads),
         })
         .map_err(map_error)
     }
@@ -5084,7 +5123,11 @@ impl PyAutonomousHbPlan {
 
     /// Solves the autonomous limit cycle for one parameter vector `params`, returning a result dict.
     #[pyo3(signature = (params=None))]
-    fn solve_single(&self, py: Python<'_>, params: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
         let empty = [0.0f64; 0];
         let params = match params {
             Some(obj) => input_f64s(obj)?,
@@ -5120,7 +5163,10 @@ impl PyAutonomousHbPlan {
         check_disjoint_slices(out_spectrum, out_grad)?;
         check_adjoint_aliasing(&[out_spectrum, out_grad], &[params.as_ref()])?;
         let summary = py
-            .detach(|| self.plan.solve_freq_grad_into(&params, out_spectrum, out_grad))
+            .detach(|| {
+                self.plan
+                    .solve_freq_grad_into(&params, out_spectrum, out_grad)
+            })
             .map_err(map_error)?;
         auto_summary_dict(py, &summary)
     }
@@ -5142,7 +5188,10 @@ impl PyAutonomousHbPlan {
         let out_spectrum = output_f64_flat_mut(out_spectrum, n_hb)?;
         let out_grad = output_f64_flat_mut(out_grad, n_p)?;
         check_disjoint_slices(out_spectrum, out_grad)?;
-        check_adjoint_aliasing(&[out_spectrum, out_grad], &[params.as_ref(), x_bar.as_ref()])?;
+        check_adjoint_aliasing(
+            &[out_spectrum, out_grad],
+            &[params.as_ref(), x_bar.as_ref()],
+        )?;
         let summary = py
             .detach(|| {
                 self.plan
@@ -5364,14 +5413,7 @@ impl PyHbPnoisePlan {
         };
         py.detach(|| {
             self.plan.solve_pnoise_into(
-                &params,
-                &freqs,
-                out_psd,
-                out_ssb,
-                out_dsb,
-                out_gr,
-                out_gi,
-                out_dev,
+                &params, &freqs, out_psd, out_ssb, out_dsb, out_gr, out_gi, out_dev,
             )
         })
         .map_err(map_error)
@@ -5532,7 +5574,10 @@ impl PyAutonomousPnoisePlan {
         d.set_item("pn_linear", f64_array(py, &res.pn_linear)?)?;
         d.set_item("dbc_per_hz", f64_array(py, &res.dbc_per_hz)?)?;
         d.set_item("white_dbc_per_hz", f64_array(py, &res.white_dbc_per_hz)?)?;
-        d.set_item("flicker_dbc_per_hz", f64_array(py, &res.flicker_dbc_per_hz)?)?;
+        d.set_item(
+            "flicker_dbc_per_hz",
+            f64_array(py, &res.flicker_dbc_per_hz)?,
+        )?;
         d.set_item("fom_db", f64_array(py, &res.fom_db)?)?;
         d.set_item("device_pn", f64_array(py, &res.device_pn)?)?;
         d.set_item("device_names", res.device_names)?;
@@ -5601,14 +5646,7 @@ impl PyAutonomousPnoisePlan {
         let s = py
             .detach(|| {
                 self.plan.solve_into(
-                    &params,
-                    &offsets,
-                    out_sp,
-                    out_lin,
-                    out_dbc,
-                    out_wdbc,
-                    out_fdbc,
-                    out_fom,
+                    &params, &offsets, out_sp, out_lin, out_dbc, out_wdbc, out_fdbc, out_fom,
                     out_dev,
                 )
             })
@@ -6342,12 +6380,7 @@ impl PySpiceCircuit {
                     f0_hint,
                     harmonics,
                     phase_node,
-                } => list.append((
-                    "pss",
-                    *f0_hint,
-                    *harmonics,
-                    phase_node.map(|n| n.0),
-                ))?,
+                } => list.append(("pss", *f0_hint, *harmonics, phase_node.map(|n| n.0)))?,
                 SpiceAnalysis::ShootingPss {
                     period,
                     steps_per_period,
@@ -6646,21 +6679,20 @@ impl PySpiceCircuit {
             }
             _ => None,
         });
-        let (f1_val, f2_val, trunc_def) = match (f1, f2, deck) {
-            (Some(a), Some(b), _) => (
-                a,
-                b,
-                deck.map_or(TwoToneTruncation::Diamond { order: 5 }, |d| d.2),
-            ),
-            (None, None, Some(d)) => d,
-            (Some(a), None, Some(d)) => (a, d.1, d.2),
-            (None, Some(b), Some(d)) => (d.0, b, d.2),
-            _ => {
-                return Err(value(
+        let (f1_val, f2_val, trunc_def) =
+            match (f1, f2, deck) {
+                (Some(a), Some(b), _) => (
+                    a,
+                    b,
+                    deck.map_or(TwoToneTruncation::Diamond { order: 5 }, |d| d.2),
+                ),
+                (None, None, Some(d)) => d,
+                (Some(a), None, Some(d)) => (a, d.1, d.2),
+                (None, Some(b), Some(d)) => (d.0, b, d.2),
+                _ => return Err(value(
                     "compile_two_tone_hb_plan needs f1 and f2, or a `.hb2` directive in the deck",
-                ))
-            }
-        };
+                )),
+            };
         let trunc = match (truncation, order, h1, h2) {
             (None, None, None, None) => trunc_def,
             (Some(kind), ord, hh1, hh2) => {
@@ -6857,7 +6889,11 @@ impl PySpiceCircuit {
             (None, None, Some(d)) => d,
             (Some(f0), None, Some(d)) => (f0, d.1, d.2, d.3),
             (None, Some(h), Some(d)) => (d.0, h, d.2, d.3),
-            _ => return Err(value("compile_hb_pac_plan needs f0 and harmonics or `.hbpac` directive")),
+            _ => {
+                return Err(value(
+                    "compile_hb_pac_plan needs f0 and harmonics or `.hbpac` directive",
+                ))
+            }
         };
         let hb = hb_config(
             f0_val,
@@ -6916,15 +6952,18 @@ impl PySpiceCircuit {
             _ => None,
         });
         let deck_net = self.net()?;
-        let (f0_val, harm_val, phase_node_def) = match (f0_hint, harmonics, deck) {
-            (Some(f), Some(h), _) => (f, h, None),
-            (None, None, Some(d)) => d,
-            (Some(f), None, Some(d)) => (f, d.1, d.2),
-            (None, Some(h), Some(d)) => (d.0, h, d.2),
-            _ => return Err(value("compile_autonomous_hb_plan needs f0_hint and harmonics or `.pss` directive")),
-        };
-        let pu_def = phase_node_def
-            .and_then(|nid| deck_net.net().node_unknown(nid).map(|u| u as u32));
+        let (f0_val, harm_val, phase_node_def) =
+            match (f0_hint, harmonics, deck) {
+                (Some(f), Some(h), _) => (f, h, None),
+                (None, None, Some(d)) => d,
+                (Some(f), None, Some(d)) => (f, d.1, d.2),
+                (None, Some(h), Some(d)) => (d.0, h, d.2),
+                _ => return Err(value(
+                    "compile_autonomous_hb_plan needs f0_hint and harmonics or `.pss` directive",
+                )),
+            };
+        let pu_def =
+            phase_node_def.and_then(|nid| deck_net.net().node_unknown(nid).map(|u| u as u32));
         let mut cfg = AutonomousHbConfig::new(f0_val, harm_val);
         cfg.phase_unknown = phase_unknown.or(pu_def);
         cfg.startup = AutoStartup::TransientFft {
@@ -6987,7 +7026,9 @@ impl PySpiceCircuit {
     ) -> PyResult<PyHbPnoisePlan> {
         let hb_def = self.analyses.iter().find_map(|a| match a {
             zym_circuit::spice::SpiceAnalysis::Hb { f0, harmonics } => Some((*f0, *harmonics)),
-            zym_circuit::spice::SpiceAnalysis::HbPac { f0, harmonics, .. } => Some((*f0, *harmonics)),
+            zym_circuit::spice::SpiceAnalysis::HbPac { f0, harmonics, .. } => {
+                Some((*f0, *harmonics))
+            }
             _ => None,
         });
         let (f0_val, harm_val) = match (f0, harmonics, hb_def) {
@@ -6995,7 +7036,11 @@ impl PySpiceCircuit {
             (None, None, Some(d)) => d,
             (Some(f), None, Some(d)) => (f, d.1),
             (None, Some(h), Some(d)) => (d.0, h),
-            _ => return Err(value("compile_hb_pnoise_plan needs f0 and harmonics or `.hb`/`.hbpac`")),
+            _ => {
+                return Err(value(
+                    "compile_hb_pnoise_plan needs f0 and harmonics or `.hb`/`.hbpac`",
+                ))
+            }
         };
         let pn_def = self.analyses.iter().find_map(|a| match a {
             zym_circuit::spice::SpiceAnalysis::Pnoise {
@@ -7007,7 +7052,15 @@ impl PySpiceCircuit {
                 image_sideband,
                 r_source,
                 ..
-            } => Some((*out_p, *out_n, *output_sideband, *input_source, *input_sideband, *image_sideband, *r_source)),
+            } => Some((
+                *out_p,
+                *out_n,
+                *output_sideband,
+                *input_source,
+                *input_sideband,
+                *image_sideband,
+                *r_source,
+            )),
             _ => None,
         });
         let (op_def, on_def, osb_def, isrc_def, isb_def, imgsb_def, rs_def) = match pn_def {
@@ -7091,10 +7144,12 @@ impl PySpiceCircuit {
             (None, None, Some(d)) => d,
             (Some(f), None, Some(d)) => (f, d.1, d.2),
             (None, Some(h), Some(d)) => (d.0, h, d.2),
-            _ => return Err(value("compile_autonomous_pnoise_plan needs f0_hint and harmonics or `.pss` directive")),
+            _ => return Err(value(
+                "compile_autonomous_pnoise_plan needs f0_hint and harmonics or `.pss` directive",
+            )),
         };
-        let pu_def = phase_node_def
-            .and_then(|nid| deck_net.net().node_unknown(nid).map(|u| u as u32));
+        let pu_def =
+            phase_node_def.and_then(|nid| deck_net.net().node_unknown(nid).map(|u| u as u32));
         let mut auto_cfg = AutonomousHbConfig::new(f0_val, harm_val);
         auto_cfg.phase_unknown = phase_unknown.or(pu_def);
         auto_cfg.startup = AutoStartup::TransientFft {

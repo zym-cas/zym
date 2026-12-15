@@ -72,7 +72,9 @@ fn build_switching_stage(solver: ShootingLinearSolver) -> (ShootingPssPlan, usiz
     let p_rl = net.param("r_load");
 
     net.add_vsrc(vin_n, GND, ElemValue::Sym(p_vin));
-    net.add_vsrc_pulse(ctrl, GND, 0.0, 3.3, 0.08e-6, 0.04e-6, 0.04e-6, 0.62e-6, period);
+    net.add_vsrc_pulse(
+        ctrl, GND, 0.0, 3.3, 0.08e-6, 0.04e-6, 0.04e-6, 0.62e-6, period,
+    );
 
     // EKV MOSFET driver buffering control signal so templated EKV evaluation runs in every step
     let mut nmos = EkvMosValues::new();
@@ -157,7 +159,10 @@ fn shooting_pss_zero_alloc_direct_and_gmres() {
 
         let (r1, a_single) = measure_allocs(|| plan.solve_single_into(&base, &mut traj1).unwrap());
         assert!(r1.converged);
-        assert_eq!(a_single, 0, "{solver:?} solve_single_into allocated {a_single}");
+        assert_eq!(
+            a_single, 0,
+            "{solver:?} solve_single_into allocated {a_single}"
+        );
 
         let (_, a_vjp_cached) = measure_allocs(|| {
             plan.solve_vjp_from_traj_into(&base, 1, &traj1, &cot1, &mut grad1)
@@ -173,7 +178,10 @@ fn shooting_pss_zero_alloc_direct_and_gmres() {
                 .unwrap()
         });
         assert_eq!(rv1.converged, 1);
-        assert_eq!(a_vjp1, 0, "{solver:?} 1-corner solve_vjp_into allocated {a_vjp1}");
+        assert_eq!(
+            a_vjp1, 0,
+            "{solver:?} 1-corner solve_vjp_into allocated {a_vjp1}"
+        );
 
         // Warm all pool worker threads on a multi-corner batch before measuring multi-corner ops
         let n_warm = 48usize;
@@ -202,19 +210,30 @@ fn shooting_pss_zero_alloc_direct_and_gmres() {
         let cots = &warm_cot[..n_multi * stride];
         let mut grads = vec![0.0; n_multi * np];
 
-        let (rb, a_batch) = measure_allocs(|| plan.solve_batch_into(corners, n_multi, &mut trajs).unwrap());
+        let (rb, a_batch) =
+            measure_allocs(|| plan.solve_batch_into(corners, n_multi, &mut trajs).unwrap());
         assert_eq!(rb.failed, 0);
-        assert_eq!(a_batch, 0, "{solver:?} solve_batch_into allocated {a_batch}");
+        assert_eq!(
+            a_batch, 0,
+            "{solver:?} solve_batch_into allocated {a_batch}"
+        );
 
-        let (rs, a_sweep) = measure_allocs(|| plan.solve_sweep_into(corners, n_multi, &mut trajs).unwrap());
+        let (rs, a_sweep) =
+            measure_allocs(|| plan.solve_sweep_into(corners, n_multi, &mut trajs).unwrap());
         assert_eq!(rs.failed, 0);
-        assert_eq!(a_sweep, 0, "{solver:?} solve_sweep_into allocated {a_sweep}");
+        assert_eq!(
+            a_sweep, 0,
+            "{solver:?} solve_sweep_into allocated {a_sweep}"
+        );
 
         let (rv, a_vjp_m) = measure_allocs(|| {
             plan.solve_vjp_into(corners, n_multi, cots, &mut trajs, &mut grads)
                 .unwrap()
         });
         assert_eq!(rv.failed, 0);
-        assert_eq!(a_vjp_m, 0, "{solver:?} multi-corner solve_vjp_into allocated {a_vjp_m}");
+        assert_eq!(
+            a_vjp_m, 0,
+            "{solver:?} multi-corner solve_vjp_into allocated {a_vjp_m}"
+        );
     }
 }

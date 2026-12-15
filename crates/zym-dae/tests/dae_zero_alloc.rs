@@ -67,7 +67,10 @@ fn build_nonlinear_et() -> (Arena, Arc<DaeCompiledModel>) {
     b.add_linear_g(0, v1_id, LinearCoeff::Param(gin_id));
     let gin_e = sym_e(&arena, "gin");
     let vin_e = sym_e(&arena, "vin");
-    b.add_linear_b(0, LinearCoeff::Expr(arena.mul(RegionKind::Base, &[gin_e, vin_e])));
+    b.add_linear_b(
+        0,
+        LinearCoeff::Expr(arena.mul(RegionKind::Base, &[gin_e, vin_e])),
+    );
     b.add_linear_g(1, t1_id, LinearCoeff::Param(gth_id));
 
     let v1 = sym_e(&arena, "v1");
@@ -104,7 +107,10 @@ fn build_nonlinear_et() -> (Arena, Arc<DaeCompiledModel>) {
         1,
         arena.neg(
             RegionKind::Base,
-            arena.mul(RegionKind::Base, &[arena.pow(RegionKind::Base, v1, two), inv_r]),
+            arena.mul(
+                RegionKind::Base,
+                &[arena.pow(RegionKind::Base, v1, two), inv_r],
+            ),
         ),
     );
     b.add_q_nl(
@@ -116,7 +122,10 @@ fn build_nonlinear_et() -> (Arena, Arc<DaeCompiledModel>) {
                 t1,
                 arena.add(
                     RegionKind::Base,
-                    &[ExprId::ONE, arena.mul(RegionKind::Base, &[arena.float(RegionKind::Base, 0.05), t1])],
+                    &[
+                        ExprId::ONE,
+                        arena.mul(RegionKind::Base, &[arena.float(RegionKind::Base, 0.05), t1]),
+                    ],
                 ),
             ],
         ),
@@ -267,8 +276,17 @@ fn zero_heap_allocations_after_warmup() {
         .solve_checked_into(&params, &u0, &mut x_star, &scfg, &mut wk)
         .unwrap();
     assert!(r.converged);
-    sp.solve_vjp_into(&params, &u0, &x_star, &dl_dx, &mut grad_p, &mut grad_u0, &scfg, &mut wk)
-        .unwrap();
+    sp.solve_vjp_into(
+        &params,
+        &u0,
+        &x_star,
+        &dl_dx,
+        &mut grad_p,
+        &mut grad_u0,
+        &scfg,
+        &mut wk,
+    )
+    .unwrap();
 
     let alloc_steady_solve = measure_allocs(|| {
         x_star = [0.0; 2];
@@ -276,11 +294,23 @@ fn zero_heap_allocations_after_warmup() {
             .solve_checked_into(&params, &u0, &mut x_star, &scfg, &mut wk)
             .unwrap();
     });
-    assert_eq!(alloc_steady_solve, 0, "SteadyPlan::solve_checked_into allocated");
+    assert_eq!(
+        alloc_steady_solve, 0,
+        "SteadyPlan::solve_checked_into allocated"
+    );
 
     let alloc_steady_vjp = measure_allocs(|| {
-        sp.solve_vjp_into(&params, &u0, &x_star, &dl_dx, &mut grad_p, &mut grad_u0, &scfg, &mut wk)
-            .unwrap();
+        sp.solve_vjp_into(
+            &params,
+            &u0,
+            &x_star,
+            &dl_dx,
+            &mut grad_p,
+            &mut grad_u0,
+            &scfg,
+            &mut wk,
+        )
+        .unwrap();
     });
     assert_eq!(alloc_steady_vjp, 0, "SteadyPlan::solve_vjp_into allocated");
 
@@ -291,8 +321,10 @@ fn zero_heap_allocations_after_warmup() {
     let mut y_out = [[0.0, 0.0]; 3];
     let dl_dy = [[1.0, 0.2]; 3];
     wk.ensure_freq_points(freqs.len());
-    fp.sweep_into(&params, &u0, &x_star, &freqs, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk)
-        .unwrap();
+    fp.sweep_into(
+        &params, &u0, &x_star, &freqs, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk,
+    )
+    .unwrap();
     fp.solve_vjp_into(
         &params,
         &u0,
@@ -309,10 +341,15 @@ fn zero_heap_allocations_after_warmup() {
     .unwrap();
 
     let alloc_freq_sweep = measure_allocs(|| {
-        fp.sweep_into(&params, &u0, &x_star, &freqs, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk)
-            .unwrap();
+        fp.sweep_into(
+            &params, &u0, &x_star, &freqs, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk,
+        )
+        .unwrap();
     });
-    assert_eq!(alloc_freq_sweep, 0, "LinearizedFreqPlan::sweep_into allocated");
+    assert_eq!(
+        alloc_freq_sweep, 0,
+        "LinearizedFreqPlan::sweep_into allocated"
+    );
 
     let alloc_freq_vjp = measure_allocs(|| {
         fp.solve_vjp_into(
@@ -330,7 +367,10 @@ fn zero_heap_allocations_after_warmup() {
         )
         .unwrap();
     });
-    assert_eq!(alloc_freq_vjp, 0, "LinearizedFreqPlan::solve_vjp_into allocated");
+    assert_eq!(
+        alloc_freq_vjp, 0,
+        "LinearizedFreqPlan::solve_vjp_into allocated"
+    );
 
     // Warm-up Nonlinear BDF-2 Transient + TrajectoryRecompute Adjoint
     let n_steps = 25usize;
@@ -375,7 +415,10 @@ fn zero_heap_allocations_after_warmup() {
         tp.solve_fixed_step_into(&params, &x0_nl, ctrl_nl, &tcfg, &mut nl_traj, &mut wk)
             .unwrap();
     });
-    assert_eq!(alloc_nl_transient, 0, "Nonlinear BDF-2 TransientPlan allocated");
+    assert_eq!(
+        alloc_nl_transient, 0,
+        "Nonlinear BDF-2 TransientPlan allocated"
+    );
 
     let alloc_nl_adjoint = measure_allocs(|| {
         adj.solve_adjoint_into(
@@ -428,7 +471,14 @@ fn zero_heap_allocations_after_warmup() {
 
     bs_wk.ensure_horizon(bs_steps, false);
     bs_tp
-        .solve_fixed_step_into(&bs_params, &bs_x0, ControlSchedule::Zero, &bs_cfg, &mut bs_traj, &mut bs_wk)
+        .solve_fixed_step_into(
+            &bs_params,
+            &bs_x0,
+            ControlSchedule::Zero,
+            &bs_cfg,
+            &mut bs_traj,
+            &mut bs_wk,
+        )
         .unwrap();
     bs_adj
         .solve_adjoint_into(
@@ -457,7 +507,10 @@ fn zero_heap_allocations_after_warmup() {
             )
             .unwrap();
     });
-    assert_eq!(alloc_bs_transient, 0, "Black-Scholes linear fast path allocated");
+    assert_eq!(
+        alloc_bs_transient, 0,
+        "Black-Scholes linear fast path allocated"
+    );
 
     let alloc_bs_adjoint = measure_allocs(|| {
         bs_adj

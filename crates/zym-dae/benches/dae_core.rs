@@ -161,7 +161,10 @@ fn build_cart_pole_model() -> (Arena, Arc<DaeCompiledModel>) {
     let q1 = arena.add(
         RegionKind::Base,
         &[
-            arena.mul(RegionKind::Base, &[arena.add(RegionKind::Base, &[mc, mp]), v]),
+            arena.mul(
+                RegionKind::Base,
+                &[arena.add(RegionKind::Base, &[mc, mp]), v],
+            ),
             arena.mul(RegionKind::Base, &[mp, l, om, cos_th]),
         ],
     );
@@ -184,7 +187,10 @@ fn build_cart_pole_model() -> (Arena, Arc<DaeCompiledModel>) {
         RegionKind::Base,
         &[
             arena.mul(RegionKind::Base, &[mp, l, v, om, sin_th]),
-            arena.neg(RegionKind::Base, arena.mul(RegionKind::Base, &[mp, g, l, sin_th])),
+            arena.neg(
+                RegionKind::Base,
+                arena.mul(RegionKind::Base, &[mp, g, l, sin_th]),
+            ),
         ],
     );
     b.add_f_nl(3, f3);
@@ -211,17 +217,68 @@ fn build_electro_thermal_model() -> (Arena, Arc<DaeCompiledModel>) {
 
     b.add_linear_g(0, v1_id, LinearCoeff::Param(g_in_id));
     b.add_linear_g(0, v1_id, LinearCoeff::Param(g_12_id));
-    b.add_linear_g(0, v2_id, LinearCoeff::AffineParam { param: g_12_id, scale: -1.0, offset: 0.0 });
-    b.add_linear_g(1, v1_id, LinearCoeff::AffineParam { param: g_12_id, scale: -1.0, offset: 0.0 });
+    b.add_linear_g(
+        0,
+        v2_id,
+        LinearCoeff::AffineParam {
+            param: g_12_id,
+            scale: -1.0,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        1,
+        v1_id,
+        LinearCoeff::AffineParam {
+            param: g_12_id,
+            scale: -1.0,
+            offset: 0.0,
+        },
+    );
     b.add_linear_g(1, v2_id, LinearCoeff::Param(g_12_id));
     let g_in_e = sym_e(&arena, "g_in");
     let vin_e = sym_e(&arena, "vin");
-    b.add_linear_b(0, LinearCoeff::Expr(arena.mul(RegionKind::Base, &[g_in_e, vin_e])));
+    b.add_linear_b(
+        0,
+        LinearCoeff::Expr(arena.mul(RegionKind::Base, &[g_in_e, vin_e])),
+    );
 
-    b.add_linear_g(2, t1_id, LinearCoeff::AffineParam { param: g_th_id, scale: 1.2, offset: 0.0 });
-    b.add_linear_g(2, t2_id, LinearCoeff::AffineParam { param: g_th_id, scale: -0.2, offset: 0.0 });
-    b.add_linear_g(3, t1_id, LinearCoeff::AffineParam { param: g_th_id, scale: -0.2, offset: 0.0 });
-    b.add_linear_g(3, t2_id, LinearCoeff::AffineParam { param: g_th_id, scale: 1.2, offset: 0.0 });
+    b.add_linear_g(
+        2,
+        t1_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: 1.2,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        2,
+        t2_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: -0.2,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        3,
+        t1_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: -0.2,
+            offset: 0.0,
+        },
+    );
+    b.add_linear_g(
+        3,
+        t2_id,
+        LinearCoeff::AffineParam {
+            param: g_th_id,
+            scale: 1.2,
+            offset: 0.0,
+        },
+    );
 
     let lv = arena.symbol("lv");
     let lt = arena.symbol("lt");
@@ -248,7 +305,10 @@ fn build_electro_thermal_model() -> (Arena, Arc<DaeCompiledModel>) {
                     arena.mul(RegionKind::Base, &[salpha_e, lt_e]),
                     arena.mul(
                         RegionKind::Base,
-                        &[arena.float(RegionKind::Base, 0.02), arena.pow(RegionKind::Base, lt_e, two)],
+                        &[
+                            arena.float(RegionKind::Base, 0.02),
+                            arena.pow(RegionKind::Base, lt_e, two),
+                        ],
                     ),
                 ],
             ),
@@ -256,13 +316,22 @@ fn build_electro_thermal_model() -> (Arena, Arc<DaeCompiledModel>) {
     );
     let inv_r = arena.pow(RegionKind::Base, r_expr, minus_one);
     let f_v = arena.mul(RegionKind::Base, &[lv_e, inv_r]);
-    let f_t = arena.neg(RegionKind::Base, arena.mul(RegionKind::Base, &[arena.pow(RegionKind::Base, lv_e, two), inv_r]));
+    let f_t = arena.neg(
+        RegionKind::Base,
+        arena.mul(
+            RegionKind::Base,
+            &[arena.pow(RegionKind::Base, lv_e, two), inv_r],
+        ),
+    );
     let q_t = arena.mul(
         RegionKind::Base,
         &[
             scth_e,
             lt_e,
-            arena.add(RegionKind::Base, &[ExprId::ONE, arena.mul(RegionKind::Base, &[sbeta_e, lt_e])]),
+            arena.add(
+                RegionKind::Base,
+                &[ExprId::ONE, arena.mul(RegionKind::Base, &[sbeta_e, lt_e])],
+            ),
         ],
     );
     let tpl = KernelTemplateDef {
@@ -331,14 +400,28 @@ fn bench_black_scholes(c: &mut Criterion) {
     g.bench_function("bs_100_fwd_linear_fast_path", |b| {
         b.iter(|| {
             tp100
-                .solve_fixed_step_into(&params, &x0_100, ControlSchedule::Zero, &cfg_fast, &mut traj100, &mut wk100)
+                .solve_fixed_step_into(
+                    &params,
+                    &x0_100,
+                    ControlSchedule::Zero,
+                    &cfg_fast,
+                    &mut traj100,
+                    &mut wk100,
+                )
                 .unwrap();
         });
     });
     g.bench_function("bs_100_fwd_forced_nonlinear", |b| {
         b.iter(|| {
             tp100
-                .solve_fixed_step_into(&params, &x0_100, ControlSchedule::Zero, &cfg_nl, &mut traj100, &mut wk100)
+                .solve_fixed_step_into(
+                    &params,
+                    &x0_100,
+                    ControlSchedule::Zero,
+                    &cfg_nl,
+                    &mut traj100,
+                    &mut wk100,
+                )
                 .unwrap();
         });
     });
@@ -391,8 +474,15 @@ fn bench_black_scholes(c: &mut Criterion) {
 
     g.bench_function("bs_1000_fwd_linear_fast_path", |b| {
         b.iter(|| {
-            tp1k.solve_fixed_step_into(&params, &x0_1k, ControlSchedule::Zero, &cfg_fast, &mut traj1k, &mut wk1k)
-                .unwrap();
+            tp1k.solve_fixed_step_into(
+                &params,
+                &x0_1k,
+                ControlSchedule::Zero,
+                &cfg_fast,
+                &mut traj1k,
+                &mut wk1k,
+            )
+            .unwrap();
         });
     });
     g.bench_function("bs_1000_adj_linear_shared_lu", |b| {
@@ -490,9 +580,7 @@ fn bench_electro_thermal(c: &mut Criterion) {
     sp.solve_checked_into(&params, &u0, &mut x_star, &scfg, &mut wk)
         .unwrap();
 
-    let freqs: Vec<[f64; 2]> = (0..64)
-        .map(|k| [0.0, 0.1 * 1.15f64.powi(k)])
-        .collect();
+    let freqs: Vec<[f64; 2]> = (0..64).map(|k| [0.0, 0.1 * 1.15f64.powi(k)]).collect();
     let u_in = vec![[1.0, 0.0]; freqs.len()];
     let mut x_out = vec![[0.0, 0.0]; freqs.len() * 4];
     let mut y_out = vec![[0.0, 0.0]; freqs.len()];
@@ -509,8 +597,10 @@ fn bench_electro_thermal(c: &mut Criterion) {
     });
     g.bench_function("freq_sweep_64pts", |b| {
         b.iter(|| {
-            fp.sweep_into(&params, &u0, &x_star, &freqs, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk)
-                .unwrap();
+            fp.sweep_into(
+                &params, &u0, &x_star, &freqs, &u_in, &mut x_out, &mut y_out, 0.0, &mut wk,
+            )
+            .unwrap();
         });
     });
     g.bench_function("coupled_freq_vjp_64pts", |b| {

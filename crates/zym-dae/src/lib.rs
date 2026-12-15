@@ -27,8 +27,8 @@ pub use compile::{DaeCompiledModel, DaeWorkspace};
 pub use freq::LinearizedFreqPlan;
 pub use steady::{SteadyConfig, SteadyPlan, SteadyResult};
 pub use system::{
-    ControlId, DaeBuilder, DaeSystem, KernelInstance, KernelTemplateDef, LinearCoeff,
-    ObservableId, ParamBinding, ParamId, StateDecl, StateId, StateKind, TIME_SYMBOL_NAME,
+    ControlId, DaeBuilder, DaeSystem, KernelInstance, KernelTemplateDef, LinearCoeff, ObservableId,
+    ParamBinding, ParamId, StateDecl, StateId, StateKind, TIME_SYMBOL_NAME,
 };
 pub use transient::{
     ControlSchedule, InitialCondition, TimeStepper, TransientConfig, TransientPlan, TransientStats,
@@ -40,7 +40,10 @@ pub use zym_core::SimdMode;
 pub enum DaeError {
     ArenaMismatch,
     EmptySystem,
-    NonSquareSystem { n_states: usize, n_rows: usize },
+    NonSquareSystem {
+        n_states: usize,
+        n_rows: usize,
+    },
     StructurallySingular,
     SingularJacobian(&'static str),
     InvalidTemplate(&'static str),
@@ -51,7 +54,9 @@ pub enum DaeError {
         expected: usize,
         got: usize,
     },
-    TransientDidNotConverge { step: usize },
+    TransientDidNotConverge {
+        step: usize,
+    },
     Jit(JitError),
 }
 

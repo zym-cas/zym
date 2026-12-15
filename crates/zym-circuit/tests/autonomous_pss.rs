@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use zym_circuit::{
     AutoStartup, AutonomousHbConfig, AutonomousHbPlan, EkvMosValues, ElemValue,
-    HarmonicBalancePlan, HbConfig, HbLinearSolver, InitialCondition, MosPolarity,
-    NonlinearNetlist, NonlinearTransientPlan, SimdMode, TransientConfig, TransientMethod, GND,
+    HarmonicBalancePlan, HbConfig, HbLinearSolver, InitialCondition, MosPolarity, NonlinearNetlist,
+    NonlinearTransientPlan, SimdMode, TransientConfig, TransientMethod, GND,
 };
 
 fn build_lc_vco(use_varactor: bool) -> (NonlinearNetlist, u32, u32) {
@@ -153,7 +153,11 @@ fn lc_vco_varactor_autonomous_pss_sweep_and_exact_adjoints() {
         .collect();
 
     let res = plan.solve_single(&base).expect("lc vco solve");
-    assert!(res.converged, "LC VCO failed to converge: res={:.3e}", res.residual_inf);
+    assert!(
+        res.converged,
+        "LC VCO failed to converge: res={:.3e}",
+        res.residual_inf
+    );
     assert!(
         res.residual_inf < 1e-11,
         "residual_inf = {:.3e}",
@@ -192,11 +196,25 @@ fn lc_vco_varactor_autonomous_pss_sweep_and_exact_adjoints() {
     let n_steps = 8192usize;
     let dt = t_stop / n_steps as f64;
     let (wave, stats) = tran
-        .solve_fixed_step(&base, 1, None, t_stop, n_steps, &[u_vp as usize], SimdMode::Off)
+        .solve_fixed_step(
+            &base,
+            1,
+            None,
+            t_stop,
+            n_steps,
+            &[u_vp as usize],
+            SimdMode::Off,
+        )
         .expect("tran solve");
     assert_eq!(stats.failed, 0);
-    let lo = wave[n_steps * 3 / 4..].iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = wave[n_steps * 3 / 4..].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lo = wave[n_steps * 3 / 4..]
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let hi = wave[n_steps * 3 / 4..]
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
     let mid = 0.5 * (lo + hi);
     let mut crossings = Vec::new();
     for s in n_steps / 2..n_steps {
@@ -210,8 +228,14 @@ fn lc_vco_varactor_autonomous_pss_sweep_and_exact_adjoints() {
     let period_tran = crossings[crossings.len() - 1] - crossings[crossings.len() - 2];
     let f_tran = 1.0 / period_tran;
     let f_rel_diff = (res.f_osc_hz - f_tran).abs() / res.f_osc_hz;
-    println!("  vs transient f_tran = {:.6} MHz (rel={f_rel_diff:.3e})", f_tran * 1e-6);
-    assert!(f_rel_diff < 2e-3, "f_osc vs transient rel diff = {f_rel_diff:.3e}");
+    println!(
+        "  vs transient f_tran = {:.6} MHz (rel={f_rel_diff:.3e})",
+        f_tran * 1e-6
+    );
+    assert!(
+        f_rel_diff < 2e-3,
+        "f_osc vs transient rel diff = {f_rel_diff:.3e}"
+    );
 
     // Warm-started Guess solver
     let mut warm_cfg = cfg.clone();
@@ -412,5 +436,8 @@ fn one_hundred_twenty_fet_hb_charge_templating_closure_under_half_second() {
     assert!(hb.has_templated_charge());
     println!("120-FET multi-flavor EKV HB compile: {elapsed:.3} s");
     #[cfg(not(debug_assertions))]
-    assert!(elapsed < 0.5, "120-FET HB compile took {elapsed:.3} s (>= 0.5 s)");
+    assert!(
+        elapsed < 0.5,
+        "120-FET HB compile took {elapsed:.3} s (>= 0.5 s)"
+    );
 }

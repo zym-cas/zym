@@ -28,7 +28,8 @@ fn wasm_dae_baumgarte_pendulum_and_adjoint_native() {
 
     b.stamp_linear_m_const(2, ivx, 1.0);
     let two_lam_x = lam.mul(px).unwrap();
-    b.stamp_f_nl_expr(2, &two_lam_x.add(&two_lam_x).unwrap()).unwrap();
+    b.stamp_f_nl_expr(2, &two_lam_x.add(&two_lam_x).unwrap())
+        .unwrap();
 
     b.stamp_linear_m_const(3, ivy, 1.0);
     let two_lam_y = lam.mul(py).unwrap();
@@ -129,8 +130,7 @@ fn wasm_dae_baumgarte_pendulum_and_adjoint_native() {
         0.5 * (xn * xn + vxn * vxn)
     };
     let h_fd = 1e-4 * params[0];
-    let fd_g = (-eval_loss(params[0] + 2.0 * h_fd)
-        + 8.0 * eval_loss(params[0] + h_fd)
+    let fd_g = (-eval_loss(params[0] + 2.0 * h_fd) + 8.0 * eval_loss(params[0] + h_fd)
         - 8.0 * eval_loss(params[0] - h_fd)
         + eval_loss(params[0] - 2.0 * h_fd))
         / (12.0 * h_fd);

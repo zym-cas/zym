@@ -63,7 +63,11 @@ impl DiscreteAdjointPlan {
     }
 
     /// Resolves `AdjointStorage::Auto` into the concrete strategy used for `(cfg)`.
-    pub fn resolve_storage(&self, requested: AdjointStorage, cfg: &TransientConfig) -> AdjointStorage {
+    pub fn resolve_storage(
+        &self,
+        requested: AdjointStorage,
+        cfg: &TransientConfig,
+    ) -> AdjointStorage {
         let m = &*self.model;
         let is_lin = m.is_lti_jacobian && !cfg.force_nonlinear;
         match requested {
@@ -256,8 +260,7 @@ impl DiscreteAdjointPlan {
                     // if s_start > 0 and method == Bdf2, seed history from s_start - 1 (already in adj_x_traj or ckpt).
                     // Here `solve_fixed_step_impl` handles each step cleanly:
                     if s_start == 0 || cfg.method != crate::transient::TimeStepper::Bdf2 {
-                        let seg_ctrl =
-                            shift_control_schedule(controls, s_start, seg_len, n_steps);
+                        let seg_ctrl = shift_control_schedule(controls, s_start, seg_len, n_steps);
                         let ckpt_x = std::mem::take(&mut wk.adj_ckpt_x);
                         let _ = self.transient.solve_fixed_step_impl(
                             params,
@@ -411,7 +414,9 @@ impl DiscreteAdjointPlan {
                 wk.x_bar0 = x_bar0;
                 wk.lam = lam0;
                 if !ok {
-                    return Err(DaeError::SingularJacobian("steady initial condition adjoint"));
+                    return Err(DaeError::SingularJacobian(
+                        "steady initial condition adjoint",
+                    ));
                 }
                 rev_lus += 1;
 
@@ -473,15 +478,7 @@ impl DiscreteAdjointPlan {
             });
         }
         let reverse_lu_factorizations = self.reverse_adjoint_into(
-            params,
-            controls,
-            cfg,
-            resolved,
-            dl_dx_traj,
-            grad_x0,
-            grad_p,
-            grad_u,
-            wk,
+            params, controls, cfg, resolved, dl_dx_traj, grad_x0, grad_p, grad_u, wk,
         )?;
         Ok(AdjointResult {
             storage_used: resolved,
@@ -531,7 +528,8 @@ impl DiscreteAdjointPlan {
         } else {
             0.0
         };
-        let trap_next = k < n_steps && StepMethod::from_u8(wk.adj_methods[k + 1]) == StepMethod::Trap;
+        let trap_next =
+            k < n_steps && StepMethod::from_u8(wk.adj_methods[k + 1]) == StepMethod::Trap;
 
         for i in 0..n {
             if m.has_q[i] {

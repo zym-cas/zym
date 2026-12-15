@@ -21,8 +21,7 @@ fn simd_modes() -> Vec<(&'static str, SimdMode)> {
     let mut modes = vec![("Scalar", SimdMode::Off)];
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             modes.push(("AVX2", SimdMode::Avx2));
         }
@@ -85,14 +84,14 @@ fn build_ekv_rf_amp() -> (NonlinearNetlist, usize, usize, Vec<f64>) {
 
     let out_unk = net.net().node_unknown(out).unwrap();
     let base = vec![
-        0.72,    // v_bias
-        0.04,    // v_rf1
-        0.04,    // v_rf2
-        50.0,    // r_load
-        2.2e-9,  // l_tank
-        1.9e-12, // c_tank
-        80.0e-6, // w_fet
-        30.0e-15,// c_j0
+        0.72,     // v_bias
+        0.04,     // v_rf1
+        0.04,     // v_rf2
+        50.0,     // r_load
+        2.2e-9,   // l_tank
+        1.9e-12,  // c_tank
+        80.0e-6,  // w_fet
+        30.0e-15, // c_j0
     ];
     (net, rf_src, out_unk, base)
 }
@@ -190,8 +189,12 @@ fn bench_ekv_rf_amp(mode_name: &str, mode: SimdMode) {
     let mut sweep_out = vec![0.0; n_pts * n_hb];
     let mut batch_out = vec![0.0; n_pts * n_hb];
     // Warm-up
-    let res_sw = plan.solve_sweep_into(&corners, n_pts, &mut sweep_out).unwrap();
-    let res_bt = plan.solve_batch_into(&corners, n_pts, &mut batch_out).unwrap();
+    let res_sw = plan
+        .solve_sweep_into(&corners, n_pts, &mut sweep_out)
+        .unwrap();
+    let res_bt = plan
+        .solve_batch_into(&corners, n_pts, &mut batch_out)
+        .unwrap();
     assert_eq!(res_sw.converged, n_pts);
     assert_eq!(res_bt.converged, n_pts);
 
@@ -199,12 +202,16 @@ fn bench_ekv_rf_amp(mode_name: &str, mode: SimdMode) {
     let mut bt_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = Instant::now();
-        let r = plan.solve_sweep_into(&corners, n_pts, &mut sweep_out).unwrap();
+        let r = plan
+            .solve_sweep_into(&corners, n_pts, &mut sweep_out)
+            .unwrap();
         black_box(r.converged);
         sw_samples.push(t0.elapsed().as_secs_f64() * 1e3);
 
         let t1 = Instant::now();
-        let r2 = plan.solve_batch_into(&corners, n_pts, &mut batch_out).unwrap();
+        let r2 = plan
+            .solve_batch_into(&corners, n_pts, &mut batch_out)
+            .unwrap();
         black_box(r2.converged);
         bt_samples.push(t1.elapsed().as_secs_f64() * 1e3);
     }
@@ -220,16 +227,12 @@ fn bench_ekv_rf_amp(mode_name: &str, mode: SimdMode) {
 fn bench_mixer(mode_name: &str, mode: SimdMode) {
     let (net, lo_src, rf_src, out_unk, base) = build_mixer();
     let syms = net.param_symbols().to_vec();
-    let cfg = TwoToneHbConfig::new(
-        1.0e9,
-        10.0e6,
-        TwoToneTruncation::Box { h1: 7, h2: 3 },
-    )
-    .with_tone_sources(vec![
-        TwoToneSource::cos(lo_src, 1, 0, ElemValue::Sym(syms[0])),
-        TwoToneSource::cos(rf_src, 0, 1, ElemValue::Sym(syms[1])),
-    ])
-    .with_simd(mode);
+    let cfg = TwoToneHbConfig::new(1.0e9, 10.0e6, TwoToneTruncation::Box { h1: 7, h2: 3 })
+        .with_tone_sources(vec![
+            TwoToneSource::cos(lo_src, 1, 0, ElemValue::Sym(syms[0])),
+            TwoToneSource::cos(rf_src, 0, 1, ElemValue::Sym(syms[1])),
+        ])
+        .with_simd(mode);
     let plan = TwoToneHbPlan::compile(&net, &cfg).expect("mixer compile");
     let n_hb = plan.total_unknowns();
     let n_p = plan.param_names().len();
@@ -286,11 +289,22 @@ fn bench_mixer(mode_name: &str, mode: SimdMode) {
     let mut out_probes = vec![0.0; n_c * k];
     let mut batch_grads = vec![0.0; n_c * n_p];
     // Warm-up
-    assert_eq!(plan.solve_batch_into(&corners, n_c, &mut batch_out).unwrap().converged, n_c);
     assert_eq!(
-        plan.solve_batch_vjp_into(&corners, &[out_unk], &d_loss, &mut out_probes, &mut batch_grads)
+        plan.solve_batch_into(&corners, n_c, &mut batch_out)
             .unwrap()
             .converged,
+        n_c
+    );
+    assert_eq!(
+        plan.solve_batch_vjp_into(
+            &corners,
+            &[out_unk],
+            &d_loss,
+            &mut out_probes,
+            &mut batch_grads
+        )
+        .unwrap()
+        .converged,
         n_c
     );
 
@@ -298,13 +312,21 @@ fn bench_mixer(mode_name: &str, mode: SimdMode) {
     let mut bt_vjp_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = Instant::now();
-        let r = plan.solve_batch_into(&corners, n_c, &mut batch_out).unwrap();
+        let r = plan
+            .solve_batch_into(&corners, n_c, &mut batch_out)
+            .unwrap();
         black_box(r.converged);
         bt_samples.push(t0.elapsed().as_secs_f64() * 1e3);
 
         let t1 = Instant::now();
         let r2 = plan
-            .solve_batch_vjp_into(&corners, &[out_unk], &d_loss, &mut out_probes, &mut batch_grads)
+            .solve_batch_vjp_into(
+                &corners,
+                &[out_unk],
+                &d_loss,
+                &mut out_probes,
+                &mut batch_grads,
+            )
             .unwrap();
         black_box((r2.converged, batch_grads[0]));
         bt_vjp_samples.push(t1.elapsed().as_secs_f64() * 1e3);

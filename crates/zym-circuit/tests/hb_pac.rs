@@ -483,7 +483,10 @@ fn coupled_hb_pac_vjp_matches_five_point_fd_across_all_param_classes() {
         let scale = grads[i].abs().max(fd.abs());
         assert!(scale > 1e-18, "param {name} sensitivity zero: {scale:.3e}");
         let rel = (grads[i] - fd).abs() / scale;
-        println!("  param {name:<8}: adj={:.12e} fd5={fd:.12e} rel={rel:.3e}", grads[i]);
+        println!(
+            "  param {name:<8}: adj={:.12e} fd5={fd:.12e} rel={rel:.3e}",
+            grads[i]
+        );
         worst = worst.max(rel);
     }
     assert!(worst < 1e-8, "worst rel err = {worst:.3e}");

@@ -2552,7 +2552,15 @@ impl HessProgram {
             None => (0, self.n_outs),
         };
         if let Some(tpl) = &self.templated {
-            tpl.eval_block(x_star, params, n_corners, n_params, kernel, out, self.n_outs)?;
+            tpl.eval_block(
+                x_star,
+                params,
+                n_corners,
+                n_params,
+                kernel,
+                out,
+                self.n_outs,
+            )?;
             if res_outs == 0 {
                 return Ok(());
             }

@@ -449,14 +449,14 @@ pub struct DaeWorkspace {
     pub(crate) c_sol: Vec<[f64; 2]>,
     pub(crate) c_lam: Vec<[f64; 2]>,
     pub(crate) c_tmp: Vec<[f64; 2]>,
-    pub(crate) b_mat: Vec<f64>,   // n_states * n_controls
-    pub(crate) c_mat: Vec<f64>,   // n_obs * n_states
-    pub(crate) d_mat: Vec<f64>,   // n_obs * n_controls
-    pub(crate) w_f: Vec<f64>,     // n_slots
-    pub(crate) w_q: Vec<f64>,     // n_slots
-    pub(crate) w_b: Vec<f64>,     // n_states * n_controls
-    pub(crate) w_c: Vec<f64>,     // n_obs * n_states
-    pub(crate) w_d: Vec<f64>,     // n_obs * n_controls
+    pub(crate) b_mat: Vec<f64>, // n_states * n_controls
+    pub(crate) c_mat: Vec<f64>, // n_obs * n_states
+    pub(crate) d_mat: Vec<f64>, // n_obs * n_controls
+    pub(crate) w_f: Vec<f64>,   // n_slots
+    pub(crate) w_q: Vec<f64>,   // n_slots
+    pub(crate) w_b: Vec<f64>,   // n_states * n_controls
+    pub(crate) w_c: Vec<f64>,   // n_obs * n_states
+    pub(crate) w_d: Vec<f64>,   // n_obs * n_controls
     pub(crate) g_x_star: Vec<f64>,
     pub(crate) freq_x_cache: Vec<[f64; 2]>,
 
@@ -558,13 +558,7 @@ impl DaeWorkspace {
         let max_scratch = model
             .templates
             .iter()
-            .flat_map(|t| {
-                [
-                    Some(&t.fwd_prog),
-                    t.adj_prog.as_ref(),
-                    t.hess_prog.as_ref(),
-                ]
-            })
+            .flat_map(|t| [Some(&t.fwd_prog), t.adj_prog.as_ref(), t.hess_prog.as_ref()])
             .chain([
                 model.lin_prog.as_ref(),
                 model.lin_deriv_prog.as_ref(),
@@ -837,10 +831,7 @@ struct PendingTplInst {
 }
 
 /// Compiles a [`DaeSystem`] into a [`DaeCompiledModel`].
-pub(crate) fn compile_system(
-    arena: &Arena,
-    sys: &DaeSystem,
-) -> Result<DaeCompiledModel, DaeError> {
+pub(crate) fn compile_system(arena: &Arena, sys: &DaeSystem) -> Result<DaeCompiledModel, DaeError> {
     let t_start = Instant::now();
     if sys.arena_uid != arena.uid() {
         return Err(DaeError::ArenaMismatch);
@@ -932,53 +923,56 @@ pub(crate) fn compile_system(
     let mut lin_deriv_map: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut is_lti_jacobian = raw_tpls.iter().all(|t| t.is_lti_jacobian);
 
-    let mut classify_lin = |coeff: LinearCoeff| -> Result<(CompiledLinCoeff, Vec<(usize, usize)>), DaeError> {
-        match coeff {
-            LinearCoeff::Const(v) => Ok((CompiledLinCoeff::Const(v), Vec::new())),
-            LinearCoeff::Param(pid) => {
-                if pid.0 >= n_params {
-                    return Err(DaeError::InvalidIndex("ParamId out of bounds"));
-                }
-                Ok((CompiledLinCoeff::Param(pid.0), Vec::new()))
-            }
-            LinearCoeff::AffineParam {
-                param,
-                scale,
-                offset,
-            } => {
-                if param.0 >= n_params {
-                    return Err(DaeError::InvalidIndex("ParamId out of bounds"));
-                }
-                Ok((
-                    CompiledLinCoeff::Affine {
-                        param: param.0,
-                        scale,
-                        offset,
-                    },
-                    Vec::new(),
-                ))
-            }
-            LinearCoeff::Expr(e) => {
-                let simp = simplify_fast(arena, e);
-                if depends_on(arena, simp, t_sym) || u_syms.iter().any(|&u| depends_on(arena, simp, u)) {
-                    is_lti_jacobian = false;
-                }
-                let out_idx = lin_exprs.len();
-                lin_exprs.push(simp);
-                let mut p_derivs = Vec::new();
-                for (pi, &ps) in p_syms.iter().enumerate() {
-                    let dp = simplify_fast(arena, diff(arena, simp, ps));
-                    if dp != ExprId::ZERO {
-                        let d_idx = lin_deriv_exprs.len();
-                        lin_deriv_exprs.push(dp);
-                        p_derivs.push((pi, d_idx));
+    let mut classify_lin =
+        |coeff: LinearCoeff| -> Result<(CompiledLinCoeff, Vec<(usize, usize)>), DaeError> {
+            match coeff {
+                LinearCoeff::Const(v) => Ok((CompiledLinCoeff::Const(v), Vec::new())),
+                LinearCoeff::Param(pid) => {
+                    if pid.0 >= n_params {
+                        return Err(DaeError::InvalidIndex("ParamId out of bounds"));
                     }
+                    Ok((CompiledLinCoeff::Param(pid.0), Vec::new()))
                 }
-                lin_deriv_map.push(p_derivs.clone());
-                Ok((CompiledLinCoeff::ProgOut(out_idx), p_derivs))
+                LinearCoeff::AffineParam {
+                    param,
+                    scale,
+                    offset,
+                } => {
+                    if param.0 >= n_params {
+                        return Err(DaeError::InvalidIndex("ParamId out of bounds"));
+                    }
+                    Ok((
+                        CompiledLinCoeff::Affine {
+                            param: param.0,
+                            scale,
+                            offset,
+                        },
+                        Vec::new(),
+                    ))
+                }
+                LinearCoeff::Expr(e) => {
+                    let simp = simplify_fast(arena, e);
+                    if depends_on(arena, simp, t_sym)
+                        || u_syms.iter().any(|&u| depends_on(arena, simp, u))
+                    {
+                        is_lti_jacobian = false;
+                    }
+                    let out_idx = lin_exprs.len();
+                    lin_exprs.push(simp);
+                    let mut p_derivs = Vec::new();
+                    for (pi, &ps) in p_syms.iter().enumerate() {
+                        let dp = simplify_fast(arena, diff(arena, simp, ps));
+                        if dp != ExprId::ZERO {
+                            let d_idx = lin_deriv_exprs.len();
+                            lin_deriv_exprs.push(dp);
+                            p_derivs.push((pi, d_idx));
+                        }
+                    }
+                    lin_deriv_map.push(p_derivs.clone());
+                    Ok((CompiledLinCoeff::ProgOut(out_idx), p_derivs))
+                }
             }
-        }
-    };
+        };
 
     let mut raw_m = Vec::with_capacity(sys.linear_m.len());
     for entry in &sys.linear_m {
@@ -1004,7 +998,12 @@ pub(crate) fn compile_system(
     let lin_prog = if lin_exprs.is_empty() {
         None
     } else {
-        Some(zym_jit::compile_multi(arena, &lin_exprs, &lin_in_syms, &[])?)
+        Some(zym_jit::compile_multi(
+            arena,
+            &lin_exprs,
+            &lin_in_syms,
+            &[],
+        )?)
     };
     let lin_deriv_prog = if lin_deriv_exprs.is_empty() {
         None
@@ -1113,7 +1112,12 @@ pub(crate) fn compile_system(
     let rhs_prog = if rhs_exprs.is_empty() {
         None
     } else {
-        Some(zym_jit::compile_multi(arena, &rhs_exprs, &lin_in_syms, &[])?)
+        Some(zym_jit::compile_multi(
+            arena,
+            &rhs_exprs,
+            &lin_in_syms,
+            &[],
+        )?)
     };
     let rhs_deriv_prog = if rhs_deriv_exprs.is_empty() {
         None
@@ -1234,7 +1238,8 @@ pub(crate) fn compile_system(
 
         let f_r = simplify_fast(arena, sys.f_nl[r]);
         if f_r != ExprId::ZERO {
-            if depends_on(arena, f_r, t_sym) || u_syms.iter().any(|&us| depends_on(arena, f_r, us)) {
+            if depends_on(arena, f_r, t_sym) || u_syms.iter().any(|&us| depends_on(arena, f_r, us))
+            {
                 lti_rhs_uses_nl = true;
             }
             let f_out = custom_fwd_exprs.len();
@@ -1515,7 +1520,8 @@ pub(crate) fn compile_system(
         }
     }
 
-    let ordering = safe_pivot_order(&pattern, n, &safe).unwrap_or_else(|| markowitz_order(&pattern, n));
+    let ordering =
+        safe_pivot_order(&pattern, n, &safe).unwrap_or_else(|| markowitz_order(&pattern, n));
     let lu_plan = compile_with_ordering(&pattern, &ordering)
         .or_else(|| {
             let mk = markowitz_order(&pattern, n);
@@ -1769,7 +1775,9 @@ fn validate_instance(
     for b in &inst.param_bindings {
         if let Some((p, _)) = b.param_deriv() {
             if (p as usize) >= n_params {
-                return Err(DaeError::InvalidIndex("template ParamBinding out of bounds"));
+                return Err(DaeError::InvalidIndex(
+                    "template ParamBinding out of bounds",
+                ));
             }
         }
     }
@@ -2089,7 +2097,12 @@ fn compile_template(arena: &Arena, sig: &TemplateSignature) -> Result<RawTplMeta
     let hess_prog = if hess_exprs.is_empty() {
         None
     } else {
-        Some(zym_jit::compile_multi(arena, &hess_exprs, &input_syms, &[])?)
+        Some(zym_jit::compile_multi(
+            arena,
+            &hess_exprs,
+            &input_syms,
+            &[],
+        )?)
     };
 
     Ok(RawTplMeta {
@@ -2588,7 +2601,8 @@ impl DaeCompiledModel {
                     if !grad_u.is_empty() {
                         for e in &tpl.df_du {
                             let gu = inst.control_ports[e.local_ctrl];
-                            grad_u[gu] -= lam[inst.target_rows[e.local_row]] * wk.jit_out[e.out_idx];
+                            grad_u[gu] -=
+                                lam[inst.target_rows[e.local_row]] * wk.jit_out[e.out_idx];
                         }
                     }
                 }
@@ -2697,9 +2711,8 @@ impl DaeCompiledModel {
             }
         } else {
             for i in 0..s {
-                wk.lu_vals[i] = alpha0 * (wk.m_slots[i] + wk.jq_slots[i])
-                    + wk.g_slots[i]
-                    + wk.jf_slots[i];
+                wk.lu_vals[i] =
+                    alpha0 * (wk.m_slots[i] + wk.jq_slots[i]) + wk.g_slots[i] + wk.jf_slots[i];
             }
         }
         if ptc_g != 0.0 || gmin != 0.0 {
@@ -2709,7 +2722,10 @@ impl DaeCompiledModel {
             }
         }
 
-        if self.lu_plan.factor_f64_into(&mut wk.lu_vals, &mut wk.lu_inv) {
+        if self
+            .lu_plan
+            .factor_f64_into(&mut wk.lu_vals, &mut wk.lu_inv)
+        {
             if transpose {
                 self.lu_plan.solve_transpose_into(
                     &wk.lu_vals,
@@ -2721,8 +2737,13 @@ impl DaeCompiledModel {
                     &mut wk.lu_tmp,
                 );
             } else {
-                self.lu_plan
-                    .solve_factored_f64_into(&wk.lu_vals, &wk.lu_inv, rhs, sol, &mut wk.lu_tmp);
+                self.lu_plan.solve_factored_f64_into(
+                    &wk.lu_vals,
+                    &wk.lu_inv,
+                    rhs,
+                    sol,
+                    &mut wk.lu_tmp,
+                );
             }
             return true;
         }

@@ -247,11 +247,21 @@ fn scenario_c_black_scholes_100_and_1000_linear_fast_path_and_adjoint() {
 
         let mut traj = vec![0.0; (n_time + 1) * n_grid];
         let stats = tp
-            .solve_fixed_step_into(&params, &x0, ControlSchedule::Zero, &cfg, &mut traj, &mut wk)
+            .solve_fixed_step_into(
+                &params,
+                &x0,
+                ControlSchedule::Zero,
+                &cfg,
+                &mut traj,
+                &mut wk,
+            )
             .unwrap();
         assert!(stats.converged);
         assert!(stats.used_linear_fast_path);
-        assert_eq!(stats.newton_iters, 0, "linear fast path must do 0 Newton iters");
+        assert_eq!(
+            stats.newton_iters, 0,
+            "linear fast path must do 0 Newton iters"
+        );
         assert!(
             stats.lu_factorizations <= 2,
             "expected <= 2 LU factorizations, got {}",
@@ -358,8 +368,15 @@ fn scenario_c_black_scholes_100_and_1000_linear_fast_path_and_adjoint() {
             let mut f = |d: f64| {
                 x0_m[k] = orig + d;
                 let mut t_b = vec![0.0; (n_time + 1) * n_grid];
-                tp.solve_fixed_step_into(&params, &x0_m, ControlSchedule::Zero, &cfg, &mut t_b, &mut wk)
-                    .unwrap();
+                tp.solve_fixed_step_into(
+                    &params,
+                    &x0_m,
+                    ControlSchedule::Zero,
+                    &cfg,
+                    &mut t_b,
+                    &mut wk,
+                )
+                .unwrap();
                 t_b[n_time * n_grid + i0]
             };
             let fd = (-f(2.0 * eps_x0) + 8.0 * f(eps_x0) - 8.0 * f(-eps_x0) + f(-2.0 * eps_x0))

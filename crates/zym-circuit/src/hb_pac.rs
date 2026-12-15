@@ -475,10 +475,16 @@ pub(crate) fn cdiv(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
         return [0.0, 0.0];
     }
     let inv = 1.0 / den;
-    [(a[0] * b[0] + a[1] * b[1]) * inv, (a[1] * b[0] - a[0] * b[1]) * inv]
+    [
+        (a[0] * b[0] + a[1] * b[1]) * inv,
+        (a[1] * b[0] - a[0] * b[1]) * inv,
+    ]
 }
 
-pub(crate) fn resolve_input_source(netlist: &NonlinearNetlist, explicit: Option<usize>) -> Result<Vec<(u32, f64)>, CircuitError> {
+pub(crate) fn resolve_input_source(
+    netlist: &NonlinearNetlist,
+    explicit: Option<usize>,
+) -> Result<Vec<(u32, f64)>, CircuitError> {
     let elements = netlist.net().elements();
     let wave_elems: HashSet<usize> = netlist.waveforms().iter().map(|&(idx, _)| idx).collect();
 
@@ -502,14 +508,14 @@ pub(crate) fn resolve_input_source(netlist: &NonlinearNetlist, explicit: Option<
         None => {
             // Prefer a source without an HB large-signal waveform, else first source.
             let non_wave = elements.iter().enumerate().find_map(|(i, e)| {
-                (!wave_elems.contains(&i) && matches!(e, Element::Vsrc { .. } | Element::Isrc { .. }))
-                    .then_some(i)
+                (!wave_elems.contains(&i)
+                    && matches!(e, Element::Vsrc { .. } | Element::Isrc { .. }))
+                .then_some(i)
             });
             let any_src = non_wave.or_else(|| {
-                elements
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, e)| matches!(e, Element::Vsrc { .. } | Element::Isrc { .. }).then_some(i))
+                elements.iter().enumerate().find_map(|(i, e)| {
+                    matches!(e, Element::Vsrc { .. } | Element::Isrc { .. }).then_some(i)
+                })
             });
             any_src.ok_or(CircuitError::Empty)?
         }
@@ -597,9 +603,15 @@ impl HbPacPlan {
                 for stamp in hb.lin_stamps() {
                     let (r, c) = (stamp.row as usize, stamp.col as usize);
                     for s in 0..k {
-                        let slot = slot_of.get(&(r * k + s, c * k + s)).copied().ok_or_else(|| {
-                            CircuitError::Shape("HB-PAC linear stamp outside LU pattern".into())
-                        })? as u32;
+                        let slot =
+                            slot_of
+                                .get(&(r * k + s, c * k + s))
+                                .copied()
+                                .ok_or_else(|| {
+                                    CircuitError::Shape(
+                                        "HB-PAC linear stamp outside LU pattern".into(),
+                                    )
+                                })? as u32;
                         if !stamp.reactive {
                             lin_re_slots.push(PacLinReSlot {
                                 coeff_idx: stamp.coeff_idx,
@@ -620,7 +632,9 @@ impl HbPacPlan {
                     for s1 in 0..k {
                         for s2 in 0..k {
                             let slot = slot_of.get(&(r + s1, c + s2)).copied().ok_or_else(|| {
-                                CircuitError::Shape("HB-PAC nonlinear block outside LU pattern".into())
+                                CircuitError::Shape(
+                                    "HB-PAC nonlinear block outside LU pattern".into(),
+                                )
                             })? as u32;
                             slots.push(slot);
                         }
@@ -917,7 +931,11 @@ impl HbPacPlan {
         }
     }
 
-    pub(crate) fn stamp_and_factor_at_omega(&self, omega_in: f64, wk: &mut PacWorker) -> Result<(), CircuitError> {
+    pub(crate) fn stamp_and_factor_at_omega(
+        &self,
+        omega_in: f64,
+        wk: &mut PacWorker,
+    ) -> Result<(), CircuitError> {
         if let Some(lu) = &self.pac_lu {
             let n_slots = lu.plan.n_slots;
             wk.vals[..n_slots].copy_from_slice(&wk.vals_static[..n_slots]);
@@ -1053,7 +1071,11 @@ impl HbPacPlan {
                 buf.fill([0.0, 0.0]);
                 for s in 0..k {
                     let ks = s as isize - h as isize;
-                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    let bin = if ks >= 0 {
+                        ks as usize
+                    } else {
+                        m - (-ks) as usize
+                    };
                     buf[bin] = x[u as usize * k + s];
                 }
                 self.cfft.transform_unscaled(buf, true);
@@ -1098,7 +1120,11 @@ impl HbPacPlan {
                     let base = row as usize * k;
                     for s in 0..k {
                         let ks = s as isize - h as isize;
-                        let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                        let bin = if ks >= 0 {
+                            ks as usize
+                        } else {
+                            m - (-ks) as usize
+                        };
                         let val = [buf[bin][0] * inv_m * sign, buf[bin][1] * inv_m * sign];
                         if spec.reactive {
                             let w_s = omega_in + ks as f64 * self.omega0;
@@ -1118,7 +1144,11 @@ impl HbPacPlan {
                 buf.fill([0.0, 0.0]);
                 for s in 0..k {
                     let ks = s as isize - h as isize;
-                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    let bin = if ks >= 0 {
+                        ks as usize
+                    } else {
+                        m - (-ks) as usize
+                    };
                     buf[bin] = x[u as usize * k + s];
                 }
                 self.cfft.transform_unscaled(buf, false);
@@ -1129,7 +1159,11 @@ impl HbPacPlan {
                     for s in 0..k {
                         let ks = s as isize - h as isize;
                         let w_s = omega_in + ks as f64 * self.omega0;
-                        let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                        let bin = if ks >= 0 {
+                            ks as usize
+                        } else {
+                            m - (-ks) as usize
+                        };
                         let v = x[u as usize * k + s];
                         buf[bin] = [-w_s * v[1], w_s * v[0]];
                     }
@@ -1174,7 +1208,11 @@ impl HbPacPlan {
                 let base = u as usize * k;
                 for s in 0..k {
                     let ks = s as isize - h as isize;
-                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    let bin = if ks >= 0 {
+                        ks as usize
+                    } else {
+                        m - (-ks) as usize
+                    };
                     y[base + s][0] += buf[bin][0] * inv_m;
                     y[base + s][1] += buf[bin][1] * inv_m;
                 }
@@ -1182,7 +1220,12 @@ impl HbPacPlan {
         }
     }
 
-    fn solve_forward_at(&self, omega_in: f64, sb_in: usize, wk: &mut PacWorker) -> Result<(), CircuitError> {
+    fn solve_forward_at(
+        &self,
+        omega_in: f64,
+        sb_in: usize,
+        wk: &mut PacWorker,
+    ) -> Result<(), CircuitError> {
         let n_pac = self.n_pac;
         let k = self.k;
         if let Some(lu) = &self.pac_lu {
@@ -1235,7 +1278,10 @@ impl HbPacPlan {
         let max_iters = self.hb.config().gmres_max_iters;
         let tol = self.hb.config().gmres_tol;
         let norm2 = |v: &[[f64; 2]]| -> f64 {
-            v.iter().map(|z| z[0] * z[0] + z[1] * z[1]).sum::<f64>().sqrt()
+            v.iter()
+                .map(|z| z[0] * z[0] + z[1] * z[1])
+                .sum::<f64>()
+                .sqrt()
         };
         let bnorm = norm2(&wk.gm_r[..n]);
         if bnorm == 0.0 {
@@ -1362,10 +1408,7 @@ impl HbPacPlan {
                 wk.gm_cs[j] = cs;
                 wk.gm_sn[j] = sn;
                 let ga = wk.gm_g[j];
-                wk.gm_g[j] = [
-                    cs[0] * ga[0] + cs[1] * ga[1],
-                    cs[0] * ga[1] - cs[1] * ga[0],
-                ];
+                wk.gm_g[j] = [cs[0] * ga[0] + cs[1] * ga[1], cs[0] * ga[1] - cs[1] * ga[0]];
                 wk.gm_g[j + 1] = [
                     -sn[0] * ga[0] + sn[1] * ga[1],
                     -sn[0] * ga[1] - sn[1] * ga[0],
@@ -1472,7 +1515,10 @@ impl HbPacPlan {
                 );
             }
             for i in 0..n {
-                wk.gm_r[i] = [wk.adj_perm[i][0] - wk.gm_w[i][0], wk.adj_perm[i][1] - wk.gm_w[i][1]];
+                wk.gm_r[i] = [
+                    wk.adj_perm[i][0] - wk.gm_w[i][0],
+                    wk.adj_perm[i][1] - wk.gm_w[i][1],
+                ];
             }
             if norm2(&wk.gm_r[..n]) <= target {
                 return Ok(());
@@ -1601,13 +1647,7 @@ impl HbPacPlan {
         out_re: &mut [f64],
         out_im: &mut [f64],
     ) -> Result<(), CircuitError> {
-        self.solve_pac_with_sideband_into(
-            params,
-            freqs_hz,
-            self.cfg.input_sideband,
-            out_re,
-            out_im,
-        )
+        self.solve_pac_with_sideband_into(params, freqs_hz, self.cfg.input_sideband, out_re, out_im)
     }
 
     /// Zero-allocation HB-PAC sweep with an explicit `input_sideband in [-H, H]`.
@@ -1859,7 +1899,11 @@ impl HbPacPlan {
                 buf.fill([0.0, 0.0]);
                 for s in 0..k {
                     let ks = s as isize - h as isize;
-                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    let bin = if ks >= 0 {
+                        ks as usize
+                    } else {
+                        m - (-ks) as usize
+                    };
                     buf[bin] = wk.x_sol[u as usize * k + s];
                 }
                 self.cfft.transform_unscaled(buf, true);
@@ -1868,7 +1912,11 @@ impl HbPacPlan {
                 buf.fill([0.0, 0.0]);
                 for s in 0..k {
                     let ks = s as isize - h as isize;
-                    let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                    let bin = if ks >= 0 {
+                        ks as usize
+                    } else {
+                        m - (-ks) as usize
+                    };
                     buf[bin] = wk.adj_sol[u as usize * k + s];
                 }
                 self.cfft.transform_unscaled(buf, false);
@@ -1879,7 +1927,11 @@ impl HbPacPlan {
                     for s in 0..k {
                         let ks = s as isize - h as isize;
                         let w_s = omega_in + ks as f64 * self.omega0;
-                        let bin = if ks >= 0 { ks as usize } else { m - (-ks) as usize };
+                        let bin = if ks >= 0 {
+                            ks as usize
+                        } else {
+                            m - (-ks) as usize
+                        };
                         let mu = wk.adj_sol[u as usize * k + s];
                         buf[bin] = [-w_s * mu[1], w_s * mu[0]];
                     }
