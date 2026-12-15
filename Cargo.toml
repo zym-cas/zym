@@ -139,7 +139,7 @@ path = "benches/c15_shooting_pss.rs"
 harness = false
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.100"

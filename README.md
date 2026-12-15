@@ -1,8 +1,8 @@
-# Zym
+# Zym (`v0.3.0`)
 
-> **状态：开源（MIT License）** — 纯 Rust 编写、零 C/C++ FFI 核心依赖的高性能跨平台符号计算库（CAS），原生支持 Native 多核 SIMD、WebGPU (`wgpu`/WGSL) 与 `wasm32`。
+> **状态：开源（MIT License）** — 纯 Rust 编写、零 C/C++ FFI 核心依赖的高性能跨平台**符号计算（CAS）+ 可微 DAE + 模拟 IC / RF / 电力电子仿真内核**，原生支持 Native 多核 SIMD（AVX2 / AVX-512）、WebGPU (`wgpu`/WGSL) 与 `wasm32`。
 
-Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规范化、位打包多元多项式、因式分解、模 GCD、精确/符号/稀疏电路线性代数、符号微积分、Gröbner 基与 FGLM、规则重写、多层 JIT 数值求值、中缀/LaTeX 双向语法、电路并联化简及溢出安全的稳定算子。Phase 6 起提供三端统一 API：Rust 门面 `crates/zym`、Python 绑定 `zym-py`（`import zym`）与 WebAssembly 绑定 `zym-wasm`。
+Zym 已演进至 **`v0.3.0`**：在完整符号计算内核（表达式规范化、位打包多元多项式、因式分解、模 GCD、精确/符号/稀疏电路线性代数、符号微积分、Gröbner 基与 FGLM、规则重写、多层 JIT 数值求值、中缀/LaTeX 双向语法）之上，进一步交付了领域无关的隐式 Index-1 可微 DAE 引擎（`zym-dae`）与全栈模拟/RF/电源仿真与 $O(1)$ 离散伴随引擎（`zym-circuit`），并通过统一 Rust 门面 `zym`、Python 绑定 `zym-py`（`import zym`）与 WebAssembly 绑定 `zym-wasm` 提供三端一致 API。
 
 ---
 
@@ -14,43 +14,47 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
   - **`Coeff8`（8 B Tagged）**：直接内联 62-bit 有符号整数（±(2^62−1)）与 30/32-bit 小有理数；溢出时自动提升至基于纯 Rust `malachite-nz` 的 `BigArena`，运算结果回落范围后自动降级回内联表示。
   - **零分配规范化与确定性 Hash Consing**：`Add`/`Mul` 的展平、排序与合并在线程本地暂存区原地完成（缓存命中严格 0 次堆分配）；全局规范序由 `(op, hash64, structural_cmp)` 唯一决定，与构造/线程顺序无关。
   - **双区回收与零泄漏保证**：`BaseRegion` / `ScratchRegion` 隔离 + 线程本地可复用私有 Arena 池，在重写、代数、微积分与 Gröbner 管线结束后一键清空临时节点与大数槽位，确保托管调用 `base_big_delta == 0`。
-- **统一 Rust 门面 (`crates/zym`)**：`Context`（隔离 Arena + 假设作用域 + 解析/Gröbner/批量化简/多输出编译）、`Expr`（四组合运算符 + `i32`/`i64` 标量、全套化简/电路折叠/微积分/AST 只读内省）、`Matrix`/`IntMatrix`（含 `eigenvals` 与 HNF/SNF/LLL）、lock-free `CompiledProgram` 与零分配 `RealSweepSession`/`ComplexSweepSession`/`ComplexSoaSweepSession`；`prelude` 一行导入，`raw` 直通 9 个引擎 crate，纯 Rust 零 C/C++ FFI。
+- **统一 Rust 门面 (`crates/zym`)**：`Context`（隔离 Arena + 假设作用域 + 解析/Gröbner/批量化简/多输出编译）、`Expr`（四组合运算符 + `i32`/`i64` 标量、全套化简/电路折叠/微积分/AST 只读内省）、`Matrix`/`IntMatrix`（含 `eigenvals` 与 HNF/SNF/LLL）、lock-free `CompiledProgram` 与零分配 `RealSweepSession`/`ComplexSweepSession`/`ComplexSoaSweepSession`，并通过 `zym::dae` 与 `zym::circuit` 直接暴露可微 DAE 与全栈 SPICE/RF/电源求解器；`prelude` 一行导入，`raw` 直通底层引擎 crate，纯 Rust 零 C/C++ FFI。
 - **可扩展语义侧表 (`Op::Ext`) 与三值假设系统**：不膨胀 8 B `Node8`，通过侧表承载 `Assumptions` / `ask` / `refine`（三值逻辑 `True` / `False` / `Unknown`）、区间/集合，以及严格诚实的惰性微积分节点（`Limit` / `Integral` / `Sum` / `Order`）。
-- **异构算力与无痛跨平台**：核心数据结构均为定长 POD，零指针追逐；CPU 侧结合 AVX2/FMA 与持久工作池，GPU 侧基于 `wgpu`/WGSL 单 `CommandEncoder` 批提交与常驻显存池，13 个库 crate 中的 10 个支持 `wasm32-unknown-unknown --no-default-features` 零警告编译（`zym-gpu` 依赖原生 wgpu，`zym-py` 为原生 Python 扩展，`zym-wasm` 为独立的 `wasm-bindgen` 门禁，三者不在 10-crate 门禁之内；`zym` 门面默认不链接 `wgpu`）。
+- **异构算力与无痛跨平台**：核心数据结构均为定长 POD，零指针追逐；CPU 侧结合 AVX2/AVX-512/FMA 与持久工作池，GPU 侧基于 `wgpu`/WGSL 单 `CommandEncoder` 批提交与常驻显存池；15 个库 crate 中的 12 个 Rust 引擎/门面 crate 均支持 `wasm32-unknown-unknown --no-default-features` 零警告编译且默认不引入 `wgpu` 或 `rayon`（`zym-gpu` 依赖原生 wgpu，`zym-py` 为原生 Python 扩展，`zym-wasm` 为独立的 `wasm-bindgen` 门禁，支持 `full` 与 `circuit-lite` 双规格）。
 
 ---
 
-## 2. 工作区拓扑（13 个库 crate）
+## 2. 工作区拓扑（15 个库 crate）
 
 ```text
-                    ┌──────────────────┐   ┌──────────────────┐
-                    │   zym-calculus   │   │   zym-groebner   │
-                    │ 级数/极限/积分/和 │   │ Buchberger/F4/FGLM│
-                    └────────┬─────────┘   └────────┬─────────┘
-                             │                      │
-             ┌───────────────┴──────────┬───────────┴──────────┐
-             ▼                          ▼                      ▼
-     ┌───────────────┐          ┌───────────────┐      ┌───────────────┐
-     │   zym-rules   │          │  zym-linalg   │      │    zym-jit    │
-     │ AC/Fu/化简/求导│          │ 稠密/稀疏MNA/  │      │ 扁平SSA/SIMD/ │
-     └───────┬───────┘          │ 符号矩阵/HNF  │      │ WGSL 求值后端 │
-             │                  └───────┬───────┘      └───────┬───────┘
-             ▼                          │                      │
-     ┌───────────────┐                  │                      │
-     │  zym-factor   │◄─────────────────┘                      │
-     │ 因式分解/模GCD │                                        │
-     └───────┬───────┘                                         │
-             ▼                                                 │
-     ┌───────────────┐          ┌───────────────┐              │
-     │   zym-poly    │─────────►│    zym-gpu    │◄─────────────┘
-     │ 位打包多变多项式│          │ wgpu/WGSL 内核 │
-     └───────┬───────┘          └───────┬───────┘
-             └──────────────┬───────────┘
-                            ▼
-                    ┌───────────────┐   ┌───────────────┐
-                    │   zym-core    │◄──│  zym-syntax   │
-                    │ Arena/Coeff8  │   │ 中缀/LaTeX 双向 │
-                    └───────────────┘   └───────────────┘
+           ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
+           │   zym-calculus   │   │   zym-groebner   │   │   zym-circuit    │
+           │ 级数/极限/积分/和 │   │ Buchberger/F4/FGLM│  │ SPICE/EKV/HB/PSS │
+           └────────┬─────────┘   └────────┬─────────┘   └────┬──────┬──────┘
+                    │                      │                  │      │
+                    │                      │         ┌────────▼──┐   │
+                    │                      │         │  zym-dae  │   │
+                    │                      │         │ Index-1 DAE│  │
+                    │                      │         └────┬──────┘   │
+            ┌───────┴──────────┬───────────┴──────────────┼──────────┘
+            ▼                  ▼                          ▼
+    ┌───────────────┐  ┌───────────────┐          ┌───────────────┐
+    │   zym-rules   │  │  zym-linalg   │          │    zym-jit    │
+    │ AC/Fu/化简/求导│  │ 稠密/稀疏MNA/  │          │ 扁平SSA/SIMD/ │
+    └───────┬───────┘  │ 符号矩阵/HNF  │          │ WGSL 求值后端 │
+            │          └───────┬───────┘          └───────┬───────┘
+            ▼                  │                          │
+    ┌───────────────┐          │                          │
+    │  zym-factor   │◄─────────┘                          │
+    │ 因式分解/模GCD │                                    │
+    └───────┬───────┘                                     │
+            ▼                                             │
+    ┌───────────────┐          ┌───────────────┐          │
+    │   zym-poly    │─────────►│    zym-gpu    │◄─────────┘
+    │ 位打包多变多项式│          │ wgpu/WGSL 内核 │
+    └───────┬───────┘          └───────┬───────┘
+            └──────────────┬───────────┘
+                           ▼
+                   ┌───────────────┐   ┌───────────────┐
+                   │   zym-core    │◄──│  zym-syntax   │
+                   │ Arena/Coeff8  │   │ 中缀/LaTeX 双向 │
+                   └───────────────┘   └───────────────┘
 ```
 
 | Crate | 核心职责 | `wasm32` (`--no-default-features`) |
@@ -58,15 +62,30 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
 | `zym-core` | `Node8`/`NodeMeta`/`ExprId`/`Coeff8`/`BigArena`、分块无锁读 Arena、分片 Hash Consing、双区 `Base`/`Scratch`、持久工作池、`Op::Ext`（含 `ExtKind::Parallel` + `HAS_PARALLEL` 特征位）与 `Assumptions`；零分配规范 `Arena::parallel`（展平/排序/谐波合并） | PASS |
 | `zym-poly` | FLINT 式位打包 `MPoly`/`NmodMPoly`、Johnson 堆/稠密数组/Kronecker/NTT 乘法、精确除法、子结果式/结式/判别式、Sturm 实根隔离、Aberth–Ehrlich 复数求根 | PASS |
 | `zym-factor` | 一元 $\mathbb{F}_p[x]$ 与 $\mathbb{Z}[x]$（`u64` 平衡 Hensel 树 + van Hoeij 迹格 LLL）因式分解、多元 $\mathbb{Z}$ 分解（模无平方证书 + 30-bit 单素数模路径 + Wang LCC）、Brown/Zippel/稠密二元 GCD | PASS |
-| `zym-linalg` | 精确稠密 `det`/`solve`（Bareiss / 多模并行波 / Dixon）、稀疏电路 MNA 静态消元计划与传递函数求解、一般符号矩阵 `SymMatrix`（`det`/`rref`/`solve`/`inv`/`charpoly`）、整数矩阵 `HNF`/`SNF`/`LLL` | PASS |
+| `zym-linalg` | 精确稠密 `det`/`solve`（Bareiss / 多模并行波 / Dixon）、稀疏电路 MNA 静态消元计划与传递函数求解（含共享实/复 LU 分解与转置求解原语）、一般符号矩阵 `SymMatrix`（`det`/`rref`/`solve`/`inv`/`charpoly`）、整数矩阵 `HNF`/`SNF`/`LLL` | PASS |
 | `zym-gpu` | `wgpu` 上下文与常驻显存池、单 `CommandEncoder` 融合 Stockham NTT、GPU 基数排序稀疏多项式乘、常驻批量模 LU 与 WGSL 批量求值（含无头 CPU 回退） | Native / WebGPU |
-| `zym-jit` | `Instr8`（8 B）扁平 SSA 指令流、拓扑 CSE / CPE / 线性扫描槽位复用、骨架哈希缓存、Tier 0–2（标量 / SIMD 解释器 / WGSL；Cranelift 后端为可选 stub，未接线）与复数 Bode 扫频；`ExtKind::Parallel` 原生 SSA 降级；溢出/下溢安全的 `Hypot2` / `LogSumExp2` 稳定算子（标量、`f64x4`、AVX2+FMA、复数 SoA、WGSL） | PASS |
-| `zym-rules` | 特征位门控判别网、迭代式 AC 匹配器、严格零膨胀 `simplify_fast` 与多线程批量化简 `simplify_fast_batch`、Fu 三角化简策略 DAG、`expand`/`cancel`/`apart`/`together`/`factor_expr`/`diff`/`solve`；电路并联 `expand_parallel`/`fold_parallel`（导纳域分组、防误折叠守卫）与 SymPy 级 `powsimp`/`powdenest`/`logcombine`/`expand_log`/`radsimp`/`sqrtdenest`/`nsimplify` | PASS |
+| `zym-jit` | `Instr8`（8 B）扁平 SSA 指令流、拓扑 CSE / CPE / 线性扫描槽位复用、骨架哈希缓存、Tier 0–2（标量 / SIMD 解释器 / WGSL）与复数 Bode 扫频；`ExtKind::Parallel` 原生 SSA 降级；溢出/下溢安全的 `Hypot2` / `LogSumExp2` 稳定算子（标量、`f64x4`、AVX2+FMA、复数 SoA、WGSL） | PASS |
+| `zym-rules` | 特征位门控判别网、迭代式 AC 匹配器、严格零膨胀 `simplify_fast` 与多线程批量化简 `simplify_fast_batch`、Fu 三角化简策略 DAG、`expand`/`cancel`/`apart`/`together`/`factor_expr`/`diff`/`solve`；电路并联 `expand_parallel`/`fold_parallel` 与 SymPy 级 `powsimp`/`powdenest`/`logcombine`/`expand_log`/`radsimp`/`sqrtdenest`/`nsimplify` | PASS |
 | `zym-syntax` | 中缀与 LaTeX 双向解析/打印（无损 round-trip、`||`/`\parallel` 电路并联、`parallel(...)` 结构逃逸、深度/栈预算守卫）、完整 `Op::Ext` 覆盖与 `Pretty`/`Canonical` 显示序 | PASS |
 | `zym-calculus` | 脱离 Arena 的 $O(n^2)$ 递推 Taylor/Laurent/Puiseux 幂级数、记忆化 Gruntz 极限、阶梯式积分（表/$u$-代换/Hermite/Rothstein–Trager/分部/带奇点守卫定积分）、Faulhaber 与 Gosper 求和 | PASS |
 | `zym-groebner` | `Lex`/`GrLex`/`GRevLex`/`Block` 单项式序、Gebauer–Möller 约化 Buchberger、AVX2 Montgomery A/B/C/D 分块 F4（$\mathbb{F}_p$ 与打包原语整数 $\mathbb{Q}$）、FGLM 零维转换与多项式方程组求解 | PASS |
-| `zym` | 统一 Rust 门面（零样板 API）：`Context`（隔离 Arena、假设作用域、解析/Gröbner/批量化简/编译、`stats` 与 `with_arena*` 逃逸口）、`Expr`（四组合运算符 + `i32`/`i64` 标量、全套化简/电路折叠/微积分/AST 只读内省/`evalf`）、`Matrix`（符号矩阵 + `eigenvals`）与 `IntMatrix`（HNF/SNF/LLL）、lock-free `CompiledProgram` 与零分配 `RealSweepSession`/`ComplexSweepSession`/`ComplexSoaSweepSession`、`prelude` 与 `raw`；纯 Rust、默认零 `wgpu` | PASS |
-| `zym-py` | PyO3 Python 绑定（`import zym`）：默认/隔离 `Context`、`Expr` 运算符与 `_repr_latex_`、SymPy 级化简/微积分/Gröbner/矩阵、`compile` / `compile_batch` 多输出 `CompiledProgram` 与 Buffer Protocol 零拷贝 `eval_into`/`eval_complex_into`/`eval_complex_soa_into`、`SweepSession` 固定缓冲参数扫描；`pyo3/extension-module` 仅由 `pyproject.toml` 开启 | Native only（不参与 `wasm32` 门禁） |
+| `zym-dae` | 领域无关半显式仿射线性 + 模板非线性隐式 Index-1 DAE 引擎：`SteadyPlan`（PTC + `safe_pivot_order`）、`LinearizedFreqPlan`（耦合稳态→频域伴随）、`TransientPlan`（`Bdf1`/`Trapezoidal`/`Bdf2` + Rannacher + 纯线性 1–2 LU 快速路径）、`DiscreteAdjointPlan`（`LinearSharedLu`/`CachedLu`/`TrajectoryRecompute`/`BinomialCheckpoint`）、`reduce_index_baumgarte`、8 通道双 YMM AVX2 批量求值 | PASS |
+| `zym-circuit` | 全栈 SPICE `.cir` 前端（`.subckt`/`.param`/`.model`/`.op/.dc/.ac/.tran/.noise/.hb/.shooting/.pss`）与可微物理仿真引擎：电荷守恒非线性电容、互感 `K`、平滑开关 `S`、4 端 EKV 2.6/3.0 + PIML-EKV、方程签名 `KernelTemplate` 实例化、耦合 DC→AC/DC→Noise 伴随、单音/双音 HB（`RealFft2DPlan` + GMRES + `OIP3`/`IMD3` VJP）、驱动 HB-PAC/PXF/HB-PNOISE、自激振荡器 PSS + PPV 相位噪声、断点对齐 Shooting PSS（Floquet 乘子 + 3-pass 周期伴随） | PASS |
+| `zym` | 统一 Rust 门面（零样板 API）：`Context`、`Expr`、`Matrix`、`IntMatrix`、lock-free `CompiledProgram`、零分配 `*SweepSession`、`zym::circuit`、`zym::dae`、`prelude` 与 `raw`；纯 Rust、默认零 `wgpu` 与零 `rayon` | PASS |
+| `zym-py` | PyO3 Python 绑定（`import zym`）：全套 CAS、Buffer Protocol 零拷贝 `SweepSession`、`DaeBuilder`/`DaeModel`（GIL 释放）、`NonlinearDcPlan` / `NonlinearTransientPlan` / `HbPacPlan` / `AutonomousHbPlan` / `HbPnoisePlan` / `AutonomousPnoisePlan` / `TwoToneHbPlan` / `ShootingPssPlan`；`[features] default = []`（`extension-module` 仅由 `pyproject.toml` 开启） | Native only（不参与 `wasm32` 门禁） |
+| `zym-wasm` | `wasm-bindgen` WebAssembly 绑定：`ZymContext`/`ZymProgram` 零拷贝 `Float64Array` 扫频 + WGSL 描述符、全套电路 RF/电源/SPICE 计划、`ZymDaeBuilder`/`ZymDaeModel`（`dae` feature）；提供 `full`（含 calculus/groebner/dae）与 `circuit-lite`（`--no-default-features`，`zym-groebner == zym-calculus == zym-dae == rayon == wgpu == 0`） | `wasm32` 门禁目标（`full` / `circuit-lite`） |
+
+### 2.1 三端能力矩阵（`v0.3.0`）
+
+| 能力域 | Rust (`zym`) | Python (`zym-py`) | Wasm (`zym-wasm` `full`) | Wasm (`zym-wasm` `circuit-lite`) |
+| --- | :---: | :---: | :---: | :---: |
+| 符号计算 / 化简 / 因式分解 / 矩阵特征值 | ✅ | ✅ | ✅ | ✅（核心表达式与矩阵） |
+| Gröbner 基 / 微积分（级数/极限/积分/求和） | ✅ | ✅ | ✅ | ❌（按设计裁剪） |
+| 零拷贝 JIT 扫频 + WGSL 着色器导出 | ✅ | ✅（Buffer Protocol） | ✅（`Float64Array` + WebGPU） | ✅（`Float64Array` + WebGPU） |
+| 领域无关可微 Index-1 DAE（`zym-dae`） | ✅（`zym::dae`） | ✅（`DaeBuilder`/`DaeModel`） | ✅（`ZymDaeBuilder`/`ZymDaeModel`） | ❌（按设计裁剪） |
+| SPICE `.cir` / DC / AC / 瞬态 / `.noise` / EKV + 伴随 | ✅（`zym::circuit`） | ✅ | ✅ | ✅ |
+| 驱动 HB / HB-PAC / HB-PNOISE / 自激 PSS & PPV | ✅ | ✅ | ✅ | ✅ |
+| 双音 HB (`OIP3`/`IMD3`) & Shooting PSS (Floquet) | ✅ | ✅ | ✅ | ✅ |
 
 ---
 
@@ -117,6 +136,55 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
 * **`wasm32` `simd128` 复数内核**：`wide::f64x4` 无 `simd128` 后端，`zym-jit` 新增 `#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]` 的双通道 `f64x2` 复数内核（100k 点三输出 Bode 扫描 **1.33×**，SoA **1.34×**）；实数路径经 A/B 验证 2-lane 反而更慢，保持原 4-lane 内核，原生与无 `simd128` 的 `wasm32` 构建完全不变。
 * **零回读 WebGPU**：`emitWgsl(precision?)` / `wgslDescriptor(precision?)` 输出 `@binding(0/1/2/3)` 直写式着色器与结构化描述符，`crates/zym-wasm/js/webgpu_bode.mjs` 演示常驻 `GPUBuffer` + 每帧仅更新参数缓冲的浏览器渲染路径（Wasm 内不链接 `wgpu`）。
 
+### 3.5 `v0.3.0` 亮点：可微 DAE、模拟 IC 与 RF / 电力电子仿真
+
+| 领域 / 里程碑 | 基准或验证任务 | Zym 实测结果 | 对比 / 门禁基准 | 详细报告 |
+| --- | --- | --- | --- | --- |
+| **`zym-dae` (D1+D2)** | 64-corner Cart-Pole 50 步 `BDF2` | AVX2 **`383.23 µs`** / AVX-512 **`380.46 µs`** | **`2.77×`** vs scalar (`1.06 ms`) | [zym-dae-d2](docs/compare/zym-dae-d2-2026-12.md) |
+| **`zym-dae` (D1+D2)** | 1,000 节点 Black-Scholes PDE (`templates=1`) | 编译 **`5.82 ms`**, 前向 **`1.26 ms`**, 伴随 **`4.02 ms`** | SciPy IV 校准 **`10.48 ms`** (`1.94e-15`) | [zym-dae-d2](docs/compare/zym-dae-d2-2026-12.md) |
+| **`zym-dae` (D2)** | SciPy `L-BFGS-B` Cart-Pole 50 步轨迹优化 | **`4.97 ms`**（`nit=40`, 损失降 **`1008.0×`**） | 5-pt FD 校验 `< 1e-8` | [zym-dae-d2](docs/compare/zym-dae-d2-2026-12.md) |
+| **模拟 IC / PDK (C12h–O1)** | 120-FET 6-flavor EKV HB 编译 | **`42.61–44.51 ms`** (`dev_ssa=1, chg_ssa=1`) | 零 SSA 溢出 | [batch-c13](docs/perf/batch-c13-pac-pss-2026-12.md) |
+| **模拟 IC / PDK (O1)** | Sky130 `01v8` 32T Op-Amp 全局优化 + OSM | **`1.198 mW`** (`TT`), **100% TT/FF/SS 达标** | **`-31.8%`** 功耗，**`1,447×`** vs BSIM4-only | [opamp-32t](docs/compare/opamp-32t-global-optimization-2026-12.md) |
+| **HB-PAC / PXF (C13)** | 混频器 64 频点扫描 + 耦合 HB→PAC VJP | `H=7`: **`1.56 ms`** 前向 / **`2.18 ms`** VJP | **`5,768×`** vs `ngspice-47` 瞬态 | [batch-c13](docs/perf/batch-c13-pac-pss-2026-12.md) |
+| **自激振荡器 PSS (C13)** | LC VCO 周期稳态 + SciPy `L-BFGS-B` 调谐 | $\nabla f_{\text{osc}}$ 开销 **`3.4%`** (`0.051 ms`), 调谐 **`24.86 ms`** | `f_osc` 误差 `6.01e-14` | [batch-c13](docs/perf/batch-c13-pac-pss-2026-12.md) |
+| **HB-PNOISE & PPV (C13+)** | 尾偏置 LC VCO `2.4 GHz` 相位噪声优化 | **`303.94 ms`** (`44` iters), $\mathcal{L}(1\text{ MHz})$ **`-9.76 dB`** | 精确匹配 Leeson / Hajimiri–Lee | [batch-c13plus](docs/perf/batch-c13plus-pnoise-2026-12.md) |
+| **双音 HB (C14)** | `2.400/2.401 GHz` LNA/PA `OIP3` 联合优化 | **`232.13 ms`** (**`+7.48 dB`** OIP3), **`0.95 ms`** 单点 | **`433–483×`** vs `ngspice-47` | [batch-c14](docs/perf/batch-c14-two-tone-hb-2026-12.md) |
+| **Shooting PSS (C15)** | 500 kHz Buck 变换器联合尺寸优化 | **`100.21 ms`** (**`+7.40%`** 效率: `85.43%`) | **`506–1,953×`** vs `ngspice-47` (Buck/Boost/Flyback) | [batch-c15](docs/perf/batch-c15-shooting-pss-2026-12.md) |
+| **跨引擎对拍** | `ngspice-47` Suites 1–10 全量回归 | **253 / 253 PASS** | 涵盖 DC/AC/Tran/Noise/EKV/HB/PAC/PNOISE/HB2/Shooting | [run_parity.py](benchmarks/compare/circuit_parity/run_parity.py) |
+
+### 3.6 快速上手示例（Rust / Python / Wasm）
+
+**Rust (`zym` + `zym::dae`)**：
+
+```rust
+use zym::prelude::*;
+
+let ctx = Context::new();
+let (s, r, c) = (ctx.symbol("s"), ctx.symbol("R"), ctx.symbol("C"));
+let h = ctx.parse_circuit("R || (1/(s*C))").unwrap().fold_parallel();
+let program = ctx.compile(&[h.clone(), h.diff(&r).simplify()], &[s], &[r, c]).unwrap();
+let mut sweep = program.create_complex_session(3);
+sweep.var_mut(0)[0] = [0.0, 1.0];
+sweep.run_params(&[1e3, 1e-9]).unwrap();
+```
+
+**Python (`import zym`)**：
+
+```python
+import numpy as np, zym
+
+# 零拷贝 SPICE / RF / Shooting PSS 与 SciPy L-BFGS-B 无缝衔接
+plan = zym.ShootingPssPlan.from_spice(netlist_str, params=["l_val", "c_val", "r_on", "duty"])
+```
+
+**WebAssembly (`zym-wasm`)**：
+
+```js
+import { ZymContext, ZymDaeBuilder } from "zym-wasm";
+const ctx = new ZymContext();
+const expr = ctx.parseCircuit("R1 || R2").foldParallel();
+```
+
 ---
 
 ## 4. 构建、测试与验证命令
@@ -124,37 +192,44 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
 ### 基础开发门禁（提交前必跑）
 
 ```bash
-# 1. 格式与零警告检查
-cargo fmt --all --check
-cargo check --workspace --all-targets
+# 1. 格式与零警告检查（工具链 1.100.1）
+cargo +1.100.1 fmt --all --check
+cargo +1.100.1 check --workspace --all-targets
+cargo +1.100.1 check -p zym --no-default-features
+cargo +1.100.1 check -p zym-dae --no-default-features
 
-# 2. 全工作区测试（Debug + Release）
-cargo test --workspace
-cargo test --workspace --release
+# 2. 全工作区测试（Debug + Release + Doc-test）
+cargo +1.100.1 test --workspace
+cargo +1.100.1 test --workspace --release
+cargo +1.100.1 test --doc -p zym
+cargo +1.100.1 run --release -p zym --example circuit_bode
 
-# 3. 10-Crate WebAssembly 编译检查（必须 0 警告；zym-gpu / zym-py / zym-wasm 不参与）
-cargo check --target wasm32-unknown-unknown \
-  -p zym-core -p zym-poly -p zym-factor -p zym-linalg \
-  -p zym-jit -p zym-rules -p zym-calculus -p zym-groebner \
-  -p zym-syntax -p zym --no-default-features
-# `zym` 门面默认（--no-default-features）不得把 wgpu 带入 wasm32 依赖树
-cargo tree --target wasm32-unknown-unknown -p zym --no-default-features | grep -c wgpu  # 0
+# 3. 12-Crate WebAssembly 编译与依赖隔离检查（需安装 wasm32-unknown-unknown target）
+cargo +1.100.1 check --target wasm32-unknown-unknown --no-default-features \
+  -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit \
+  -p zym-rules -p zym-calculus -p zym-groebner -p zym-syntax \
+  -p zym-dae -p zym-circuit -p zym
+# `zym` / `zym-wasm` (`circuit-lite`) 不得拉入 wgpu/rayon/groebner/calculus/dae
+cargo +1.100.1 tree --target wasm32-unknown-unknown -p zym --no-default-features | grep -c wgpu  # 0
+cargo +1.100.1 tree --target wasm32-unknown-unknown -p zym-wasm --no-default-features
 
-# 3b. Rust 门面门禁：doc-test + 100k 点 Bode 示例
-cargo test --doc -p zym
-cargo run --release -p zym --example circuit_bode
+# 4. zym-wasm 门禁：4 套 Node 包与端到端测试（需 wasm-bindgen CLI 0.2.130, wasm-opt, Node.js）
+cd crates/zym-wasm && ./build-pkg.sh && ./build-pkg.sh --profile circuit-lite
+node crates/zym-wasm/tests/node_suite.mjs
 
-# 4. zym-wasm 门禁：Go 包 + Node 端到端测试（需 wasm-bindgen CLI 0.2.130 与 Node.js）
-cargo check --target wasm32-unknown-unknown -p zym-wasm
-RUSTFLAGS="-C target-feature=+simd128" \
-  cargo check --target wasm32-unknown-unknown -p zym-wasm
-cargo build --target wasm32-unknown-unknown --release -p zym-wasm
-wasm-bindgen --target nodejs --out-dir crates/zym-wasm/pkg \
-  target/wasm32-unknown-unknown/release/zym_wasm.wasm
-node crates/zym-wasm/tests/node_suite.mjs   # 150 checks + 基准
+# 5. 7 项热路径零分配红线校验（发生非零分配会 panic）
+cargo +1.100.1 test --release -p zym-circuit --test c15_zero_alloc
+cargo +1.100.1 test --release -p zym-circuit --test c14_zero_alloc
+cargo +1.100.1 test --release -p zym-circuit --test c13_zero_alloc
+cargo +1.100.1 test --release -p zym-circuit --test ekv_zero_alloc
+cargo +1.100.1 test --release -p zym-circuit --test hb_zero_alloc
+cargo +1.100.1 test --release -p zym-dae --test dae_zero_alloc
+cargo +1.100.1 bench --bench arena_intern
 
-# 5. 热路径零分配红线校验（发生非零分配会 panic）
-cargo bench --bench arena_intern
+# 6. Python 轮子、pytest 与 ngspice-47 253/253 跨引擎对拍
+maturin build --release -m crates/zym-py/Cargo.toml -o target/wheels
+pytest crates/zym-py/tests/
+python3 benchmarks/compare/circuit_parity/run_parity.py
 ```
 
 ### 微基准与跨库对拍
@@ -224,8 +299,9 @@ python3 benchmarks/compare/score_p5ab.py <full_results_dir> <isolated_results_di
 
 ```text
 zym/
-├── Cargo.toml                 # Workspace 配置与 release profile
-├── crates/                    # 13 个库 crate（10 个 Rust 引擎 crate + 统一门面 + Python/Wasm 绑定）
+├── Cargo.toml                 # Workspace 配置与 release / wasm-release profile
+├── CHANGELOG.md               # 版本发布说明（v0.2.1 / v0.3.0）
+├── crates/                    # 15 个库 crate（12 个纯 Rust 引擎/门面 + GPU + Python/Wasm 绑定）
 │   ├── zym-core/
 │   ├── zym-poly/
 │   ├── zym-gpu/
@@ -236,38 +312,37 @@ zym/
 │   ├── zym-calculus/
 │   ├── zym-groebner/
 │   ├── zym-syntax/
-│   ├── zym/                   # 统一 Rust 门面（examples/circuit_bode.rs、tests/facade_suite.rs）
+│   ├── zym-dae/               # 领域无关可微 Index-1 DAE 引擎（D1 + D2）
+│   ├── zym-circuit/           # SPICE / EKV / 噪声 / HB / PAC / PNOISE / 双音 HB / Shooting PSS
+│   ├── zym/                   # 统一 Rust 门面（含 zym::dae 与 zym::circuit）
 │   ├── zym-py/                # PyO3 Python 绑定（maturin）
-│   └── zym-wasm/              # wasm-bindgen WebAssembly 绑定（Float64Array / WebGPU）
+│   └── zym-wasm/              # wasm-bindgen WebAssembly 绑定（full & circuit-lite）
 ├── benches/                   # Criterion 微基准（按领域命名，登记于根 Cargo.toml）
 ├── examples/                  # 可运行示例
 │   ├── cross_bench.rs         # 统一跨库对拍入口（Rust）
 │   └── python/                # uv 项目：`uv sync` 自动构建 zym 并安装 numpy/sympy
 │       ├── zym_python_demo.py # `import zym` 端到端示例：符号/电路/零拷贝求值/参数扫描
 │       └── zym_vs_sympy_demo.py # `sympy_compat` 与 SymPy 同进程并排对比：输出/等价性/耗时
-├── benchmarks/                # 跨库 harness / 脚本 / 历史结果（详见 benchmarks/README.md）
+├── benchmarks/                # 跨库 harness / ngspice-47 对拍 / Sky130 Op-Amp 优化脚本
 └── docs/
     ├── design.md
+    ├── perf/                  # 各批次性能与零分配门禁报告
+    ├── releases/              # 发布检查清单（v0.3.0-checklist.md）
     ├── research/              # 8 份竞品源码调研报告
     └── compare/               # 各里程碑性能报告与 11 库全景报告
 ```
 
 ---
 
-## 7. 当前进度与下一阶段（Phase 6）
+## 7. 版本里程碑进度（至 `v0.3.0`）
 
-* [x] **Phase 1–2**：`zym-core`、`zym-poly`、CPU NTT 与 `zym-gpu`（WGSL 计算管线）
-* [x] **Phase 3–4**：`zym-factor`、`zym-linalg`（稠密 + 稀疏 MNA）、`zym-rules`、`zym-jit`
-* [x] **Phase 5A–5B**：`Op::Ext`、三值假设系统、完整因式分解/求根/有理函数变换与热路径压榨
-* [x] **Phase 5C**：`zym-calculus`（幂级数、Gruntz 极限、阶梯积分、Gosper 求和）及跨库对拍
-* [x] **Phase 5D**：`zym-groebner`（Buchberger/F4/FGLM）、`SymMatrix`、`HNF`/`SNF`/`LLL`、11 库全景横评与多核并行路径
-* [x] **Phase 6A.1**：`zym-syntax` 中缀/LaTeX 双向语法层（无损 round-trip、`||`/`\parallel`、电路 `parallel` 预设）；`ExtKind::Parallel` 一等公民与 `expand_parallel`/`fold_parallel` 电路化简；SymPy 级 `powsimp`/`powdenest`/`logcombine`/`expand_log`/`radsimp`/`sqrtdenest`/`nsimplify`
-* [x] **Phase 6A.2**：`zym-jit` 溢出/下溢安全的 `Hypot2` / `LogSumExp2` 降级与全后端求值（标量 / `f64x4` / AVX2+FMA / 复数 SoA / WGSL），并保持 `SkeletonCache` 常量槽位替换的符号安全
-* [x] **Phase 6C**：`zym-jit` 多输出融合、标量参数、L1 分块 `complex128` 与自旋池（6C.1）；lock-free `CompiledProgram` 与零分配 `SweepSession` 绑定层（6C.2）；`Matrix::eigenvals` 的 `charpoly → factor → solve` 精确特征值管线（6C.3）
-* [x] **Phase 6B**：`crates/zym` 统一 Rust 门面（`Context`/`Expr`/`Matrix`/`IntMatrix`/`CompiledProgram`/零分配 `SweepSession`、`prelude` 与 `raw`），9 个引擎 crate + Python + Wasm 三端 API 至此闭合
-* [x] **Phase 6D**：Python（`zym-py`：PyO3 + Buffer Protocol 零拷贝 + `SweepSession`）与 Web（`zym-wasm`：`Float64Array` 零拷贝 + `emitWgsl`/`wgslDescriptor` WebGPU 描述符）绑定
+* [x] **Phase 1–5**：`zym-core`、`zym-poly`、`zym-gpu`、`zym-factor`、`zym-linalg`、`zym-rules`、`zym-jit`、`zym-calculus`、`zym-groebner` 及 11 库全景横评
+* [x] **Phase 6 (`v0.2.0` / `v0.2.1`)**：`zym-syntax`、`zym`、`zym-py`、`zym-wasm` 三端统一 API、C7–C11 电路伴随与 HB、`O2–O5`/`R3` 符号核（1,357/1,357 语料）
+* [x] **Batch D1 + D2**：领域无关可微 Index-1 DAE 引擎 `zym-dae`、8 通道双 YMM AVX2 修复、三端 API 暴露与 `zym_linalg::sparse` 共享去重
+* [x] **Batch C12–C12i + O1**：`.noise` / `K` / `S`、4 端光滑 EKV 2.6/3.0 + PIML-EKV、`KernelTemplate` 实例化、`safe_pivot_order` + 延迟抛光 PTC、32T Sky130 `01v8` Op-Amp 全局优化与 BSIM4 空间映射 sign-off
+* [x] **Batch C13 / C13+ / C14 / C15**：驱动 HB-PAC/PXF、自激振荡器 PSS、HB-PNOISE 与 PPV 相位噪声、双音 HB (`OIP3`/`IMD3`)、断点对齐 Shooting PSS（Floquet + 周期伴随），以及 `ngspice-47` Suites 1–10 **253/253 PASS**
 
-**Phase 6 已完成：Rust（`crates/zym` 门面）、Python（`import zym`）与 WebAssembly（`zym-wasm`）三端统一 API 均已交付。**
+**`v0.3.0` 已达成：符号计算、通用可微 Index-1 DAE 与模拟 IC / RF / 电力电子全栈仿真及三端绑定全部交付。**
 
 ---
 
