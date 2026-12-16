@@ -23,6 +23,24 @@ from ._zym import NonlinearTransientPlan as NonlinearTransientPlan
 from ._zym import ShootingPssPlan as ShootingPssPlan
 from ._zym import TwoToneHbPlan as TwoToneHbPlan
 from ._zym import conversion_gain as conversion_gain
+from ._zym import AnalogIcApproxResult as AnalogIcApproxResult
+from ._zym import ApproxConfig as ApproxConfig
+from ._zym import ApproxReport as ApproxReport
+from ._zym import DroppedTerm as DroppedTerm
+from ._zym import OscLeesonApproxResult as OscLeesonApproxResult
+from ._zym import PelgromParams as PelgromParams
+from ._zym import PowerSsaApproxResult as PowerSsaApproxResult
+from ._zym import RfIip3ApproxResult as RfIip3ApproxResult
+from ._zym import SensitivityEntry as SensitivityEntry
+from ._zym import approx_analog_ic as approx_analog_ic
+from ._zym import approx_analog_ic_from_plans as approx_analog_ic_from_plans
+from ._zym import approx_osc_leeson as approx_osc_leeson
+from ._zym import approx_osc_leeson_from_plan as approx_osc_leeson_from_plan
+from ._zym import approx_power_ssa as approx_power_ssa
+from ._zym import approx_power_ssa_from_plan as approx_power_ssa_from_plan
+from ._zym import approx_rf_iip3 as approx_rf_iip3
+from ._zym import approx_rf_iip3_from_plan as approx_rf_iip3_from_plan
+from ._zym import extract_device_taylor3_at_dc as extract_device_taylor3_at_dc
 
 
 _ASSUMPTION_BITS = (

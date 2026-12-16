@@ -282,6 +282,51 @@ pub struct NoiseSourceSpec {
     pub device: Option<usize>,
 }
 
+/// Metadata recorded when a smooth voltage-controlled switch is added via
+/// [`NonlinearNetlist::add_smooth_switch`].
+#[derive(Clone, Debug)]
+pub struct SwitchDeviceRecord {
+    pub name: String,
+    pub device: usize,
+    pub out_p: NodeId,
+    pub out_n: NodeId,
+    pub ctrl_p: NodeId,
+    pub ctrl_n: NodeId,
+    pub ron: ElemValue,
+    pub roff: ElemValue,
+    pub vth: ElemValue,
+    pub v_width: ElemValue,
+}
+
+/// Metadata recorded when a Shockley diode is added via [`NonlinearNetlist::add_diode`]
+/// or [`NonlinearNetlist::add_diode_with_cap`].
+#[derive(Clone, Debug)]
+pub struct DiodeDeviceRecord {
+    pub name: String,
+    pub device: usize,
+    pub charge: Option<usize>,
+    pub p: NodeId,
+    pub n: NodeId,
+    pub is_val: ElemValue,
+    pub nvt_val: ElemValue,
+}
+
+/// Metadata recorded when a BJT is added via [`NonlinearNetlist::add_bjt_ebers_moll_polarity`]
+/// or [`NonlinearNetlist::add_bjt_with_cap_polarity`].
+#[derive(Clone, Debug)]
+pub struct BjtDeviceRecord {
+    pub name: String,
+    pub c_device: usize,
+    pub b_device: usize,
+    pub c: NodeId,
+    pub b: NodeId,
+    pub e: NodeId,
+    pub is_val: ElemValue,
+    pub vt_val: ElemValue,
+    pub bf_val: ElemValue,
+    pub is_pnp: bool,
+}
+
 /// A netlist that keeps the linear [`Netlist`] intact and adds symbolic
 /// nonlinear current devices.
 pub struct NonlinearNetlist {
@@ -305,6 +350,12 @@ pub struct NonlinearNetlist {
     mos_expr_cache: HashMap<(u32, u32, u32, u64, u8), ExprId>,
     /// MOSFET metadata for the compiled operating-point extractor.
     pub(crate) mos_devices: Vec<MosDeviceRecord>,
+    /// Smooth switch metadata for power-converter topology inspection.
+    pub(crate) switch_devices: Vec<SwitchDeviceRecord>,
+    /// Diode metadata for power-converter & RF topology inspection.
+    pub(crate) diode_devices: Vec<DiodeDeviceRecord>,
+    /// BJT metadata for analog & RF symbolic approximation.
+    pub(crate) bjt_devices: Vec<BjtDeviceRecord>,
     /// Value-level EKV card per templatable device, keyed by device index.
     ///
     /// Retained so the device-template collector (Batch C12h) can build a
@@ -353,6 +404,9 @@ impl NonlinearNetlist {
             junction_expr_cache: HashMap::new(),
             mos_expr_cache: HashMap::new(),
             mos_devices: Vec::new(),
+            switch_devices: Vec::new(),
+            diode_devices: Vec::new(),
+            bjt_devices: Vec::new(),
             ekv_values: Vec::new(),
         }
     }
@@ -371,6 +425,21 @@ impl NonlinearNetlist {
 
     pub fn devices(&self) -> &[NonlinearCurrent] {
         &self.devices
+    }
+
+    /// Smooth voltage-controlled switches registered on this netlist.
+    pub fn switch_devices(&self) -> &[SwitchDeviceRecord] {
+        &self.switch_devices
+    }
+
+    /// Shockley diodes registered on this netlist.
+    pub fn diode_devices(&self) -> &[DiodeDeviceRecord] {
+        &self.diode_devices
+    }
+
+    /// BJTs registered on this netlist.
+    pub fn bjt_devices(&self) -> &[BjtDeviceRecord] {
+        &self.bjt_devices
     }
 
     /// Value-level EKV card of the device with index `device`, if it has one.
@@ -869,18 +938,18 @@ impl NonlinearNetlist {
         vth: impl Into<ElemValue>,
         v_width: impl Into<ElemValue>,
     ) -> Result<usize, CircuitError> {
-        let ron = ron.into();
-        let roff = roff.into();
-        let vth = vth.into();
-        let v_width = v_width.into();
-        self.note_value(ron);
-        self.note_value(roff);
-        self.note_value(vth);
-        self.note_value(v_width);
-        let ron = self.value_expr(ron)?;
-        let roff = self.value_expr(roff)?;
-        let vth = self.value_expr(vth)?;
-        let v_width = self.value_expr(v_width)?;
+        let ron_val = ron.into();
+        let roff_val = roff.into();
+        let vth_val = vth.into();
+        let v_width_val = v_width.into();
+        self.note_value(ron_val);
+        self.note_value(roff_val);
+        self.note_value(vth_val);
+        self.note_value(v_width_val);
+        let ron = self.value_expr(ron_val)?;
+        let roff = self.value_expr(roff_val)?;
+        let vth = self.value_expr(vth_val)?;
+        let v_width = self.value_expr(v_width_val)?;
         let ln_on = self.mul(self.f64_expr(-1.0)?, self.fun(FunKind::Log, ron));
         let ln_off = self.mul(self.f64_expr(-1.0)?, self.fun(FunKind::Log, roff));
         let half = self.f64_expr(0.5)?;
@@ -905,6 +974,7 @@ impl NonlinearNetlist {
         // Thermal noise `4kT G(v_c)` at the output port.
         let kt = crate::noise::BOLTZMANN * crate::noise::default_temp_k();
         let white = self.mul(self.f64_expr(4.0 * kt)?, g);
+        let sw_name = format!("sw{}", self.noise_sources.len());
         self.noise_sources.push(NoiseSourceSpec {
             out_p,
             out_n,
@@ -912,8 +982,20 @@ impl NonlinearNetlist {
             white,
             flicker: ExprId::ZERO,
             ef: 1.0,
-            name: format!("sw{}", self.noise_sources.len()),
+            name: sw_name.clone(),
             device: Some(device),
+        });
+        self.switch_devices.push(SwitchDeviceRecord {
+            name: sw_name,
+            device,
+            out_p,
+            out_n,
+            ctrl_p,
+            ctrl_n,
+            ron: ron_val,
+            roff: roff_val,
+            vth: vth_val,
+            v_width: v_width_val,
         });
         Ok(device)
     }
@@ -1116,7 +1198,17 @@ impl NonlinearNetlist {
         let cur = self.mul(is, self.sub(e, ExprId::ONE));
         let cur = self.simplified(cur);
         let device = self.add_nonlinear_current(p, n, &[(p, n)], cur);
-        self.attach_junction_noise(device, 0.0, 1.0, 1.0, &format!("d{device}"))?;
+        let name = format!("d{device}");
+        self.attach_junction_noise(device, 0.0, 1.0, 1.0, &name)?;
+        self.diode_devices.push(DiodeDeviceRecord {
+            name,
+            device,
+            charge: None,
+            p,
+            n,
+            is_val: is_value,
+            nvt_val: nvt_value,
+        });
         Ok(device)
     }
 
@@ -1360,14 +1452,18 @@ impl NonlinearNetlist {
         fc_expr: impl Into<ElemValue>,
         pnp: bool,
     ) -> Result<usize, CircuitError> {
+        let is_value = is_expr.into();
+        let bf_value = bf_expr.into();
+        let br_value = br_expr.into();
+        let vt_value = vt_expr.into();
         let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
             self.note_value(value);
             self.value_expr(value)
         };
-        let is = build(is_expr.into())?;
-        let bf = build(bf_expr.into())?;
-        let br = build(br_expr.into())?;
-        let vt = build(vt_expr.into())?;
+        let is = build(is_value)?;
+        let bf = build(bf_value)?;
+        let br = build(br_value)?;
+        let vt = build(vt_value)?;
         let cje = build(cje_expr.into())?;
         let vje = build(vje_expr.into())?;
         let mje = build(mje_expr.into())?;
@@ -1416,7 +1512,20 @@ impl NonlinearNetlist {
             let bc_charge = self.simplified(bc_charge);
             self.add_nonlinear_charge(qbc_p, qbc_n, &ports, bc_charge);
         }
-        self.attach_bjt_noise(first, first + 1, 0.0, 1.0, 1.0, &format!("q{first}"))?;
+        let bjt_name = format!("q{first}");
+        self.attach_bjt_noise(first, first + 1, 0.0, 1.0, 1.0, &bjt_name)?;
+        self.bjt_devices.push(BjtDeviceRecord {
+            name: bjt_name,
+            c_device: first,
+            b_device: first + 1,
+            c,
+            b,
+            e,
+            is_val: is_value,
+            vt_val: vt_value,
+            bf_val: bf_value,
+            is_pnp: pnp,
+        });
         Ok(first)
     }
 
@@ -1481,7 +1590,20 @@ impl NonlinearNetlist {
         let (ib_p, ib_n) = if pnp { (e, b) } else { (b, e) };
         let first = self.add_nonlinear_current(ic_p, ic_n, &ports, ic);
         self.add_nonlinear_current(ib_p, ib_n, &ports, ib);
-        self.attach_bjt_noise(first, first + 1, 0.0, 1.0, 1.0, &format!("q{first}"))?;
+        let bjt_name = format!("q{first}");
+        self.attach_bjt_noise(first, first + 1, 0.0, 1.0, 1.0, &bjt_name)?;
+        self.bjt_devices.push(BjtDeviceRecord {
+            name: bjt_name,
+            c_device: first,
+            b_device: first + 1,
+            c,
+            b,
+            e,
+            is_val: is_value,
+            vt_val: vt_value,
+            bf_val: bf_value,
+            is_pnp: pnp,
+        });
         Ok(first)
     }
 
@@ -1682,12 +1804,14 @@ impl NonlinearNetlist {
         fc_expr: impl Into<ElemValue>,
         tt_expr: impl Into<ElemValue>,
     ) -> Result<(usize, usize), CircuitError> {
+        let is_value = is_expr.into();
+        let nvt_value = nvt_expr.into();
         let mut build = |value: ElemValue| -> Result<ExprId, CircuitError> {
             self.note_value(value);
             self.value_expr(value)
         };
-        let is = build(is_expr.into())?;
-        let nvt = build(nvt_expr.into())?;
+        let is = build(is_value)?;
+        let nvt = build(nvt_value)?;
         let cjo = build(cjo_expr.into())?;
         let vj = build(vj_expr.into())?;
         let m = build(m_expr.into())?;
@@ -1711,6 +1835,15 @@ impl NonlinearNetlist {
         };
         let diode = self.add_nonlinear_current(p, n, &[(p, n)], current);
         let cap = self.add_nonlinear_charge(p, n, &[(p, n)], charge);
+        self.diode_devices.push(DiodeDeviceRecord {
+            name: format!("d{diode}"),
+            device: diode,
+            charge: Some(cap),
+            p,
+            n,
+            is_val: is_value,
+            nvt_val: nvt_value,
+        });
         Ok((diode, cap))
     }
 
@@ -5620,6 +5753,56 @@ impl NonlinearDcPlan {
             }
         });
         Ok(())
+    }
+
+    /// Solves `J_dc^T lambda = rhs` at an already-converged `dc_x` and `params`.
+    ///
+    /// Evaluates the fused Jacobian once, stamps + factors in scalar mode (`W = 1`),
+    /// and runs one transpose triangular solve (`< 20 us`).
+    pub(crate) fn solve_dc_transpose_at(
+        &self,
+        dc_x: &[f64],
+        params: &[f64],
+        rhs: &[f64],
+        gmin: f64,
+    ) -> Result<Vec<f64>, CircuitError> {
+        if dc_x.len() != self.n || rhs.len() != self.n {
+            return Err(CircuitError::Shape(
+                "DC transpose solve vector length mismatch".into(),
+            ));
+        }
+        if params.len() < self.n_params {
+            return Err(CircuitError::Shape(
+                "DC transpose solve parameter vector is too short".into(),
+            ));
+        }
+        let cfg = DcSolveConfig {
+            gmin,
+            ..DcSolveConfig::default()
+        };
+        self.refactor_block_at(RealKernel::Scalar, params, 1, 1, dc_x, &cfg)?;
+        let mut out = vec![0.0; self.n];
+        with_worker(|wk| {
+            let sched = self.sched();
+            let lu = wk.vals.as_slice();
+            let inv = wk.inv.as_slice();
+            let r = wk.r.as_mut_slice();
+            r[..self.n].copy_from_slice(rhs);
+            let lambda = wk.x_perm.as_mut_slice();
+            let tmp = wk.src.as_mut_slice();
+            dc_simd::lu_solve_transpose_block(
+                RealKernel::Scalar,
+                &sched,
+                lu,
+                inv,
+                r,
+                lambda,
+                tmp,
+                1,
+            );
+            out.copy_from_slice(&lambda[..self.n]);
+        });
+        Ok(out)
     }
 
     // ------------------------------------------------------------------

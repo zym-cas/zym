@@ -46,6 +46,7 @@ use wasm_bindgen::prelude::*;
 use zym_core::Arena;
 use zym_core::RegionKind;
 
+mod approx;
 mod circuit;
 mod compiled;
 mod context;
@@ -55,6 +56,21 @@ mod error;
 mod expr;
 mod matrix;
 
+pub use approx::{
+    approx_analog_ic, approx_analog_ic_from_plans, approx_analog_ic_from_plans_native,
+    approx_analog_ic_native, approx_osc_leeson, approx_osc_leeson_from_plan,
+    approx_osc_leeson_from_plan_native, approx_osc_leeson_native, approx_power_ssa,
+    approx_power_ssa_from_plan, approx_power_ssa_from_plan_native, approx_power_ssa_native,
+    approx_rf_iip3, approx_rf_iip3_from_plan, approx_rf_iip3_from_plan_native,
+    approx_rf_iip3_native, extract_device_taylor3_at_dc, extract_device_taylor3_at_dc_native,
+    ZymAnalogIcApproxResult, ZymApproxConfig, ZymApproxReport, ZymDroppedTerm,
+    ZymOscLeesonApproxResult, ZymPelgromParams, ZymPowerSsaApproxResult, ZymRfIip3ApproxResult,
+    ZymSensitivityEntry,
+};
+pub use circuit::{
+    ZymAutonomousPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan, ZymNonlinearNetlist,
+    ZymShootingPssPlan, ZymTwoToneHbPlan,
+};
 pub use compiled::{WgslBindings, WgslDescriptor, ZymCompiledProgram, ZymSweepSession};
 pub use context::{ArenaStats, ZymContext};
 #[cfg(feature = "dae")]

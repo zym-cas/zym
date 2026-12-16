@@ -39,6 +39,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 use zym_core::{ExtKind, ExtNode, FunKind, RegionKind, RelOp};
 
+mod approx;
 mod buffer_check;
 mod circuit;
 mod compiled;
@@ -629,6 +630,15 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyHbPnoisePlan>()?;
     m.add_class::<circuit::PyAutonomousPnoisePlan>()?;
     m.add_class::<circuit::PySpiceCircuit>()?;
+    m.add_class::<approx::PyApproxConfig>()?;
+    m.add_class::<approx::PyPelgromParams>()?;
+    m.add_class::<approx::PySensitivityEntry>()?;
+    m.add_class::<approx::PyDroppedTerm>()?;
+    m.add_class::<approx::PyApproxReport>()?;
+    m.add_class::<approx::PyAnalogIcApproxResult>()?;
+    m.add_class::<approx::PyPowerSsaApproxResult>()?;
+    m.add_class::<approx::PyOscLeesonApproxResult>()?;
+    m.add_class::<approx::PyRfIip3ApproxResult>()?;
     m.add_class::<dae::PyParamBinding>()?;
     m.add_class::<dae::PyKernelTemplateDef>()?;
     m.add_class::<dae::PyDaeBuilder>()?;
@@ -686,6 +696,15 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(circuit::sag_simplify, m)?)?;
     m.add_function(wrap_pyfunction!(circuit::asymptotic_dominant, m)?)?;
     m.add_function(wrap_pyfunction!(circuit::conversion_gain, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_analog_ic, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_analog_ic_from_plans, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_power_ssa, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_power_ssa_from_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_osc_leeson, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_osc_leeson_from_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_rf_iip3, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_rf_iip3_from_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::extract_device_taylor3_at_dc, m)?)?;
     m.add("CANCEL_MAX_OPS", zym_rules::CANCEL_MAX_OPS)?;
     m.add("CANCEL_MAX_TERMS", zym_rules::CANCEL_MAX_TERMS)?;
 

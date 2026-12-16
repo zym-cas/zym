@@ -2207,3 +2207,363 @@ class DaeBuilder:
         row: Optional[int] = ...,
     ) -> int: ...
     def compile(self) -> DaeModel: ...
+
+
+class ApproxConfig:
+    """Configuration controlling error budgets, complexity caps, and symbolic style."""
+
+    def __init__(
+        self,
+        *,
+        max_rel_error: float = ...,
+        max_err_db: Optional[float] = ...,
+        sbg_error_fraction: float = ...,
+        max_reduced_nodes: int = ...,
+        max_symbolic_terms: int = ...,
+        max_contributors: int = ...,
+        symbol_level: str = ...,
+        fold_parallel: bool = ...,
+    ) -> None: ...
+    @property
+    def max_rel_error(self) -> float: ...
+    @max_rel_error.setter
+    def max_rel_error(self, value: float) -> None: ...
+    @property
+    def max_err_db(self) -> Optional[float]: ...
+    @max_err_db.setter
+    def max_err_db(self, value: Optional[float]) -> None: ...
+    @property
+    def sbg_error_fraction(self) -> float: ...
+    @sbg_error_fraction.setter
+    def sbg_error_fraction(self, value: float) -> None: ...
+    @property
+    def max_reduced_nodes(self) -> int: ...
+    @max_reduced_nodes.setter
+    def max_reduced_nodes(self, value: int) -> None: ...
+    @property
+    def max_symbolic_terms(self) -> int: ...
+    @max_symbolic_terms.setter
+    def max_symbolic_terms(self, value: int) -> None: ...
+    @property
+    def max_contributors(self) -> int: ...
+    @max_contributors.setter
+    def max_contributors(self, value: int) -> None: ...
+    @property
+    def symbol_level(self) -> str: ...
+    @symbol_level.setter
+    def symbol_level(self, value: str) -> None: ...
+    @property
+    def fold_parallel(self) -> bool: ...
+    @fold_parallel.setter
+    def fold_parallel(self, value: bool) -> None: ...
+
+
+class PelgromParams:
+    """Process Pelgrom mismatch constants (`A_VT` in `V*m`, `A_beta` in `m`)."""
+
+    def __init__(
+        self,
+        a_vt_n: float = ...,
+        a_beta_n: float = ...,
+        a_vt_p: float = ...,
+        a_beta_p: float = ...,
+    ) -> None: ...
+    @property
+    def a_vt_n(self) -> float: ...
+    @a_vt_n.setter
+    def a_vt_n(self, value: float) -> None: ...
+    @property
+    def a_beta_n(self) -> float: ...
+    @a_beta_n.setter
+    def a_beta_n(self, value: float) -> None: ...
+    @property
+    def a_vt_p(self) -> float: ...
+    @a_vt_p.setter
+    def a_vt_p(self, value: float) -> None: ...
+    @property
+    def a_beta_p(self) -> float: ...
+    @a_beta_p.setter
+    def a_beta_p(self, value: float) -> None: ...
+
+
+class SensitivityEntry:
+    @property
+    def name(self) -> str: ...
+    @property
+    def normalized_sensitivity(self) -> float: ...
+    @property
+    def kept(self) -> bool: ...
+
+
+class DroppedTerm:
+    @property
+    def description(self) -> str: ...
+    @property
+    def stage(self) -> str: ...
+    @property
+    def estimated_impact(self) -> float: ...
+
+
+class ApproxReport:
+    """Certified symbolic approximation report for a single circuit metric/formula."""
+
+    @property
+    def formula(self) -> Expr: ...
+    @property
+    def latex(self) -> str: ...
+    def _repr_latex_(self) -> str: ...
+    @property
+    def rel_error(self) -> float: ...
+    @property
+    def err_db(self) -> Optional[float]: ...
+    @property
+    def oracle_value(self) -> float: ...
+    @property
+    def approx_value(self) -> float: ...
+    @property
+    def active_regime(self) -> str: ...
+    @property
+    def regime_margin(self) -> Optional[float]: ...
+    @property
+    def certified(self) -> bool: ...
+    @property
+    def symbol_bindings(self) -> dict[str, float]: ...
+    @property
+    def sensitivity_ranking(self) -> list[SensitivityEntry]: ...
+    @property
+    def dropped_terms(self) -> list[DroppedTerm]: ...
+
+
+class AnalogIcApproxResult:
+    @property
+    def dc_gain(self) -> ApproxReport: ...
+    @property
+    def transfer(self) -> ApproxReport: ...
+    @property
+    def dominant_poles(self) -> list[ApproxReport]: ...
+    @property
+    def dominant_zeros(self) -> list[ApproxReport]: ...
+    @property
+    def inoise_psd(self) -> Optional[ApproxReport]: ...
+    @property
+    def offset_variance(self) -> Optional[ApproxReport]: ...
+
+
+class PowerSsaApproxResult:
+    @property
+    def conversion_ratio(self) -> ApproxReport: ...
+    @property
+    def control_to_output(self) -> Optional[ApproxReport]: ...
+    @property
+    def rhp_zero(self) -> Optional[ApproxReport]: ...
+    @property
+    def inductor_ripple(self) -> ApproxReport: ...
+    @property
+    def output_ripple(self) -> ApproxReport: ...
+
+
+class OscLeesonApproxResult:
+    @property
+    def phase_noise(self) -> ApproxReport: ...
+    @property
+    def f0(self) -> ApproxReport: ...
+    @property
+    def q_loaded(self) -> ApproxReport: ...
+    @property
+    def excess_noise_factor(self) -> ApproxReport: ...
+
+
+class RfIip3ApproxResult:
+    @property
+    def iip3_v(self) -> ApproxReport: ...
+    @property
+    def iip3_dbm(self) -> ApproxReport: ...
+    @property
+    def g1(self) -> float: ...
+    @property
+    def g2(self) -> float: ...
+    @property
+    def g3(self) -> float: ...
+    @property
+    def pass2_feedback_active(self) -> bool: ...
+
+
+def approx_analog_ic(
+    netlist: NonlinearNetlist,
+    out_p: int,
+    out_n: int = ...,
+    *,
+    params: Optional[Any] = ...,
+    input_source: Optional[int] = ...,
+    omegas: Optional[Any] = ...,
+    spot_freq_hz: float = ...,
+    pelgrom: Optional[PelgromParams] = ...,
+    temp_k: float = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> AnalogIcApproxResult: ...
+
+
+def approx_analog_ic_from_plans(
+    netlist: NonlinearNetlist,
+    dc_plan: NonlinearDcPlan,
+    dc_x: Any,
+    out_p: int,
+    out_n: int = ...,
+    *,
+    noise_plan: Optional[NoisePlan] = ...,
+    params: Optional[Any] = ...,
+    input_source: Optional[int] = ...,
+    omegas: Optional[Any] = ...,
+    spot_freq_hz: float = ...,
+    pelgrom: Optional[PelgromParams] = ...,
+    temp_k: float = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> AnalogIcApproxResult: ...
+
+
+def approx_power_ssa(
+    netlist: NonlinearNetlist,
+    period: float,
+    out_p: int,
+    out_n: int = ...,
+    *,
+    steps_per_period: int = ...,
+    min_edge_steps: int = ...,
+    extra_breakpoints: Optional[list[float]] = ...,
+    method: str = ...,
+    rannacher_steps: int = ...,
+    pre_shoot_cycles: int = ...,
+    max_shooting_iters: int = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    step_max_newton_iters: int = ...,
+    step_abs_tol_i: float = ...,
+    gmin: float = ...,
+    dc_warm_start: bool = ...,
+    linear_solver: str = ...,
+    gmres_restart: int = ...,
+    gmres_tol: float = ...,
+    gmres_max_iters: int = ...,
+    mode: str = ...,
+    input_source: Optional[int] = ...,
+    inductor_elem: Optional[int] = ...,
+    duty_cycle: Optional[float] = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> PowerSsaApproxResult: ...
+
+
+def approx_power_ssa_from_plan(
+    netlist: NonlinearNetlist,
+    plan: ShootingPssPlan,
+    traj: Any,
+    out_p: int,
+    out_n: int = ...,
+    *,
+    input_source: Optional[int] = ...,
+    inductor_elem: Optional[int] = ...,
+    duty_cycle: Optional[float] = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> PowerSsaApproxResult: ...
+
+
+def approx_osc_leeson(
+    netlist: NonlinearNetlist,
+    f0_hint: float,
+    harmonics: int,
+    *,
+    tank_p: Optional[int] = ...,
+    tank_n: Optional[int] = ...,
+    offsets_hz: Optional[Any] = ...,
+    params: Optional[Any] = ...,
+    phase_unknown: Optional[int] = ...,
+    t_stop: Optional[float] = ...,
+    n_steps: int = ...,
+    kick_node: Optional[int] = ...,
+    kick_v: float = ...,
+    f0_guess: Optional[float] = ...,
+    x_init: Optional[list[float]] = ...,
+    max_iters: int = ...,
+    abs_tol_i: float = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    min_amplitude: float = ...,
+    temp_k: float = ...,
+    f_floor: float = ...,
+    supply_sources: Optional[list[int]] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> OscLeesonApproxResult: ...
+
+
+def approx_osc_leeson_from_plan(
+    netlist: NonlinearNetlist,
+    plan: AutonomousPnoisePlan,
+    pnoise_res: dict[str, Any],
+    *,
+    tank_p: Optional[int] = ...,
+    tank_n: Optional[int] = ...,
+    offsets_hz: Optional[Any] = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> OscLeesonApproxResult: ...
+
+
+def approx_rf_iip3(
+    netlist: NonlinearNetlist,
+    out_node: int,
+    load_resistance: float,
+    f1: float,
+    f2: float,
+    tone_sources: Any,
+    *,
+    truncation: str = ...,
+    order: int = ...,
+    h1: Optional[int] = ...,
+    h2: Optional[int] = ...,
+    n_samples_1: Optional[int] = ...,
+    n_samples_2: Optional[int] = ...,
+    max_iters: int = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    abs_tol_i: float = ...,
+    max_step_v: float = ...,
+    gmin: float = ...,
+    dc_warm_start: bool = ...,
+    enable_continuation: bool = ...,
+    gmres_restart: int = ...,
+    gmres_tol: float = ...,
+    gmres_max_iters: int = ...,
+    mode: str = ...,
+    out_n: int = ...,
+    input_source: Optional[int] = ...,
+    drive: str = ...,
+    r_ref: float = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> RfIip3ApproxResult: ...
+
+
+def approx_rf_iip3_from_plan(
+    netlist: NonlinearNetlist,
+    plan: TwoToneHbPlan,
+    spectrum: Any,
+    out_node: int,
+    load_resistance: float,
+    *,
+    out_n: int = ...,
+    input_source: Optional[int] = ...,
+    drive: str = ...,
+    r_ref: float = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> RfIip3ApproxResult: ...
+
+
+def extract_device_taylor3_at_dc(
+    netlist: NonlinearNetlist,
+    dev_idx: int,
+    dc_x: Any,
+    params: Optional[Any] = ...,
+    ctrl_port_idx: int = ...,
+) -> tuple[float, float, float, float]: ...

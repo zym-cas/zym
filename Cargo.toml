@@ -138,6 +138,11 @@ name = "c15_shooting_pss"
 path = "benches/c15_shooting_pss.rs"
 harness = false
 
+[[bench]]
+name = "a1_symbolic_approx"
+path = "benches/a1_symbolic_approx.rs"
+harness = false
+
 [workspace.package]
 version = "0.3.0"
 edition = "2021"

@@ -15,6 +15,7 @@ zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
 zym-linalg = { path = "../zym-linalg" }
 zym-rules = { path = "../zym-rules" }
+zym-syntax = { path = "../zym-syntax" }
 zym-jit = { path = "../zym-jit", default-features = false }
 
 [dev-dependencies]

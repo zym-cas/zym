@@ -1,0 +1,1234 @@
+//! Python bindings for Batch A1 Numerical-Guided Textbook Symbolic Approximation Engine.
+
+use std::sync::Arc;
+
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyDict};
+use zym_circuit::approx::{
+    approx_analog_ic as rs_approx_analog_ic,
+    approx_analog_ic_from_plans as rs_approx_analog_ic_from_plans,
+    approx_osc_leeson as rs_approx_osc_leeson,
+    approx_osc_leeson_from_plan as rs_approx_osc_leeson_from_plan,
+    approx_power_ssa as rs_approx_power_ssa,
+    approx_power_ssa_from_plan as rs_approx_power_ssa_from_plan,
+    approx_rf_iip3 as rs_approx_rf_iip3, approx_rf_iip3_from_plan as rs_approx_rf_iip3_from_plan,
+    extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc, AnalogIcApproxResult,
+    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, OscLeesonApproxResult,
+    OscLeesonRequest, PelgromParams, PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention,
+    RfIip3ApproxResult, RfIip3Request, SensitivityEntry, SymbolLevel,
+};
+use zym_circuit::{
+    AutoStartup, AutonomousHbConfig, AutonomousHbSummary, AutonomousPnoiseConfig,
+    AutonomousPnoiseResult, AutonomousPnoiseSummary, NodeId,
+};
+
+use crate::circuit::{
+    input_f64s, map_error, parse_two_tone_sources_net, parse_two_tone_truncation,
+    shooting_pss_config, two_tone_hb_config, PyAutonomousPnoisePlan, PyNoisePlan,
+    PyNonlinearDcPlan, PyNonlinearNetlist, PyShootingPssPlan, PyTwoToneHbPlan,
+};
+use crate::context::CtxState;
+use crate::error::value;
+use crate::expr::PyExpr;
+
+fn parse_symbol_level(s: &str) -> PyResult<SymbolLevel> {
+    match s.to_ascii_lowercase().as_str() {
+        "small_signal" | "small-signal" | "smallsignal" => Ok(SymbolLevel::SmallSignal),
+        "physical" => Ok(SymbolLevel::Physical),
+        _ => Err(value(format!(
+            "symbol_level must be 'small_signal' or 'physical', got {s}"
+        ))),
+    }
+}
+
+fn parse_drive_convention(drive: &str, r_ref: f64) -> PyResult<RfDriveConvention> {
+    match drive.to_ascii_lowercase().as_str() {
+        "direct_voltage" | "direct" | "voltage" => Ok(RfDriveConvention::DirectVoltage { r_ref }),
+        "series_matched" | "matched" | "available" => {
+            Ok(RfDriveConvention::SeriesMatched { r_s: r_ref })
+        }
+        _ => Err(value(format!(
+            "drive must be 'direct_voltage' or 'series_matched', got {drive}"
+        ))),
+    }
+}
+
+/// Configuration controlling error budgets, complexity caps, and symbolic style.
+#[pyclass(name = "ApproxConfig", module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyApproxConfig {
+    pub(crate) inner: ApproxConfig,
+}
+
+#[pymethods]
+impl PyApproxConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        max_rel_error=0.05,
+        max_err_db=Some(0.5),
+        sbg_error_fraction=0.5,
+        max_reduced_nodes=10,
+        max_symbolic_terms=512,
+        max_contributors=6,
+        symbol_level="small_signal",
+        fold_parallel=true,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        max_rel_error: f64,
+        max_err_db: Option<f64>,
+        sbg_error_fraction: f64,
+        max_reduced_nodes: usize,
+        max_symbolic_terms: usize,
+        max_contributors: usize,
+        symbol_level: &str,
+        fold_parallel: bool,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: ApproxConfig {
+                max_rel_error,
+                max_err_db,
+                sbg_error_fraction,
+                max_reduced_nodes,
+                max_symbolic_terms,
+                max_contributors,
+                symbol_level: parse_symbol_level(symbol_level)?,
+                fold_parallel,
+            },
+        })
+    }
+
+    #[getter]
+    fn max_rel_error(&self) -> f64 {
+        self.inner.max_rel_error
+    }
+
+    #[setter]
+    fn set_max_rel_error(&mut self, v: f64) {
+        self.inner.max_rel_error = v;
+    }
+
+    #[getter]
+    fn max_err_db(&self) -> Option<f64> {
+        self.inner.max_err_db
+    }
+
+    #[setter]
+    fn set_max_err_db(&mut self, v: Option<f64>) {
+        self.inner.max_err_db = v;
+    }
+
+    #[getter]
+    fn sbg_error_fraction(&self) -> f64 {
+        self.inner.sbg_error_fraction
+    }
+
+    #[setter]
+    fn set_sbg_error_fraction(&mut self, v: f64) {
+        self.inner.sbg_error_fraction = v;
+    }
+
+    #[getter]
+    fn max_reduced_nodes(&self) -> usize {
+        self.inner.max_reduced_nodes
+    }
+
+    #[setter]
+    fn set_max_reduced_nodes(&mut self, v: usize) {
+        self.inner.max_reduced_nodes = v;
+    }
+
+    #[getter]
+    fn max_symbolic_terms(&self) -> usize {
+        self.inner.max_symbolic_terms
+    }
+
+    #[setter]
+    fn set_max_symbolic_terms(&mut self, v: usize) {
+        self.inner.max_symbolic_terms = v;
+    }
+
+    #[getter]
+    fn max_contributors(&self) -> usize {
+        self.inner.max_contributors
+    }
+
+    #[setter]
+    fn set_max_contributors(&mut self, v: usize) {
+        self.inner.max_contributors = v;
+    }
+
+    #[getter]
+    fn symbol_level(&self) -> &'static str {
+        self.inner.symbol_level.name()
+    }
+
+    #[setter]
+    fn set_symbol_level(&mut self, v: &str) -> PyResult<()> {
+        self.inner.symbol_level = parse_symbol_level(v)?;
+        Ok(())
+    }
+
+    #[getter]
+    fn fold_parallel(&self) -> bool {
+        self.inner.fold_parallel
+    }
+
+    #[setter]
+    fn set_fold_parallel(&mut self, v: bool) {
+        self.inner.fold_parallel = v;
+    }
+}
+
+/// Process Pelgrom mismatch constants (`A_VT` in `V*m`, `A_beta` in `m`).
+#[pyclass(name = "PelgromParams", module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyPelgromParams {
+    pub(crate) inner: PelgromParams,
+}
+
+#[pymethods]
+impl PyPelgromParams {
+    #[new]
+    #[pyo3(signature = (a_vt_n=5.0e-9, a_beta_n=1.0e-8, a_vt_p=5.0e-9, a_beta_p=1.0e-8))]
+    fn new(a_vt_n: f64, a_beta_n: f64, a_vt_p: f64, a_beta_p: f64) -> Self {
+        Self {
+            inner: PelgromParams {
+                a_vt_n,
+                a_beta_n,
+                a_vt_p,
+                a_beta_p,
+            },
+        }
+    }
+
+    #[getter]
+    fn a_vt_n(&self) -> f64 {
+        self.inner.a_vt_n
+    }
+
+    #[setter]
+    fn set_a_vt_n(&mut self, v: f64) {
+        self.inner.a_vt_n = v;
+    }
+
+    #[getter]
+    fn a_beta_n(&self) -> f64 {
+        self.inner.a_beta_n
+    }
+
+    #[setter]
+    fn set_a_beta_n(&mut self, v: f64) {
+        self.inner.a_beta_n = v;
+    }
+
+    #[getter]
+    fn a_vt_p(&self) -> f64 {
+        self.inner.a_vt_p
+    }
+
+    #[setter]
+    fn set_a_vt_p(&mut self, v: f64) {
+        self.inner.a_vt_p = v;
+    }
+
+    #[getter]
+    fn a_beta_p(&self) -> f64 {
+        self.inner.a_beta_p
+    }
+
+    #[setter]
+    fn set_a_beta_p(&mut self, v: f64) {
+        self.inner.a_beta_p = v;
+    }
+}
+
+/// Sensitivity/share ranking entry for one device or circuit element.
+#[pyclass(name = "SensitivityEntry", frozen, module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PySensitivityEntry {
+    inner: SensitivityEntry,
+}
+
+#[pymethods]
+impl PySensitivityEntry {
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    #[getter]
+    fn normalized_sensitivity(&self) -> f64 {
+        self.inner.normalized_sensitivity
+    }
+
+    #[getter]
+    fn kept(&self) -> bool {
+        self.inner.kept
+    }
+}
+
+/// Record of one element, node, or additive monomial pruned during approximation.
+#[pyclass(name = "DroppedTerm", frozen, module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyDroppedTerm {
+    inner: DroppedTerm,
+}
+
+#[pymethods]
+impl PyDroppedTerm {
+    #[getter]
+    fn description(&self) -> &str {
+        &self.inner.description
+    }
+
+    #[getter]
+    fn stage(&self) -> &'static str {
+        self.inner.stage.name()
+    }
+
+    #[getter]
+    fn estimated_impact(&self) -> f64 {
+        self.inner.estimated_impact
+    }
+}
+
+/// Certified symbolic approximation report for a single circuit metric/formula.
+#[pyclass(name = "ApproxReport", frozen, module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyApproxReport {
+    ctx: Arc<CtxState>,
+    raw: ApproxReport,
+}
+
+impl PyApproxReport {
+    fn from_raw(ctx: &Arc<CtxState>, raw: ApproxReport) -> Self {
+        Self {
+            ctx: Arc::clone(ctx),
+            raw,
+        }
+    }
+}
+
+#[pymethods]
+impl PyApproxReport {
+    #[getter]
+    fn formula(&self) -> PyExpr {
+        PyExpr::new(Arc::clone(&self.ctx), self.raw.formula)
+    }
+
+    #[getter]
+    fn latex(&self) -> &str {
+        &self.raw.latex
+    }
+
+    fn _repr_latex_(&self) -> String {
+        format!("$${}$$", self.raw.latex)
+    }
+
+    #[getter]
+    fn rel_error(&self) -> f64 {
+        self.raw.rel_error
+    }
+
+    #[getter]
+    fn err_db(&self) -> Option<f64> {
+        self.raw.err_db
+    }
+
+    #[getter]
+    fn oracle_value(&self) -> f64 {
+        self.raw.oracle_value
+    }
+
+    #[getter]
+    fn approx_value(&self) -> f64 {
+        self.raw.approx_value
+    }
+
+    #[getter]
+    fn active_regime(&self) -> String {
+        self.raw.active_regime.tag()
+    }
+
+    #[getter]
+    fn regime_margin(&self) -> Option<f64> {
+        self.raw.regime_margin
+    }
+
+    #[getter]
+    fn certified(&self) -> bool {
+        self.raw.certified
+    }
+
+    #[getter]
+    fn symbol_bindings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, val) in &self.raw.symbol_bindings {
+            d.set_item(name, *val)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn sensitivity_ranking(&self) -> Vec<PySensitivityEntry> {
+        self.raw
+            .sensitivity_ranking
+            .iter()
+            .cloned()
+            .map(|inner| PySensitivityEntry { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn dropped_terms(&self) -> Vec<PyDroppedTerm> {
+        self.raw
+            .dropped_terms
+            .iter()
+            .cloned()
+            .map(|inner| PyDroppedTerm { inner })
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ApproxReport(certified={}, regime='{}', rel_error={:.3e}, latex={:?})",
+            self.raw.certified,
+            self.raw.active_regime.tag(),
+            self.raw.rel_error,
+            self.raw.latex
+        )
+    }
+}
+
+/// Composite result for Template ① (Analog IC small-signal, poles/zeros, noise, mismatch).
+#[pyclass(
+    name = "AnalogIcApproxResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyAnalogIcApproxResult {
+    ctx: Arc<CtxState>,
+    raw: AnalogIcApproxResult,
+}
+
+#[pymethods]
+impl PyAnalogIcApproxResult {
+    #[getter]
+    fn dc_gain(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.dc_gain.clone())
+    }
+
+    #[getter]
+    fn transfer(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.transfer.clone())
+    }
+
+    #[getter]
+    fn dominant_poles(&self) -> Vec<PyApproxReport> {
+        self.raw
+            .dominant_poles
+            .iter()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+
+    #[getter]
+    fn dominant_zeros(&self) -> Vec<PyApproxReport> {
+        self.raw
+            .dominant_zeros
+            .iter()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+
+    #[getter]
+    fn inoise_psd(&self) -> Option<PyApproxReport> {
+        self.raw
+            .inoise_psd
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn offset_variance(&self) -> Option<PyApproxReport> {
+        self.raw
+            .offset_variance
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+}
+
+/// Composite result for Template ② (Hard-switching power converter SSA, RHP zero & ripple).
+#[pyclass(
+    name = "PowerSsaApproxResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyPowerSsaApproxResult {
+    ctx: Arc<CtxState>,
+    raw: PowerSsaApproxResult,
+}
+
+#[pymethods]
+impl PyPowerSsaApproxResult {
+    #[getter]
+    fn conversion_ratio(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.conversion_ratio.clone())
+    }
+
+    #[getter]
+    fn control_to_output(&self) -> Option<PyApproxReport> {
+        self.raw
+            .control_to_output
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn rhp_zero(&self) -> Option<PyApproxReport> {
+        self.raw
+            .rhp_zero
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn inductor_ripple(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.inductor_ripple.clone())
+    }
+
+    #[getter]
+    fn output_ripple(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.output_ripple.clone())
+    }
+}
+
+/// Composite result for Template ③A (Autonomous oscillator Leeson phase noise).
+#[pyclass(
+    name = "OscLeesonApproxResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyOscLeesonApproxResult {
+    ctx: Arc<CtxState>,
+    raw: OscLeesonApproxResult,
+}
+
+#[pymethods]
+impl PyOscLeesonApproxResult {
+    #[getter]
+    fn phase_noise(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.phase_noise.clone())
+    }
+
+    #[getter]
+    fn f0(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.f0.clone())
+    }
+
+    #[getter]
+    fn q_loaded(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.q_loaded.clone())
+    }
+
+    #[getter]
+    fn excess_noise_factor(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.excess_noise_factor.clone())
+    }
+}
+
+/// Composite result for Template ③B (Two-tone RF 3rd-order weak-nonlinearity IIP3).
+#[pyclass(
+    name = "RfIip3ApproxResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyRfIip3ApproxResult {
+    ctx: Arc<CtxState>,
+    raw: RfIip3ApproxResult,
+}
+
+#[pymethods]
+impl PyRfIip3ApproxResult {
+    #[getter]
+    fn iip3_v(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.iip3_v.clone())
+    }
+
+    #[getter]
+    fn iip3_dbm(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.iip3_dbm.clone())
+    }
+
+    #[getter]
+    fn g1(&self) -> f64 {
+        self.raw.g1
+    }
+
+    #[getter]
+    fn g2(&self) -> f64 {
+        self.raw.g2
+    }
+
+    #[getter]
+    fn g3(&self) -> f64 {
+        self.raw.g3
+    }
+
+    #[getter]
+    fn pass2_feedback_active(&self) -> bool {
+        self.raw.pass2_feedback_active
+    }
+}
+
+fn opt_f64_vec<'a>(obj: Option<&'a Bound<'a, PyAny>>) -> PyResult<Vec<f64>> {
+    match obj {
+        Some(o) if !o.is_none() => Ok(input_f64s(o)?.into_owned()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// One-shot Template ① analog IC small-signal, noise, mismatch & dominant poles/zeros.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    out_p,
+    out_n=0,
+    *,
+    params=None,
+    input_source=None,
+    omegas=None,
+    spot_freq_hz=1.0e3,
+    pelgrom=None,
+    temp_k=300.15,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_analog_ic(
+    netlist: &PyNonlinearNetlist,
+    out_p: u32,
+    out_n: u32,
+    params: Option<&Bound<'_, PyAny>>,
+    input_source: Option<usize>,
+    omegas: Option<&Bound<'_, PyAny>>,
+    spot_freq_hz: f64,
+    pelgrom: Option<PyRef<'_, PyPelgromParams>>,
+    temp_k: f64,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyAnalogIcApproxResult> {
+    let params_vec = opt_f64_vec(params)?;
+    let omegas_vec = opt_f64_vec(omegas)?;
+    let mut req = AnalogIcRequest::new(NodeId(out_p), NodeId(out_n), &params_vec);
+    req.input_source = input_source;
+    req.omegas = &omegas_vec;
+    req.spot_freq_hz = spot_freq_hz;
+    req.pelgrom = pelgrom.map(|p| p.inner);
+    req.temp_k = temp_k;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_analog_ic(&out_arena, &netlist.net, &req).map_err(map_error)?;
+    Ok(PyAnalogIcApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-state Template ① fast path reusing `NonlinearDcPlan`, `dc_x`, and optional `NoisePlan`.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    dc_plan,
+    dc_x,
+    out_p,
+    out_n=0,
+    *,
+    noise_plan=None,
+    params=None,
+    input_source=None,
+    omegas=None,
+    spot_freq_hz=1.0e3,
+    pelgrom=None,
+    temp_k=300.15,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_analog_ic_from_plans(
+    netlist: &PyNonlinearNetlist,
+    dc_plan: &PyNonlinearDcPlan,
+    dc_x: &Bound<'_, PyAny>,
+    out_p: u32,
+    out_n: u32,
+    noise_plan: Option<PyRef<'_, PyNoisePlan>>,
+    params: Option<&Bound<'_, PyAny>>,
+    input_source: Option<usize>,
+    omegas: Option<&Bound<'_, PyAny>>,
+    spot_freq_hz: f64,
+    pelgrom: Option<PyRef<'_, PyPelgromParams>>,
+    temp_k: f64,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyAnalogIcApproxResult> {
+    let dc_x_buf = input_f64s(dc_x)?;
+    let params_vec = opt_f64_vec(params)?;
+    let omegas_vec = opt_f64_vec(omegas)?;
+    let mut req = AnalogIcRequest::new(NodeId(out_p), NodeId(out_n), &params_vec);
+    req.input_source = input_source;
+    req.omegas = &omegas_vec;
+    req.spot_freq_hz = spot_freq_hz;
+    req.pelgrom = pelgrom.map(|p| p.inner);
+    req.temp_k = temp_k;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_analog_ic_from_plans(
+        &out_arena,
+        &netlist.net,
+        &dc_plan.plan,
+        &dc_x_buf,
+        noise_plan.as_deref().map(|p| &p.plan),
+        &req,
+    )
+    .map_err(map_error)?;
+    Ok(PyAnalogIcApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Template ② power converter SSA, RHP zero & ripple approximation.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    period,
+    out_p,
+    out_n=0,
+    *,
+    steps_per_period=128,
+    min_edge_steps=4,
+    extra_breakpoints=None,
+    method="trap",
+    rannacher_steps=2,
+    pre_shoot_cycles=1,
+    max_shooting_iters=30,
+    abs_tol_v=1e-9,
+    rel_tol_v=1e-6,
+    step_max_newton_iters=200,
+    step_abs_tol_i=1e-11,
+    gmin=1e-12,
+    dc_warm_start=true,
+    linear_solver="auto",
+    gmres_restart=30,
+    gmres_tol=1e-9,
+    gmres_max_iters=120,
+    mode="auto",
+    input_source=None,
+    inductor_elem=None,
+    duty_cycle=None,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_power_ssa(
+    netlist: &PyNonlinearNetlist,
+    period: f64,
+    out_p: u32,
+    out_n: u32,
+    steps_per_period: usize,
+    min_edge_steps: usize,
+    extra_breakpoints: Option<Vec<f64>>,
+    method: &str,
+    rannacher_steps: usize,
+    pre_shoot_cycles: usize,
+    max_shooting_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    step_max_newton_iters: usize,
+    step_abs_tol_i: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    linear_solver: &str,
+    gmres_restart: usize,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+    input_source: Option<usize>,
+    inductor_elem: Option<usize>,
+    duty_cycle: Option<f64>,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyPowerSsaApproxResult> {
+    let pss_cfg = shooting_pss_config(
+        period,
+        steps_per_period,
+        min_edge_steps,
+        extra_breakpoints,
+        method,
+        rannacher_steps,
+        pre_shoot_cycles,
+        max_shooting_iters,
+        abs_tol_v,
+        rel_tol_v,
+        step_max_newton_iters,
+        step_abs_tol_i,
+        gmin,
+        dc_warm_start,
+        linear_solver,
+        gmres_restart,
+        gmres_tol,
+        gmres_max_iters,
+        mode,
+    )?;
+    let params_vec = opt_f64_vec(params)?;
+    let mut req = PowerSsaRequest::new(NodeId(out_p), NodeId(out_n), &params_vec);
+    req.input_source = input_source;
+    req.inductor_elem = inductor_elem;
+    req.duty_cycle = duty_cycle;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_power_ssa(&out_arena, &netlist.net, &pss_cfg, &req).map_err(map_error)?;
+    Ok(PyPowerSsaApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-state Template ② fast path reusing `ShootingPssPlan` and converged `traj`.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    plan,
+    traj,
+    out_p,
+    out_n=0,
+    *,
+    input_source=None,
+    inductor_elem=None,
+    duty_cycle=None,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_power_ssa_from_plan(
+    netlist: &PyNonlinearNetlist,
+    plan: &PyShootingPssPlan,
+    traj: &Bound<'_, PyAny>,
+    out_p: u32,
+    out_n: u32,
+    input_source: Option<usize>,
+    inductor_elem: Option<usize>,
+    duty_cycle: Option<f64>,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyPowerSsaApproxResult> {
+    let traj_buf = input_f64s(traj)?;
+    let params_vec = opt_f64_vec(params)?;
+    let mut req = PowerSsaRequest::new(NodeId(out_p), NodeId(out_n), &params_vec);
+    req.input_source = input_source;
+    req.inductor_elem = inductor_elem;
+    req.duty_cycle = duty_cycle;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_power_ssa_from_plan(&out_arena, &netlist.net, &plan.plan, &traj_buf, &req)
+        .map_err(map_error)?;
+    Ok(PyPowerSsaApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Template ③A autonomous oscillator Leeson phase noise approximation.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    f0_hint,
+    harmonics,
+    *,
+    tank_p=None,
+    tank_n=None,
+    offsets_hz=None,
+    params=None,
+    phase_unknown=None,
+    t_stop=None,
+    n_steps=4096,
+    kick_node=None,
+    kick_v=5e-3,
+    f0_guess=None,
+    x_init=None,
+    max_iters=60,
+    abs_tol_i=1e-12,
+    abs_tol_v=1e-11,
+    rel_tol_v=1e-11,
+    min_amplitude=1e-4,
+    temp_k=300.15,
+    f_floor=1e-3,
+    supply_sources=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_osc_leeson(
+    netlist: &PyNonlinearNetlist,
+    f0_hint: f64,
+    harmonics: usize,
+    tank_p: Option<u32>,
+    tank_n: Option<u32>,
+    offsets_hz: Option<&Bound<'_, PyAny>>,
+    params: Option<&Bound<'_, PyAny>>,
+    phase_unknown: Option<u32>,
+    t_stop: Option<f64>,
+    n_steps: usize,
+    kick_node: Option<u32>,
+    kick_v: f64,
+    f0_guess: Option<f64>,
+    x_init: Option<Vec<f64>>,
+    max_iters: usize,
+    abs_tol_i: f64,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    min_amplitude: f64,
+    temp_k: f64,
+    f_floor: f64,
+    supply_sources: Option<Vec<usize>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyOscLeesonApproxResult> {
+    let mut auto_cfg = AutonomousHbConfig::new(f0_hint, harmonics)
+        .with_max_iters(max_iters)
+        .with_min_amplitude(min_amplitude);
+    auto_cfg.phase_unknown = phase_unknown;
+    auto_cfg.abs_tol_i = abs_tol_i;
+    auto_cfg.abs_tol_v = abs_tol_v;
+    auto_cfg.rel_tol_v = rel_tol_v;
+    auto_cfg.startup = match (f0_guess, x_init) {
+        (Some(f0_hz), Some(x_init)) => AutoStartup::Guess { f0_hz, x_init },
+        (None, None) => AutoStartup::TransientFft {
+            t_stop,
+            n_steps,
+            kick_node,
+            kick_v,
+        },
+        _ => {
+            return Err(value(
+                "f0_guess and x_init must both be provided for Guess startup",
+            ))
+        }
+    };
+    let mut pnoise_cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
+        .with_temp_k(temp_k)
+        .with_f_floor(f_floor);
+    if let Some(sups) = supply_sources {
+        pnoise_cfg = pnoise_cfg.with_supply_sources(sups);
+    }
+
+    let offsets_vec = opt_f64_vec(offsets_hz)?;
+    let params_vec = opt_f64_vec(params)?;
+    let mut req = OscLeesonRequest::new(&offsets_vec, &params_vec);
+    req.tank_p = tank_p.map(NodeId);
+    req.tank_n = tank_n.map(NodeId);
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw =
+        rs_approx_osc_leeson(&out_arena, &netlist.net, &pnoise_cfg, &req).map_err(map_error)?;
+    Ok(PyOscLeesonApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+fn extract_auto_pnoise_result(obj: &Bound<'_, PyAny>) -> PyResult<AutonomousPnoiseResult> {
+    let d = obj.cast::<PyDict>().map_err(|_| {
+        value("pnoise_res must be the dict returned by AutonomousPnoisePlan.solve_single")
+    })?;
+    let get_f64 = |k: &str| -> PyResult<f64> {
+        d.get_item(k)?
+            .ok_or_else(|| value(format!("pnoise_res dict missing '{k}'")))?
+            .extract()
+    };
+    let get_vec = |k: &str| -> PyResult<Vec<f64>> {
+        let item = d
+            .get_item(k)?
+            .ok_or_else(|| value(format!("pnoise_res dict missing '{k}'")))?;
+        Ok(input_f64s(&item)?.into_owned())
+    };
+    let summary = AutonomousPnoiseSummary {
+        hb: AutonomousHbSummary {
+            f_osc_hz: get_f64("f_osc_hz")?,
+            omega0: get_f64("omega0")?,
+            phase_unknown: d
+                .get_item("phase_unknown")?
+                .ok_or_else(|| value("pnoise_res missing 'phase_unknown'"))?
+                .extract()?,
+            iterations: d
+                .get_item("iterations")?
+                .ok_or_else(|| value("pnoise_res missing 'iterations'"))?
+                .extract()?,
+            residual_inf: get_f64("residual_inf")?,
+            converged: d
+                .get_item("converged")?
+                .ok_or_else(|| value("pnoise_res missing 'converged'"))?
+                .extract()?,
+        },
+        ppv_norm_c: get_f64("ppv_norm_c")?,
+        f_corner_1f3_hz: get_f64("f_corner_1f3_hz")?,
+        p_dc_w: get_f64("p_dc_w")?,
+        ppv_null_residual: get_f64("ppv_null_residual")?,
+        biortho_error: get_f64("biortho_error")?,
+    };
+    let device_names: Vec<String> = d
+        .get_item("device_names")?
+        .ok_or_else(|| value("pnoise_res missing 'device_names'"))?
+        .extract()?;
+    Ok(AutonomousPnoiseResult {
+        summary,
+        spectrum: get_vec("spectrum")?,
+        offsets_hz: get_vec("offsets_hz")?,
+        pn_linear: get_vec("pn_linear")?,
+        dbc_per_hz: get_vec("dbc_per_hz")?,
+        white_dbc_per_hz: get_vec("white_dbc_per_hz")?,
+        flicker_dbc_per_hz: get_vec("flicker_dbc_per_hz")?,
+        fom_db: get_vec("fom_db")?,
+        device_pn: get_vec("device_pn")?,
+        device_names,
+    })
+}
+
+/// Borrowed-state Template ③A fast path reusing `AutonomousPnoisePlan` and its `solve_single` dict.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    plan,
+    pnoise_res,
+    *,
+    tank_p=None,
+    tank_n=None,
+    offsets_hz=None,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_osc_leeson_from_plan(
+    netlist: &PyNonlinearNetlist,
+    plan: &PyAutonomousPnoisePlan,
+    pnoise_res: &Bound<'_, PyAny>,
+    tank_p: Option<u32>,
+    tank_n: Option<u32>,
+    offsets_hz: Option<&Bound<'_, PyAny>>,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyOscLeesonApproxResult> {
+    let res = extract_auto_pnoise_result(pnoise_res)?;
+    let offsets_vec = opt_f64_vec(offsets_hz)?;
+    let offsets_slice = if offsets_vec.is_empty() {
+        res.offsets_hz.as_slice()
+    } else {
+        offsets_vec.as_slice()
+    };
+    let params_vec = opt_f64_vec(params)?;
+    let mut req = OscLeesonRequest::new(offsets_slice, &params_vec);
+    req.tank_p = tank_p.map(NodeId);
+    req.tank_n = tank_n.map(NodeId);
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_osc_leeson_from_plan(&out_arena, &netlist.net, &plan.plan, &res, &req)
+        .map_err(map_error)?;
+    Ok(PyOscLeesonApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Template ③B RF 3rd-order weak-nonlinearity IIP3 approximation.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    out_node,
+    load_resistance,
+    f1,
+    f2,
+    tone_sources,
+    *,
+    truncation="diamond",
+    order=5,
+    h1=None,
+    h2=None,
+    n_samples_1=None,
+    n_samples_2=None,
+    max_iters=60,
+    abs_tol_v=1e-11,
+    rel_tol_v=1e-9,
+    abs_tol_i=1e-12,
+    max_step_v=2.0,
+    gmin=1e-12,
+    dc_warm_start=true,
+    enable_continuation=true,
+    gmres_restart=40,
+    gmres_tol=1e-9,
+    gmres_max_iters=120,
+    mode="auto",
+    out_n=0,
+    input_source=None,
+    drive="direct_voltage",
+    r_ref=50.0,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_rf_iip3(
+    netlist: &mut PyNonlinearNetlist,
+    out_node: u32,
+    load_resistance: f64,
+    f1: f64,
+    f2: f64,
+    tone_sources: &Bound<'_, PyAny>,
+    truncation: &str,
+    order: usize,
+    h1: Option<usize>,
+    h2: Option<usize>,
+    n_samples_1: Option<usize>,
+    n_samples_2: Option<usize>,
+    max_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    abs_tol_i: f64,
+    max_step_v: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    enable_continuation: bool,
+    gmres_restart: usize,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+    out_n: u32,
+    input_source: Option<usize>,
+    drive: &str,
+    r_ref: f64,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyRfIip3ApproxResult> {
+    let trunc = parse_two_tone_truncation(truncation, order, h1, h2)?;
+    let sources = parse_two_tone_sources_net(&netlist.ctx, &mut netlist.net, tone_sources)?;
+    let hb_cfg = two_tone_hb_config(
+        f1,
+        f2,
+        trunc,
+        sources,
+        n_samples_1,
+        n_samples_2,
+        max_iters,
+        abs_tol_v,
+        rel_tol_v,
+        abs_tol_i,
+        max_step_v,
+        gmin,
+        dc_warm_start,
+        enable_continuation,
+        gmres_restart,
+        gmres_tol,
+        gmres_max_iters,
+        mode,
+    )?;
+    let conv = parse_drive_convention(drive, r_ref)?;
+    let params_vec = opt_f64_vec(params)?;
+    let mut req = RfIip3Request::new(NodeId(out_node), load_resistance, conv, &params_vec);
+    req.out_n = NodeId(out_n);
+    req.input_source = input_source;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_rf_iip3(&out_arena, &netlist.net, &hb_cfg, &req).map_err(map_error)?;
+    Ok(PyRfIip3ApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-state Template ③B fast path reusing `TwoToneHbPlan` and solved `spectrum`.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    plan,
+    spectrum,
+    out_node,
+    load_resistance,
+    *,
+    out_n=0,
+    input_source=None,
+    drive="direct_voltage",
+    r_ref=50.0,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_rf_iip3_from_plan(
+    netlist: &PyNonlinearNetlist,
+    plan: &PyTwoToneHbPlan,
+    spectrum: &Bound<'_, PyAny>,
+    out_node: u32,
+    load_resistance: f64,
+    out_n: u32,
+    input_source: Option<usize>,
+    drive: &str,
+    r_ref: f64,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyRfIip3ApproxResult> {
+    let spec_buf = input_f64s(spectrum)?;
+    let conv = parse_drive_convention(drive, r_ref)?;
+    let params_vec = opt_f64_vec(params)?;
+    let mut req = RfIip3Request::new(NodeId(out_node), load_resistance, conv, &params_vec);
+    req.out_n = NodeId(out_n);
+    req.input_source = input_source;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_rf_iip3_from_plan(&out_arena, &netlist.net, &plan.plan, &spec_buf, &req)
+        .map_err(map_error)?;
+    Ok(PyRfIip3ApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Evaluates zero-alloc 3rd-order Taylor coefficients `[I0, g1, g2, g3]` at DC.
+#[pyfunction]
+#[pyo3(signature = (netlist, dev_idx, dc_x, params=None, ctrl_port_idx=0))]
+pub(crate) fn extract_device_taylor3_at_dc(
+    netlist: &PyNonlinearNetlist,
+    dev_idx: usize,
+    dc_x: &Bound<'_, PyAny>,
+    params: Option<&Bound<'_, PyAny>>,
+    ctrl_port_idx: usize,
+) -> PyResult<(f64, f64, f64, f64)> {
+    let dc_buf = input_f64s(dc_x)?;
+    let params_vec = opt_f64_vec(params)?;
+    let [i0, g1, g2, g3] =
+        rs_extract_device_taylor3_at_dc(&netlist.net, dev_idx, &dc_buf, &params_vec, ctrl_port_idx)
+            .map_err(map_error)?;
+    Ok((i0, g1, g2, g3))
+}

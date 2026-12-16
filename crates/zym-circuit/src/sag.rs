@@ -1224,11 +1224,7 @@ pub fn sag_simplify(
                     s = f64::INFINITY;
                     break;
                 }
-                let w = if term.k == 0 {
-                    1.0
-                } else {
-                    grid[j].powi(term.k as i32)
-                };
+                let w = wpow[term.k * m + j];
                 let contribution = tv * w / p.max(MAG_FLOOR);
                 if contribution > s {
                     s = contribution;

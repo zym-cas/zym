@@ -453,6 +453,14 @@ impl AutonomousPnoisePlan {
         &self.auto
     }
 
+    pub(crate) fn noise_model(&self) -> &CyclostationaryNoiseModel {
+        &self.noise
+    }
+
+    pub(crate) fn config(&self) -> &AutonomousPnoiseConfig {
+        &self.cfg
+    }
+
     fn check_forward_buffers(
         &self,
         params: &[f64],

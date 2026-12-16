@@ -43,7 +43,7 @@ fn value_err(msg: String) -> PyErr {
     pyo3::exceptions::PyValueError::new_err(msg)
 }
 
-fn map_error(e: zym_circuit::CircuitError) -> PyErr {
+pub(crate) fn map_error(e: zym_circuit::CircuitError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
@@ -958,8 +958,8 @@ fn dc_stats(py: Python<'_>, result: &zym_circuit::DcBatchResult) -> PyResult<Py<
 /// A symbolic nonlinear circuit builder.
 #[pyclass(name = "NonlinearNetlist", module = "zym")]
 pub struct PyNonlinearNetlist {
-    ctx: Arc<CtxState>,
-    net: NonlinearNetlist,
+    pub(crate) ctx: Arc<CtxState>,
+    pub(crate) net: NonlinearNetlist,
 }
 
 impl PyNonlinearNetlist {
@@ -2339,7 +2339,7 @@ impl PyNonlinearNetlist {
 /// A compiled nonlinear DC / PVT plan.
 #[pyclass(name = "NonlinearDcPlan", module = "zym")]
 pub struct PyNonlinearDcPlan {
-    plan: NonlinearDcPlan,
+    pub(crate) plan: NonlinearDcPlan,
 }
 
 #[pymethods]
@@ -3342,7 +3342,7 @@ impl PyNonlinearTransientPlan {
 
 /// Borrows a validated read-only `f64` buffer without copying; any other
 /// sequence (list, tuple, range) is read into a temporary.
-fn input_f64s<'a>(obj: &'a Bound<'a, PyAny>) -> PyResult<std::borrow::Cow<'a, [f64]>> {
+pub(crate) fn input_f64s<'a>(obj: &'a Bound<'a, PyAny>) -> PyResult<std::borrow::Cow<'a, [f64]>> {
     if pyo3::buffer::PyUntypedBuffer::get(obj).is_ok() {
         return Ok(std::borrow::Cow::Borrowed(input_f64_flat(obj)?));
     }
@@ -4003,7 +4003,7 @@ impl PyHarmonicBalancePlan {
 }
 
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan + coupled HB→PAC adjoint.
-fn parse_two_tone_truncation(
+pub(crate) fn parse_two_tone_truncation(
     truncation: &str,
     order: usize,
     h1: Option<usize>,
@@ -4068,7 +4068,7 @@ fn net_elem_value(
     }
 }
 
-fn parse_two_tone_sources_net(
+pub(crate) fn parse_two_tone_sources_net(
     ctx: &Arc<CtxState>,
     net: &mut NonlinearNetlist,
     obj: &Bound<'_, PyAny>,
@@ -4097,7 +4097,7 @@ fn parse_two_tone_sources_net(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn two_tone_hb_config(
+pub(crate) fn two_tone_hb_config(
     f1: f64,
     f2: f64,
     truncation: TwoToneTruncation,
@@ -4188,7 +4188,7 @@ fn imd3_dict(py: Python<'_>, report: Imd3Report) -> PyResult<Py<PyAny>> {
 /// and exact $O(1)$ adjoints).
 #[pyclass(name = "TwoToneHbPlan", module = "zym")]
 pub struct PyTwoToneHbPlan {
-    plan: TwoToneHbPlan,
+    pub(crate) plan: TwoToneHbPlan,
 }
 
 #[pymethods]
@@ -4518,7 +4518,7 @@ fn shooting_linear_solver(name: &str) -> PyResult<ShootingLinearSolver> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shooting_pss_config(
+pub(crate) fn shooting_pss_config(
     period: f64,
     steps_per_period: usize,
     min_edge_steps: usize,
@@ -4596,7 +4596,7 @@ fn shooting_power_metrics_dict(py: Python<'_>, m: ShootingPowerMetrics) -> PyRes
 /// with Floquet stability multipliers and exact `O(1)` discrete periodic adjoints.
 #[pyclass(name = "ShootingPssPlan", module = "zym")]
 pub struct PyShootingPssPlan {
-    plan: ShootingPssPlan,
+    pub(crate) plan: ShootingPssPlan,
 }
 
 #[pymethods]
@@ -5495,7 +5495,7 @@ impl PyHbPnoisePlan {
 /// Compiled Autonomous Oscillator PPV Phase-Noise plan + exact O(1) adjoint.
 #[pyclass(name = "AutonomousPnoisePlan", module = "zym")]
 pub struct PyAutonomousPnoisePlan {
-    plan: AutonomousPnoisePlan,
+    pub(crate) plan: AutonomousPnoisePlan,
 }
 
 #[pymethods]
@@ -7194,7 +7194,7 @@ pub fn parse_spice(
 /// A compiled `.noise` analysis with the O(1) coupled DC→noise adjoint.
 #[pyclass(name = "NoisePlan", module = "zym")]
 pub struct PyNoisePlan {
-    plan: NoisePlan,
+    pub(crate) plan: NoisePlan,
 }
 
 #[pymethods]

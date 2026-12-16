@@ -70,6 +70,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approx;
 pub mod compiled;
 pub mod context;
 pub mod error;
@@ -95,8 +96,16 @@ pub use context::{AssumptionGuard, Context, ContextStats, ParametricBranch};
 pub use error::ZymError;
 pub use expr::Expr;
 pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
-/// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
-pub use zym_circuit as circuit;
+/// Direct sparse circuit engine (netlists, three solver tiers, batch primitives)
+/// and numerical-guided symbolic approximation (`circuit::approx`).
+pub mod circuit {
+    pub use zym_circuit::*;
+
+    /// Context-wired numerical-guided textbook symbolic approximation engine.
+    pub mod approx {
+        pub use crate::approx::*;
+    }
+}
 /// Domain-agnostic, templated & differentiable implicit Index-1 DAE engine.
 ///
 /// ```rust
@@ -334,6 +343,7 @@ const _: fn() = || {
 /// The underlying engine crates, for anything the facade does not wrap.
 pub mod raw {
     pub use zym_calculus;
+    pub use zym_circuit;
     pub use zym_core;
     pub use zym_dae;
     pub use zym_factor;

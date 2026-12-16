@@ -1763,6 +1763,7 @@ dependencies = [
  "zym-linalg",
  "zym-poly",
  "zym-rules",
+ "zym-syntax",
 ]
 
 [[package]]

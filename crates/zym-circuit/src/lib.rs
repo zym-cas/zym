@@ -28,6 +28,7 @@ pub mod ac_plan;
 mod ac_simd;
 mod adjoint;
 mod adjoint_kernels;
+pub mod approx;
 pub mod asymptotic;
 pub mod batch;
 mod charge_kernels;

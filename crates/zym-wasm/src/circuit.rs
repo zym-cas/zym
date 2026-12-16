@@ -43,7 +43,7 @@ fn freq_symbol(expr: &ZymExpr) -> Result<SymbolId> {
     expr_symbol(&arena, expr.id).map_err(|_| invalid("freq must be a single symbol"))
 }
 
-fn f64_array(values: &[f64]) -> js_sys::Float64Array {
+pub(crate) fn f64_array(values: &[f64]) -> js_sys::Float64Array {
     js_sys::Float64Array::from(values)
 }
 
@@ -57,7 +57,7 @@ fn complex_pair(result: &[zym_jit::interp::Complex64], py: ()) -> js_sys::Array 
     out
 }
 
-fn read_f64_array(values: &js_sys::Float64Array) -> Vec<f64> {
+pub(crate) fn read_f64_array(values: &js_sys::Float64Array) -> Vec<f64> {
     values.to_vec()
 }
 
@@ -710,8 +710,18 @@ fn dc_mode(name: &str) -> Result<SimdMode> {
 /// A symbolic nonlinear DC netlist builder.
 #[wasm_bindgen]
 pub struct ZymNonlinearNetlist {
-    ctx: Arc<CtxState>,
-    net: NonlinearNetlist,
+    pub(crate) ctx: Arc<CtxState>,
+    pub(crate) net: NonlinearNetlist,
+}
+
+impl ZymNonlinearNetlist {
+    pub fn net_native(&self) -> &NonlinearNetlist {
+        &self.net
+    }
+
+    pub fn net_mut_native(&mut self) -> &mut NonlinearNetlist {
+        &mut self.net
+    }
 }
 
 impl ZymNonlinearNetlist {
@@ -1544,7 +1554,17 @@ impl ZymCoupledDcAcAdjointPlan {
 /// A compiled nonlinear DC / PVT plan.
 #[wasm_bindgen]
 pub struct ZymNonlinearDcPlan {
-    plan: NonlinearDcPlan,
+    pub(crate) plan: NonlinearDcPlan,
+}
+
+impl ZymNonlinearDcPlan {
+    pub fn from_raw_native(plan: NonlinearDcPlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &NonlinearDcPlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]
@@ -3165,7 +3185,7 @@ fn js_set_prop(obj: &js_sys::Object, key: &str, value: &JsValue) -> Result<()> {
 }
 
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan.
-fn wasm_two_tone_truncation(
+pub(crate) fn wasm_two_tone_truncation(
     kind: Option<&str>,
     order: Option<usize>,
     h1: Option<usize>,
@@ -3214,7 +3234,7 @@ fn wasm_tone_elem(
     elem_value(ctx, value, what)
 }
 
-fn parse_wasm_two_tone_sources(
+pub(crate) fn parse_wasm_two_tone_sources(
     ctx: &Arc<CtxState>,
     net: &mut NonlinearNetlist,
     arr: &js_sys::Array,
@@ -3252,7 +3272,7 @@ fn parse_wasm_two_tone_sources(
     Ok(out)
 }
 
-fn wasm_two_tone_hb_config(
+pub(crate) fn wasm_two_tone_hb_config(
     f1: f64,
     f2: f64,
     truncation: TwoToneTruncation,
@@ -3348,7 +3368,17 @@ fn imd3_report_js(report: Imd3Report) -> Result<js_sys::Object> {
 /// and exact `O(1)` adjoints).
 #[wasm_bindgen]
 pub struct ZymTwoToneHbPlan {
-    plan: TwoToneHbPlan,
+    pub(crate) plan: TwoToneHbPlan,
+}
+
+impl ZymTwoToneHbPlan {
+    pub fn from_raw_native(plan: TwoToneHbPlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &TwoToneHbPlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]
@@ -3577,7 +3607,7 @@ fn wasm_shooting_linear_solver(name: &str) -> Result<ShootingLinearSolver> {
     }
 }
 
-fn wasm_shooting_pss_config(
+pub(crate) fn wasm_shooting_pss_config(
     period: f64,
     options: &Option<js_sys::Object>,
 ) -> Result<ShootingPssConfig> {
@@ -3711,7 +3741,17 @@ fn shooting_power_metrics_js(m: ShootingPowerMetrics) -> js_sys::Object {
 /// with Floquet stability multipliers and exact `O(1)` discrete periodic adjoints.
 #[wasm_bindgen]
 pub struct ZymShootingPssPlan {
-    plan: ShootingPssPlan,
+    pub(crate) plan: ShootingPssPlan,
+}
+
+impl ZymShootingPssPlan {
+    pub fn from_raw_native(plan: ShootingPssPlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &ShootingPssPlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]
@@ -4265,7 +4305,17 @@ impl ZymHbPnoisePlan {
 /// Compiled Autonomous Oscillator PPV Phase-Noise plan.
 #[wasm_bindgen]
 pub struct ZymAutonomousPnoisePlan {
-    plan: AutonomousPnoisePlan,
+    pub(crate) plan: AutonomousPnoisePlan,
+}
+
+impl ZymAutonomousPnoisePlan {
+    pub fn from_raw_native(plan: AutonomousPnoisePlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &AutonomousPnoisePlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]
@@ -5175,7 +5225,17 @@ pub fn parse_spice(
 /// A compiled `.noise` analysis with the O(1) coupled DC→noise adjoint.
 #[wasm_bindgen]
 pub struct ZymNoisePlan {
-    plan: NoisePlan,
+    pub(crate) plan: NoisePlan,
+}
+
+impl ZymNoisePlan {
+    pub fn from_raw_native(plan: NoisePlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &NoisePlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]

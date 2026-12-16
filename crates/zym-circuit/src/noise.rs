@@ -573,8 +573,6 @@ impl NoisePlan {
     /// source programme.
     pub fn compile(netlist: &NonlinearNetlist, config: NoiseConfig) -> Result<Self, CircuitError> {
         let dc = NonlinearDcPlan::compile(netlist)?;
-        let template = dc.compile_ac_template(AcPlanConfig::new(config.out_p, config.out_n))?;
-        let plan = template.ac_plan().with_output(config.out_p, config.out_n);
         let input_source = config
             .input_source
             .or_else(|| {
@@ -585,6 +583,10 @@ impl NoisePlan {
                     .position(Element::is_excitation)
             })
             .ok_or_else(|| CircuitError::Shape("noise analysis has no input source".into()))?;
+        let mut ac_cfg = AcPlanConfig::new(config.out_p, config.out_n);
+        ac_cfg.excitation = Some(input_source);
+        let template = dc.compile_ac_template(ac_cfg)?;
+        let plan = template.ac_plan().with_output(config.out_p, config.out_n);
         let mut b_ac = vec![[0.0, 0.0]; dc.unknowns()];
         match netlist.net().element(input_source) {
             Some(Element::Vsrc { branch, .. }) => {
@@ -837,6 +839,14 @@ impl NoisePlan {
     /// The compiled DC plan (for reuse by callers).
     pub fn dc_plan(&self) -> &NonlinearDcPlan {
         &self.dc
+    }
+
+    pub(crate) fn ac_template(&self) -> &NonlinearAcTemplate {
+        &self.template
+    }
+
+    pub(crate) fn ac_plan(&self) -> &SparseAcPlan {
+        &self.plan
     }
 
     /// Large single-corner sweeps: split the frequency range across the
@@ -2025,6 +2035,282 @@ impl NoisePlan {
         )?;
         Ok((onoise, inoise, gain, result))
     }
+
+    /// Evaluates spot noise at `spot_freq_hz` plus per-source output-referred PSD shares
+    /// reusing [`Self::solve_noise_core_into`] with zero extra LU factorizations.
+    pub(crate) fn solve_spot_noise_shares(
+        &self,
+        params: &[f64],
+        spot_freq_hz: f64,
+        cfg: &DcSolveConfig,
+        simd: SimdMode,
+    ) -> Result<SpotNoiseSnapshot, CircuitError> {
+        let mut onoise = [0.0f64; 1];
+        let mut inoise = [0.0f64; 1];
+        let mut gain = [0.0f64; 1];
+        let n_src = self.sources.len();
+        let mut device_psd = vec![0.0f64; n_src];
+        let freqs = [spot_freq_hz];
+        let weights = [1.0f64];
+        self.solve_noise_core_into(
+            params,
+            1,
+            &freqs,
+            &mut onoise,
+            &mut inoise,
+            &mut gain,
+            &mut device_psd,
+            Some(&weights),
+            cfg,
+            simd,
+        )?;
+        Ok(SpotNoiseSnapshot {
+            onoise_psd: onoise[0],
+            inoise_psd: inoise[0],
+            device_psd,
+            sources: self
+                .sources
+                .iter()
+                .map(|s| SourceMeta {
+                    p_unk: s.p_unk,
+                    n_unk: s.n_unk,
+                })
+                .collect(),
+        })
+    }
+
+    /// Zero-re-solve spot noise + source PSD snapshot starting from an already-solved
+    /// DC vector `dc_x` and already-linearized AC element values `lin_values`.
+    pub(crate) fn solve_spot_noise_shares_at(
+        &self,
+        dc_x: &[f64],
+        lin_values: &[f64],
+        params: &[f64],
+        spot_freq_hz: f64,
+    ) -> Result<(SpotNoiseSnapshot, Vec<SourcePsdInfo>), CircuitError> {
+        let n = self.dc.unknowns();
+        if dc_x.len() != n {
+            return Err(CircuitError::Shape(
+                "spot noise dc_x length mismatch".into(),
+            ));
+        }
+        if lin_values.len() < self.template.value_count() {
+            return Err(CircuitError::Shape(
+                "spot noise lin_values length mismatch".into(),
+            ));
+        }
+        if params.len() < self.n_params {
+            return Err(CircuitError::Shape(
+                "spot noise params length mismatch".into(),
+            ));
+        }
+        if !spot_freq_hz.is_finite() || spot_freq_hz <= 0.0 {
+            return Err(CircuitError::Shape("spot frequency must be > 0 Hz".into()));
+        }
+        let n_in = self.inputs.len();
+        let n_src = self.sources.len();
+        let n_out = n_src * 2;
+        NOISE_SCRATCH.with(
+            |cell| -> Result<(SpotNoiseSnapshot, Vec<SourcePsdInfo>), CircuitError> {
+                let scratch = &mut *cell.borrow_mut();
+                if scratch.src_vars.len() < n_in {
+                    scratch.src_vars.resize(n_in, 0.0);
+                }
+                if scratch.src_out.len() < n_out {
+                    scratch.src_out.resize(n_out, 0.0);
+                }
+                if scratch.src_scratch.len() < self.program.scratch_len() {
+                    scratch.src_scratch.resize(self.program.scratch_len(), 0.0);
+                }
+                if scratch.zr.len() < n {
+                    scratch.zr.resize(n, 0.0);
+                }
+                if scratch.zi.len() < n {
+                    scratch.zi.resize(n, 0.0);
+                }
+                for (i, input) in self.inputs.iter().enumerate() {
+                    scratch.src_vars[i] = match *input {
+                        NoiseInput::Node(u) => dc_x[u as usize],
+                        NoiseInput::Param(p) => params[p as usize],
+                    };
+                }
+                self.program
+                    .eval_scalar(
+                        &scratch.src_vars[..n_in],
+                        &mut scratch.src_out[..n_out],
+                        &mut scratch.src_scratch,
+                    )
+                    .map_err(CircuitError::Jit)?;
+
+                let n_vals = self.template.value_count();
+                self.plan
+                    .stamp_into(Some(&lin_values[..n_vals]), None, &mut scratch.ac)
+                    .map_err(|e| CircuitError::Shape(e.to_string()))?;
+                let omega = [std::f64::consts::TAU * spot_freq_hz];
+                self.plan
+                    .noise_tile_from_stamps(
+                        &omega,
+                        &mut scratch.zr,
+                        &mut scratch.zi,
+                        n,
+                        &mut scratch.ac,
+                        SimdMode::Off,
+                    )
+                    .map_err(|e| CircuitError::Shape(e.to_string()))?;
+
+                let mut h = [0.0f64, 0.0f64];
+                for i in 0..n {
+                    let zr = scratch.zr[i];
+                    let zi = scratch.zi[i];
+                    let b = self.b_ac[i];
+                    h[0] += zr * b[0] - zi * b[1];
+                    h[1] += zr * b[1] + zi * b[0];
+                }
+                let gain2 = h[0] * h[0] + h[1] * h[1];
+                let inv_f = 1.0 / spot_freq_hz;
+                let mut onoise_psd = 0.0f64;
+                let mut device_psd = Vec::with_capacity(n_src);
+                let mut psd_infos = Vec::with_capacity(n_src);
+                let mut metas = Vec::with_capacity(n_src);
+                for (s, src) in self.sources.iter().enumerate() {
+                    let zr_p = src.p_unk.map_or(0.0, |u| scratch.zr[u as usize]);
+                    let zi_p = src.p_unk.map_or(0.0, |u| scratch.zi[u as usize]);
+                    let zr_n = src.n_unk.map_or(0.0, |u| scratch.zr[u as usize]);
+                    let zi_n = src.n_unk.map_or(0.0, |u| scratch.zi[u as usize]);
+                    let dr = zr_p - zr_n;
+                    let di = zi_p - zi_n;
+                    let weight = dr * dr + di * di;
+                    let white = scratch.src_out[s * 2];
+                    let flicker = scratch.src_out[s * 2 + 1];
+                    let fterm = if flicker == 0.0 {
+                        0.0
+                    } else if src.ef == 1.0 {
+                        flicker * inv_f
+                    } else {
+                        flicker * spot_freq_hz.powf(-src.ef)
+                    };
+                    let dev_on = weight * (white + fterm);
+                    onoise_psd += dev_on;
+                    device_psd.push(dev_on);
+                    metas.push(SourceMeta {
+                        p_unk: src.p_unk,
+                        n_unk: src.n_unk,
+                    });
+                    psd_infos.push(SourcePsdInfo {
+                        name: src.name.clone(),
+                        p_unk: src.p_unk,
+                        n_unk: src.n_unk,
+                        device: src.device,
+                        white_psd: white,
+                        flicker_coeff: flicker,
+                        ef: src.ef,
+                        flicker_zero: src.flicker_zero,
+                    });
+                }
+                let inoise_psd = if gain2 > 0.0 { onoise_psd / gain2 } else { 0.0 };
+                Ok((
+                    SpotNoiseSnapshot {
+                        onoise_psd,
+                        inoise_psd,
+                        device_psd,
+                        sources: metas,
+                    },
+                    psd_infos,
+                ))
+            },
+        )
+    }
+
+    /// Evaluates every noise source's `(white_psd, flicker_coeff)` at a known DC
+    /// operating point `dc_x` and `params` without re-solving DC.
+    pub(crate) fn eval_source_psds_at(
+        &self,
+        dc_x: &[f64],
+        params: &[f64],
+    ) -> Result<Vec<SourcePsdInfo>, CircuitError> {
+        let n = self.dc.unknowns();
+        if dc_x.len() != n {
+            return Err(CircuitError::Shape(
+                "noise source PSD dc_x length mismatch".into(),
+            ));
+        }
+        if params.len() < self.n_params {
+            return Err(CircuitError::Shape(
+                "noise source PSD params length mismatch".into(),
+            ));
+        }
+        let n_in = self.inputs.len();
+        let n_src = self.sources.len();
+        let n_out = n_src * 2;
+        NOISE_SCRATCH.with(|cell| -> Result<Vec<SourcePsdInfo>, CircuitError> {
+            let scratch = &mut *cell.borrow_mut();
+            if scratch.src_vars.len() < n_in {
+                scratch.src_vars.resize(n_in, 0.0);
+            }
+            if scratch.src_out.len() < n_out {
+                scratch.src_out.resize(n_out, 0.0);
+            }
+            if scratch.src_scratch.len() < self.program.scratch_len() {
+                scratch.src_scratch.resize(self.program.scratch_len(), 0.0);
+            }
+            for (i, input) in self.inputs.iter().enumerate() {
+                scratch.src_vars[i] = match *input {
+                    NoiseInput::Node(u) => dc_x[u as usize],
+                    NoiseInput::Param(p) => params[p as usize],
+                };
+            }
+            self.program
+                .eval_scalar(
+                    &scratch.src_vars[..n_in],
+                    &mut scratch.src_out[..n_out],
+                    &mut scratch.src_scratch,
+                )
+                .map_err(CircuitError::Jit)?;
+            let mut out = Vec::with_capacity(n_src);
+            for (s, src) in self.sources.iter().enumerate() {
+                out.push(SourcePsdInfo {
+                    name: src.name.clone(),
+                    p_unk: src.p_unk,
+                    n_unk: src.n_unk,
+                    device: src.device,
+                    white_psd: scratch.src_out[s * 2],
+                    flicker_coeff: scratch.src_out[s * 2 + 1],
+                    ef: src.ef,
+                    flicker_zero: src.flicker_zero,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Lightweight per-source metadata exported for symbolic approximation screening.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceMeta {
+    pub p_unk: Option<u32>,
+    pub n_unk: Option<u32>,
+}
+
+/// Spot-frequency noise snapshot with per-source output PSD contributions.
+#[derive(Clone, Debug)]
+pub(crate) struct SpotNoiseSnapshot {
+    pub onoise_psd: f64,
+    pub inoise_psd: f64,
+    pub device_psd: Vec<f64>,
+    pub sources: Vec<SourceMeta>,
+}
+
+/// Evaluated per-source white and flicker PSD coefficients at `(dc_x, params)`.
+#[derive(Clone, Debug)]
+pub(crate) struct SourcePsdInfo {
+    pub name: String,
+    pub p_unk: Option<u32>,
+    pub n_unk: Option<u32>,
+    pub device: Option<usize>,
+    pub white_psd: f64,
+    pub flicker_coeff: f64,
+    pub ef: f64,
+    pub flicker_zero: bool,
 }
 
 fn compile_sources(
