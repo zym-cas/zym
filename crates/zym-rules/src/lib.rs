@@ -42,7 +42,10 @@ pub use circuit::{
     expand_parallel, expand_parallel_cancel, fold_parallel, fold_parallel_with_config,
     parallel_equivalent, symbol_occurrences, ParallelConfig,
 };
-pub use complex::{arg_expr, as_real_imag, conjugate_expr, im_expr, re_expr};
+pub use complex::{
+    arg_expr, as_real_imag, as_real_imag_with, conjugate_expr, conjugate_expr_with, im_expr,
+    im_expr_with, re_expr, re_expr_with,
+};
 pub use cost::{best_cost, best_measure, CostKey, Measure, MeasureMode};
 pub use diff::{depends_on, diff, diff_in_region, free_symbols, jacobian, subs};
 pub use discr_net::{DiscriminationNet, Head, NodeKinds, RuleGate};
@@ -58,7 +61,7 @@ pub use fingerprint::{
     definitely_different, is_definitely_nonzero, probably_equal, probably_zero, sample_points, K,
     REL_TOL,
 };
-pub use refine::{refine, refine_in_region};
+pub use refine::{refine, refine_in_region, refine_in_region_with, refine_with};
 pub use rules_table::{
     apply_table_rule, provably_nonneg_expr, provably_unit_expr, validate_all, validate_rule, Guard,
     Pat, RuleViolation, TableRule, MAX_RULE_WILDS, MAX_TABLE_ARITY, RULES,

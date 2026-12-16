@@ -165,6 +165,16 @@ impl ZymMatrix {
             pivots,
         )
     }
+
+    fn ensure_same_ctx(&self, other: &ZymMatrix) -> Result<()> {
+        if Arc::ptr_eq(&self.ctx, &other.ctx) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "cannot combine matrices from different ZymContext instances",
+            ))
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -353,6 +363,246 @@ impl ZymMatrix {
         Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
     }
 
+    /// Exact matrix rank (pivot count of RREF).
+    pub fn rank(&self) -> Result<usize> {
+        let arena = self.ctx.read()?;
+        let (_, pivots) = zym_linalg::sym_rref(&arena, &self.m);
+        Ok(pivots.len())
+    }
+
+    /// Nullspace basis as an array of `cols x 1` column `ZymMatrix` vectors.
+    pub fn nullspace(&self) -> Result<Vec<ZymMatrix>> {
+        let arena = self.ctx.read()?;
+        let vectors = zym_linalg::nullspace(&arena, &self.m);
+        Ok(vectors
+            .into_iter()
+            .map(|entries| {
+                ZymMatrix::from_matrix(
+                    Arc::clone(&self.ctx),
+                    SymMatrix::new(entries.len(), 1, entries),
+                )
+            })
+            .collect())
+    }
+
+    /// Matrix transpose.
+    pub fn transpose(&self) -> Result<ZymMatrix> {
+        let mut entries = Vec::with_capacity(self.m.entries.len());
+        for c in 0..self.m.cols {
+            for r in 0..self.m.rows {
+                entries.push(self.m.get(r, c));
+            }
+        }
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.cols, self.m.rows, entries),
+        ))
+    }
+
+    /// Element-wise `self + other`.
+    pub fn add(&self, other: &ZymMatrix) -> Result<ZymMatrix> {
+        self.ensure_same_ctx(other)?;
+        if self.m.rows != other.m.rows || self.m.cols != other.m.cols {
+            return Err(invalid(format!(
+                "add() shape mismatch: ({}, {}) vs ({}, {})",
+                self.m.rows, self.m.cols, other.m.rows, other.m.cols
+            )));
+        }
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .zip(other.m.entries.iter())
+            .map(|(&a, &b)| arena.add(RegionKind::Base, &[a, b]))
+            .collect();
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Element-wise `self - other`.
+    pub fn sub(&self, other: &ZymMatrix) -> Result<ZymMatrix> {
+        self.ensure_same_ctx(other)?;
+        if self.m.rows != other.m.rows || self.m.cols != other.m.cols {
+            return Err(invalid(format!(
+                "sub() shape mismatch: ({}, {}) vs ({}, {})",
+                self.m.rows, self.m.cols, other.m.rows, other.m.cols
+            )));
+        }
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .zip(other.m.entries.iter())
+            .map(|(&a, &b)| arena.sub(RegionKind::Base, a, b))
+            .collect();
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Matrix product `self * other`.
+    pub fn mul(&self, other: &ZymMatrix) -> Result<ZymMatrix> {
+        self.ensure_same_ctx(other)?;
+        if self.m.cols != other.m.rows {
+            return Err(invalid(format!(
+                "mul() inner dimension mismatch: ({}, {}) * ({}, {})",
+                self.m.rows, self.m.cols, other.m.rows, other.m.cols
+            )));
+        }
+        let arena = self.ctx.read()?;
+        let mut entries = Vec::with_capacity(self.m.rows * other.m.cols);
+        for r in 0..self.m.rows {
+            for c in 0..other.m.cols {
+                let mut terms = Vec::with_capacity(self.m.cols);
+                for k in 0..self.m.cols {
+                    terms.push(arena.mul(RegionKind::Base, &[self.m.get(r, k), other.m.get(k, c)]));
+                }
+                entries.push(arena.add(RegionKind::Base, &terms));
+            }
+        }
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, other.m.cols, entries),
+        ))
+    }
+
+    /// Element-wise scalar multiplication `self * scalar`.
+    pub fn scale(&self, scalar: &ZymExpr) -> Result<ZymMatrix> {
+        if !Arc::ptr_eq(&self.ctx, &scalar.ctx) {
+            return Err(invalid(
+                "cannot combine expressions from different ZymContext instances",
+            ));
+        }
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .map(|&e| arena.mul(RegionKind::Base, &[e, scalar.id]))
+            .collect();
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Element-wise `-self`.
+    pub fn neg(&self) -> Result<ZymMatrix> {
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .map(|&e| arena.neg(RegionKind::Base, e))
+            .collect();
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Applies `zym_rules::simplify` to every entry.
+    pub fn simplify(&self) -> Result<ZymMatrix> {
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .map(|&e| zym_rules::simplify(&arena, e))
+            .collect();
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Sum of diagonal entries (square matrices).
+    pub fn trace(&self) -> Result<ZymExpr> {
+        if !self.m.is_square() {
+            return Err(invalid("trace() requires a square matrix"));
+        }
+        let arena = self.ctx.read()?;
+        let diag: Vec<ExprId> = (0..self.m.rows).map(|i| self.m.get(i, i)).collect();
+        let id = arena.add(RegionKind::Base, &diag);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Horizontal concatenation `[self | other]`.
+    #[wasm_bindgen(js_name = rowJoin)]
+    pub fn row_join(&self, other: &ZymMatrix) -> Result<ZymMatrix> {
+        self.ensure_same_ctx(other)?;
+        if self.m.rows != other.m.rows {
+            return Err(invalid(format!(
+                "rowJoin() needs equal row counts, got {} and {}",
+                self.m.rows, other.m.rows
+            )));
+        }
+        let cols = self.m.cols + other.m.cols;
+        let mut entries = Vec::with_capacity(self.m.rows * cols);
+        for r in 0..self.m.rows {
+            for c in 0..self.m.cols {
+                entries.push(self.m.get(r, c));
+            }
+            for c in 0..other.m.cols {
+                entries.push(other.m.get(r, c));
+            }
+        }
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, cols, entries),
+        ))
+    }
+
+    /// Vertical concatenation `[self; other]`.
+    #[wasm_bindgen(js_name = colJoin)]
+    pub fn col_join(&self, other: &ZymMatrix) -> Result<ZymMatrix> {
+        self.ensure_same_ctx(other)?;
+        if self.m.cols != other.m.cols {
+            return Err(invalid(format!(
+                "colJoin() needs equal column counts, got {} and {}",
+                self.m.cols, other.m.cols
+            )));
+        }
+        let rows = self.m.rows + other.m.rows;
+        let mut entries = self.m.entries.clone();
+        entries.extend_from_slice(&other.m.entries);
+        Ok(ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(rows, self.m.cols, entries),
+        ))
+    }
+
+    /// `true` when every entry is canonical zero.
+    #[wasm_bindgen(getter, js_name = isZeroMatrix)]
+    pub fn is_zero_matrix(&self) -> bool {
+        self.m.entries.iter().all(|&e| e == ExprId::ZERO)
+    }
+
+    /// Sorted free symbol expressions occurring across all entries.
+    #[wasm_bindgen(js_name = freeSymbols)]
+    pub fn free_symbols(&self) -> Result<Vec<ZymExpr>> {
+        let arena = self.ctx.read()?;
+        let mut syms = zym_rules::collect_symbols(&arena, &self.m.entries);
+        syms.sort_by(|&a, &b| arena.symbols.name(a).cmp(arena.symbols.name(b)));
+        Ok(syms
+            .into_iter()
+            .map(|s| ZymExpr::new(Arc::clone(&self.ctx), arena.intern_sym(RegionKind::Base, s)))
+            .collect())
+    }
+
+    /// Structural matrix equality (same context, shape, and hash-consed entries).
+    pub fn equals(&self, other: &ZymMatrix) -> Result<bool> {
+        self.ensure_same_ctx(other)?;
+        Ok(self.m.rows == other.m.rows
+            && self.m.cols == other.m.cols
+            && self.m.entries == other.m.entries)
+    }
+
     /// LaTeX `\left[\begin{matrix} ... \end{matrix}\right]` form.
     #[wasm_bindgen(js_name = toLatex)]
     pub fn to_latex(&self) -> Result<String> {
@@ -375,7 +625,7 @@ impl ZymMatrix {
 }
 
 /// Converts an exact integer to a JavaScript `BigInt`.
-fn integer_to_bigint(v: &Integer) -> Result<js_sys::BigInt> {
+pub(crate) fn integer_to_bigint(v: &Integer) -> Result<js_sys::BigInt> {
     js_sys::BigInt::new(&JsValue::from_str(&v.to_string()))
         .map_err(|_| crate::error::err("engine error: cannot build BigInt"))
 }

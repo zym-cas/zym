@@ -1414,7 +1414,7 @@ impl Arena {
     /// The subtree is traversed once with an explicit post-order stack; every
     /// node computes a pair of known-true/known-false predicate masks.
     pub fn ask(&self, expr: ExprId, pred: Predicate) -> Tri {
-        let facts = self.facts_of(expr);
+        let facts = self.facts_of_with(expr, None);
         if facts.is_true(pred) {
             Tri::True
         } else if facts.is_false(pred) {
@@ -1424,8 +1424,32 @@ impl Arena {
         }
     }
 
-    /// Full fact cache for a subtree (internal; used by `refine` and tests).
-    pub(crate) fn facts_of(&self, expr: ExprId) -> Facts {
+    /// Conservative three-valued query with per-symbol assumption overrides.
+    ///
+    /// Overrides are merged with any assumptions already recorded on the
+    /// symbol (falling back to the override alone if contradictory).
+    pub fn ask_with(
+        &self,
+        expr: ExprId,
+        pred: Predicate,
+        overrides: &HashMap<SymbolId, Assumptions>,
+    ) -> Tri {
+        let facts = self.facts_of_with(expr, Some(overrides));
+        if facts.is_true(pred) {
+            Tri::True
+        } else if facts.is_false(pred) {
+            Tri::False
+        } else {
+            Tri::Unknown
+        }
+    }
+
+    /// Full fact cache for a subtree.
+    fn facts_of_with(
+        &self,
+        expr: ExprId,
+        overrides: Option<&HashMap<SymbolId, Assumptions>>,
+    ) -> Facts {
         let mut memo: HashMap<ExprId, Facts> = HashMap::new();
         let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
         while let Some(&(id, next)) = stack.last() {
@@ -1439,13 +1463,18 @@ impl Arena {
                 continue;
             }
             stack.pop();
-            let facts = self.compute_facts(id, &memo);
+            let facts = self.compute_facts(id, &memo, overrides);
             memo.insert(id, facts);
         }
         memo.get(&expr).copied().unwrap_or_default()
     }
 
-    fn compute_facts(&self, id: ExprId, memo: &HashMap<ExprId, Facts>) -> Facts {
+    fn compute_facts(
+        &self,
+        id: ExprId,
+        memo: &HashMap<ExprId, Facts>,
+        overrides: Option<&HashMap<SymbolId, Assumptions>>,
+    ) -> Facts {
         let node = self.node(id);
         match node.op() {
             Op::Zero => facts_zero(),
@@ -1457,7 +1486,15 @@ impl Arena {
                 let c = self.coeff_of(id).expect("rational leaf");
                 facts_rat(self, c)
             }
-            Op::Sym => Facts::from_assumptions(self.symbols.assumptions(SymbolId(node.payload))),
+            Op::Sym => {
+                let sym = SymbolId(node.payload);
+                let base = self.symbols.assumptions(sym);
+                let eff = match overrides.and_then(|m| m.get(&sym)) {
+                    Some(&extra) => Assumptions(base.0 | extra.0).closed().unwrap_or(extra),
+                    None => base,
+                };
+                Facts::from_assumptions(eff)
+            }
             Op::Add => {
                 let facts: Vec<Facts> = self
                     .children_of(id)

@@ -325,6 +325,44 @@ impl ZymNetlist {
         Ok(obj.into())
     }
 
+    /// Exact semi-symbolic `(numer, denom, report)` transfer function with `BigInt[]` coefficients.
+    #[wasm_bindgen(js_name = solveSemiSymbolic)]
+    pub fn solve_semi_symbolic(&self, out_p: u32, out_n: u32) -> Result<JsValue> {
+        let transfer = {
+            let arena = self.ctx.read()?;
+            zym_circuit::solve_semi_symbolic(&arena, &self.net, NodeId(out_p), NodeId(out_n))
+                .map_err(|e| invalid(e.to_string()))?
+        };
+        let numer = js_sys::Array::new();
+        for v in &transfer.numer {
+            numer.push(&crate::matrix::integer_to_bigint(v)?.into());
+        }
+        let denom = js_sys::Array::new();
+        for v in &transfer.denom {
+            denom.push(&crate::matrix::integer_to_bigint(v)?.into());
+        }
+        let report = js_sys::Object::new();
+        let set_num = |k: &str, v: f64| {
+            js_sys::Reflect::set(&report, &JsValue::from_str(k), &JsValue::from_f64(v))
+                .map_err(|_| invalid("cannot build solveSemiSymbolic report"))
+        };
+        set_num("primesUsed", transfer.report.primes_used as f64)?;
+        set_num("fftLen", transfer.report.fft_len as f64)?;
+        set_num("planSlots", transfer.report.plan_slots as f64)?;
+        set_num("fillMarkowitz", transfer.report.fill_markowitz as f64)?;
+        set_num("primesRetried", transfer.report.primes_retried as f64)?;
+        set_num("frequencyShift", transfer.report.frequency_shift as f64)?;
+
+        let out = js_sys::Object::new();
+        js_sys::Reflect::set(&out, &JsValue::from_str("numer"), &numer)
+            .map_err(|_| invalid("cannot build solveSemiSymbolic result"))?;
+        js_sys::Reflect::set(&out, &JsValue::from_str("denom"), &denom)
+            .map_err(|_| invalid("cannot build solveSemiSymbolic result"))?;
+        js_sys::Reflect::set(&out, &JsValue::from_str("report"), &report)
+            .map_err(|_| invalid("cannot build solveSemiSymbolic result"))?;
+        Ok(out.into())
+    }
+
     /// Compiles the sparse complex AC topology plan.
     #[wasm_bindgen(js_name = compileAcPlan)]
     pub fn compile_ac_plan(
@@ -374,6 +412,16 @@ impl ZymSparseAcPlan {
     #[wasm_bindgen(getter, js_name = valueCount)]
     pub fn value_count(&self) -> usize {
         self.plan.value_count()
+    }
+
+    /// Evaluates one complex frequency `s = j * omega`, returning `[re, im]`.
+    #[wasm_bindgen(js_name = solveOmega)]
+    pub fn solve_omega(&self, omega: f64) -> Result<Vec<f64>> {
+        let value = self
+            .plan
+            .solve_omega(omega)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(vec![value[0], value[1]])
     }
 
     /// `sweep(omegas)` → `[re: Float64Array, im: Float64Array]`.

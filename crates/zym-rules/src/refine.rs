@@ -7,20 +7,52 @@
 
 use std::collections::HashMap;
 
-use zym_core::{Arena, ExprId, FunKind, Op, Predicate, RegionKind, ScratchScope};
+use zym_core::{
+    Arena, Assumptions, ExprId, FunKind, Op, Predicate, RegionKind, ScratchScope, SymbolId,
+};
 
 use crate::engine::{expr_rational, rebuild_node};
 
 /// Applies assumption-aware refinements to `expr`.
 pub fn refine(arena: &Arena, expr: ExprId) -> ExprId {
     let _scratch = ScratchScope::enter(arena);
-    let out = refine_in_region(arena, RegionKind::Scratch, expr);
+    let out = refine_in_region_impl(arena, RegionKind::Scratch, expr, None);
+    arena.promote_to_base(out)
+}
+
+/// Applies assumption-aware refinements to `expr` with per-symbol overrides.
+pub fn refine_with(
+    arena: &Arena,
+    expr: ExprId,
+    overrides: &HashMap<SymbolId, Assumptions>,
+) -> ExprId {
+    let _scratch = ScratchScope::enter(arena);
+    let out = refine_in_region_impl(arena, RegionKind::Scratch, expr, Some(overrides));
     arena.promote_to_base(out)
 }
 
 /// Applies refinement in an explicit region (used by tests to inspect
 /// scratch-region reclamation).
 pub fn refine_in_region(arena: &Arena, region: RegionKind, expr: ExprId) -> ExprId {
+    refine_in_region_impl(arena, region, expr, None)
+}
+
+/// Applies refinement in an explicit region with per-symbol overrides.
+pub fn refine_in_region_with(
+    arena: &Arena,
+    region: RegionKind,
+    expr: ExprId,
+    overrides: &HashMap<SymbolId, Assumptions>,
+) -> ExprId {
+    refine_in_region_impl(arena, region, expr, Some(overrides))
+}
+
+fn refine_in_region_impl(
+    arena: &Arena,
+    region: RegionKind,
+    expr: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
     let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
     while let Some(&(id, next)) = stack.last() {
@@ -52,25 +84,44 @@ pub fn refine_in_region(arena: &Arena, region: RegionKind, expr: ExprId) -> Expr
         } else {
             id
         };
-        let out = refine_node(arena, region, rebuilt);
+        let out = refine_node(arena, region, rebuilt, overrides);
         memo.insert(id, out);
     }
     memo.get(&expr).copied().unwrap_or(expr)
 }
 
-fn is_true(arena: &Arena, id: ExprId, pred: Predicate) -> bool {
-    arena.ask(id, pred).is_true()
+fn is_true(
+    arena: &Arena,
+    id: ExprId,
+    pred: Predicate,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> bool {
+    let tri = match overrides {
+        Some(ov) => arena.ask_with(id, pred, ov),
+        None => arena.ask(id, pred),
+    };
+    tri.is_true()
 }
 
-fn refine_node(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+fn refine_node(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     match arena.op(id) {
-        Op::Fun => refine_fun(arena, region, id),
-        Op::Pow => refine_pow(arena, region, id),
+        Op::Fun => refine_fun(arena, region, id, overrides),
+        Op::Pow => refine_pow(arena, region, id, overrides),
         _ => id,
     }
 }
 
-fn refine_fun(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+fn refine_fun(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     let Some(kind) = arena.fun_kind(id) else {
         return id;
     };
@@ -90,22 +141,22 @@ fn refine_fun(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
                 return id;
             }
             let base = pc[0];
-            if is_true(arena, base, Predicate::NonNegative) {
+            if is_true(arena, base, Predicate::NonNegative, overrides) {
                 return base;
             }
-            if is_true(arena, base, Predicate::NonPositive) {
+            if is_true(arena, base, Predicate::NonPositive, overrides) {
                 return arena.neg(region, base);
             }
-            if is_true(arena, base, Predicate::Real) {
+            if is_true(arena, base, Predicate::Real, overrides) {
                 return arena.intern_fun(region, FunKind::Abs, &[base]);
             }
             id
         }
         FunKind::Abs => {
-            if is_true(arena, arg, Predicate::NonNegative) {
+            if is_true(arena, arg, Predicate::NonNegative, overrides) {
                 return arg;
             }
-            if is_true(arena, arg, Predicate::NonPositive) {
+            if is_true(arena, arg, Predicate::NonPositive, overrides) {
                 return arena.neg(region, arg);
             }
             id
@@ -114,7 +165,7 @@ fn refine_fun(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
             // log(exp(x)) -> x for real x (principal branch).
             if arena.fun_kind(arg) == Some(FunKind::Exp) {
                 let inner = arena.children_of(arg)[0];
-                if is_true(arena, inner, Predicate::Real) {
+                if is_true(arena, inner, Predicate::Real, overrides) {
                     return inner;
                 }
             }
@@ -124,7 +175,7 @@ fn refine_fun(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
             // exp(log(x)) -> x for every nonzero complex x.
             if arena.fun_kind(arg) == Some(FunKind::Log) {
                 let inner = arena.children_of(arg)[0];
-                if is_true(arena, inner, Predicate::NonZero) {
+                if is_true(arena, inner, Predicate::NonZero, overrides) {
                     return inner;
                 }
             }
@@ -134,7 +185,12 @@ fn refine_fun(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
     }
 }
 
-fn refine_pow(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+fn refine_pow(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     let children = arena.children_of(id);
     if children.len() != 2 {
         return id;
@@ -148,12 +204,12 @@ fn refine_pow(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
         return id;
     }
     let (x, a) = (inner[0], inner[1]);
-    let positive = is_true(arena, x, Predicate::Positive);
-    let real_exponents =
-        is_true(arena, a, Predicate::Real) && is_true(arena, outer, Predicate::Real);
-    let outer_integer = is_true(arena, outer, Predicate::Integer);
-    let nonzero = is_true(arena, x, Predicate::NonZero);
-    let outer_positive = is_true(arena, outer, Predicate::Positive);
+    let positive = is_true(arena, x, Predicate::Positive, overrides);
+    let real_exponents = is_true(arena, a, Predicate::Real, overrides)
+        && is_true(arena, outer, Predicate::Real, overrides);
+    let outer_integer = is_true(arena, outer, Predicate::Integer, overrides);
+    let nonzero = is_true(arena, x, Predicate::NonZero, overrides);
+    let outer_positive = is_true(arena, outer, Predicate::Positive, overrides);
     let sound =
         (positive && real_exponents) || (outer_integer && (nonzero || positive || outer_positive));
     if !sound {

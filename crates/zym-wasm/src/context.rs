@@ -11,13 +11,17 @@
 //! binding) so the same code is native-testable and the lock cost is a single
 //! uncontended atomic.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use wasm_bindgen::prelude::*;
-use zym_core::{Arena, Assumptions, ExprId, RegionKind, SymbolAttributes, SymbolId};
+use zym_core::{
+    Arena, Assumptions, ConstId, ExprId, ExtKind, ExtNode, FunKind, Predicate, RegionKind, RelOp,
+    SymbolId,
+};
 
-use crate::error::{invalid, Result};
+use crate::error::{invalid, Result, ZymParseResult};
 use crate::expr::ZymExpr;
 
 /// Plain-Rust accounting snapshot used by the zero-leak audits.
@@ -44,8 +48,8 @@ pub(crate) struct CtxState {
     pub(crate) id: u64,
     /// The expression universe.
     pub(crate) arena: RwLock<Arena>,
-    /// Assumptions requested per symbol before it was first interned.
-    assumed: Mutex<Vec<(String, Assumptions)>>,
+    /// Assumptions requested per symbol (overlayed on `ask_with`/`refine_with`).
+    assumed: Mutex<BTreeMap<String, Assumptions>>,
     /// Monotonic counter behind `freshSymbol`.
     fresh: AtomicU64,
 }
@@ -56,7 +60,7 @@ impl CtxState {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             arena: RwLock::new(Arena::new(shards)),
-            assumed: Mutex::new(Vec::new()),
+            assumed: Mutex::new(BTreeMap::new()),
             fresh: AtomicU64::new(0),
         }
     }
@@ -81,84 +85,89 @@ impl CtxState {
     /// binding's `with ctx.assuming(...)` stack); the per-symbol bits are
     /// applied when the symbol is interned.
     pub(crate) fn active_assumptions(&self) -> Assumptions {
-        let stack = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
-        stack
-            .iter()
-            .fold(Assumptions::NONE, |acc, (_, a)| Assumptions(acc.0 | a.0))
+        let map = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .fold(Assumptions::NONE, |acc, &a| Assumptions(acc.0 | a.0))
     }
 
-    /// Assumptions requested for one symbol.
-    fn assumptions_for(&self, name: &str) -> Assumptions {
-        let stack = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
-        stack
-            .iter()
-            .filter(|(n, _)| n == name)
-            .fold(Assumptions::NONE, |acc, (_, a)| Assumptions(acc.0 | a.0))
+    /// Per-symbol closed assumption overrides for all currently assumed symbols
+    /// that exist in `arena`.
+    pub(crate) fn assumption_overrides(&self, arena: &Arena) -> HashMap<SymbolId, Assumptions> {
+        let map = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::with_capacity(map.len());
+        for (name, &raw) in map.iter() {
+            if let Some(sym) = arena.symbols.lookup(name) {
+                let closed = raw.closed().unwrap_or(raw);
+                out.insert(sym, closed);
+            }
+        }
+        out
     }
 
-    /// Registers (or looks up) `name` with its requested assumptions.
-    ///
-    /// Symbol attributes are immutable after first registration, so requesting
-    /// assumptions for an already-registered symbol is a clear error instead of
-    /// a panic deep inside the engine.
+    /// Registers (or looks up) `name` in the arena without mutating symbol attributes.
     pub(crate) fn symbol(&self, arena: &Arena, name: &str) -> Result<SymbolId> {
-        let requested = self.assumptions_for(name);
-        if requested == Assumptions::NONE {
-            return Ok(arena.symbol(name));
-        }
-        let closed = requested.closed().map_err(|e| invalid(e.to_string()))?;
-        match arena.symbols.lookup(name) {
-            Some(id) => {
-                let have = SymbolAttributes::assumptions(arena.symbols.attrs(id));
-                if have.contains(closed) {
-                    Ok(id)
-                } else {
-                    Err(invalid(format!(
-                        "symbol `{name}` is already registered with assumptions {have:?}; \
-                         assumptions are immutable, call the assume* setter before creating it"
-                    )))
-                }
-            }
-            None => Ok(arena.symbols.intern_with_assumptions(name, closed)),
-        }
+        Ok(arena.symbol(name))
     }
 
-    /// Records a per-symbol assumption and interns the symbol eagerly.
-    fn assume(&self, name: &str, bit: Assumptions) -> Result<()> {
-        let closed = {
-            let mut stack = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
-            match stack.iter_mut().find(|(n, _)| n == name) {
-                Some((_, bits)) => *bits = Assumptions(bits.0 | bit.0),
-                None => stack.push((name.to_string(), bit)),
-            }
-            let merged = stack
-                .iter()
-                .filter(|(n, _)| n == name)
-                .fold(Assumptions::NONE, |acc, (_, a)| Assumptions(acc.0 | a.0));
-            merged.closed().map_err(|e| invalid(e.to_string()))?
+    /// Records a per-symbol assumption, rejecting contradictory combinations.
+    pub(crate) fn assume(&self, name: &str, bit: Assumptions) -> Result<()> {
+        if name.trim().is_empty() {
+            return Err(invalid("symbol name cannot be empty"));
+        }
+        let mut map = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = map.get(name).copied().unwrap_or(Assumptions::NONE);
+        let merged = Assumptions(prev.0 | bit.0);
+        merged.closed().map_err(|e| invalid(e.to_string()))?;
+        map.insert(name.to_string(), merged);
+        Ok(())
+    }
+
+    /// Retracts a per-symbol assumption (or all assumptions on `name` when `bit` is `None`).
+    pub(crate) fn unassume(&self, name: &str, bit: Option<Assumptions>) {
+        let mut map = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = bit else {
+            map.remove(name);
+            return;
         };
-        let arena = self.read()?;
-        match arena.symbols.lookup(name) {
-            Some(id) => {
-                let have = SymbolAttributes::assumptions(arena.symbols.attrs(id));
-                if have.contains(closed) {
-                    Ok(())
-                } else {
-                    Err(invalid(format!(
-                        "symbol `{name}` is already registered with assumptions {have:?}; \
-                         assumptions are immutable"
-                    )))
+        let Some(&current) = map.get(name) else {
+            return;
+        };
+        let mut next = 0u32;
+        for shift in 0..13u32 {
+            let b = Assumptions(1u32 << shift);
+            if current.contains(b) {
+                let implied = b.closed().unwrap_or(b);
+                if !implied.contains(target) {
+                    next |= b.0;
                 }
             }
-            None => {
-                arena.symbols.intern_with_assumptions(name, closed);
-                Ok(())
-            }
+        }
+        if next == 0 {
+            map.remove(name);
+        } else {
+            map.insert(name.to_string(), Assumptions(next));
         }
     }
 
-    /// Forgets every requested assumption (already interned symbols keep their
-    /// immutable attributes).
+    /// Sorted list of `(symbol, [predicates...])` for every assumed symbol.
+    pub(crate) fn list_assumptions_raw(&self) -> Vec<(String, Vec<String>)> {
+        let map = self.assumed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(map.len());
+        for (name, &raw) in map.iter() {
+            let mut preds: Vec<String> = Predicate::ALL
+                .iter()
+                .filter(|&&p| raw.contains(predicate_assumption(p)))
+                .map(|p| p.name().to_string())
+                .collect();
+            preds.sort();
+            if !preds.is_empty() {
+                out.push((name.clone(), preds));
+            }
+        }
+        out
+    }
+
+    /// Forgets every requested assumption.
     fn clear_assumptions(&self) {
         self.assumed
             .lock()
@@ -180,6 +189,34 @@ pub(crate) fn global_context() -> ZymContext {
     ZymContext {
         state: global_state(),
     }
+}
+
+/// Borrows the live `Arc<CtxState>` from a JS `ZymContext` without consuming it.
+#[cfg(feature = "dae")]
+pub(crate) fn borrow_context(value: &JsValue) -> Option<Arc<CtxState>> {
+    if value.is_null() || value.is_undefined() {
+        return None;
+    }
+    let ctor = js_sys::Reflect::get(value, &JsValue::from_str("constructor")).ok()?;
+    let name = js_sys::Reflect::get(&ctor, &JsValue::from_str("name")).ok()?;
+    if name.as_string().as_deref() != Some("ZymContext") {
+        return None;
+    }
+    let p = js_sys::Reflect::get(value, &JsValue::from_str("__wbg_ptr"))
+        .ok()?
+        .as_f64()?;
+    if !p.is_finite() || p <= 0.0 || p.fract() != 0.0 || p > u32::MAX as f64 || (p as u32) % 4 != 0
+    {
+        return None;
+    }
+    use wasm_bindgen::convert::RefFromWasmAbi;
+    type CtxAbi = <ZymContext as RefFromWasmAbi>::Abi;
+    let abi: CtxAbi = wasm_bindgen::__rt::WasmPtr::from_usize(p as usize);
+    // SAFETY: `p` came from a live `ZymContext` JS wrapper validated above.
+    let anchor = unsafe { <ZymContext as RefFromWasmAbi>::ref_from_abi(abi) };
+    let state = Arc::clone(&anchor.state);
+    drop(anchor);
+    Some(state)
 }
 
 /// An isolated expression universe.
@@ -209,6 +246,204 @@ impl ZymContext {
             base_big: arena.base_big.len(),
             symbols: arena.symbols.len(),
         })
+    }
+
+    fn ensure_expr_ctx(&self, expr: &ZymExpr) -> Result<()> {
+        if Arc::ptr_eq(&self.state, &expr.ctx) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "cannot combine expressions from different ZymContext instances",
+            ))
+        }
+    }
+
+    fn relation_js(&self, op: RelOp, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        let arena = self.state.read()?;
+        let l = crate::expr::coerce(&arena, &self.state, lhs, "relation lhs")?;
+        let r = crate::expr::coerce(&arena, &self.state, rhs, "relation rhs")?;
+        let id = arena.relation(RegionKind::Base, op, l, r);
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Native helper: builds a relation node from two expressions in this context.
+    #[doc(hidden)]
+    pub fn relation_native(&self, op: RelOp, lhs: &ZymExpr, rhs: &ZymExpr) -> Result<ZymExpr> {
+        self.ensure_expr_ctx(lhs)?;
+        self.ensure_expr_ctx(rhs)?;
+        let arena = self.state.read()?;
+        let id = arena.relation(RegionKind::Base, op, lhs.id, rhs.id);
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Native helper: assumes a predicate on `symbol` by name.
+    #[doc(hidden)]
+    pub fn assume_native(&self, symbol: &str, predicate: &str) -> Result<()> {
+        let (_, bit) = parse_predicate(predicate)?;
+        self.state.assume(symbol, bit)
+    }
+
+    /// Native helper: retracts one predicate (or all when `predicate` is `None`).
+    #[doc(hidden)]
+    pub fn unassume_native(&self, symbol: &str, predicate: Option<&str>) -> Result<()> {
+        let bit = match predicate {
+            Some(p) => Some(parse_predicate(p)?.1),
+            None => None,
+        };
+        self.state.unassume(symbol, bit);
+        Ok(())
+    }
+
+    /// Native helper: sorted `(symbol, predicates)` entries.
+    #[doc(hidden)]
+    pub fn list_assumptions_native(&self) -> Vec<(String, Vec<String>)> {
+        self.state.list_assumptions_raw()
+    }
+
+    /// Native helper: builds a builtin or custom function call expression.
+    #[doc(hidden)]
+    pub fn func_native(&self, name: &str, args: &[&ZymExpr]) -> Result<ZymExpr> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(invalid("func() name cannot be empty"));
+        }
+        let mut arg_ids = Vec::with_capacity(args.len());
+        for a in args {
+            self.ensure_expr_ctx(a)?;
+            arg_ids.push(a.id);
+        }
+        let arena = self.state.read()?;
+        let id = if arg_ids.len() == 1 {
+            if let Some(kind) = builtin_fun_kind(trimmed) {
+                arena.fun(RegionKind::Base, kind, &arg_ids)
+            } else {
+                let sym = arena.symbol(trimmed);
+                arena.fun_custom(RegionKind::Base, sym, &arg_ids)
+            }
+        } else {
+            let sym = arena.symbol(trimmed);
+            arena.fun_custom(RegionKind::Base, sym, &arg_ids)
+        };
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Native helper: builds a `Piecewise((expr0, cond0), ...)` node.
+    #[doc(hidden)]
+    pub fn piecewise_native(&self, branches: &[(&ZymExpr, &ZymExpr)]) -> Result<ZymExpr> {
+        if branches.is_empty() {
+            return Err(invalid(
+                "piecewise() needs at least one [expr, cond] branch",
+            ));
+        }
+        let mut children = Vec::with_capacity(branches.len() * 2);
+        for (expr, cond) in branches {
+            self.ensure_expr_ctx(expr)?;
+            self.ensure_expr_ctx(cond)?;
+            children.push(expr.id);
+            children.push(cond.id);
+        }
+        let arena = self.state.read()?;
+        let id = arena.intern_ext(
+            RegionKind::Base,
+            ExtNode::new(ExtKind::Piecewise, 0, 0, 0),
+            &children,
+        );
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Native helper: solves `expr_or_rel` for `var_name`.
+    #[doc(hidden)]
+    pub fn solve_native(&self, expr_or_rel: &ZymExpr, var_name: &str) -> Result<Vec<ZymExpr>> {
+        self.ensure_expr_ctx(expr_or_rel)?;
+        let var = self.symbol(var_name)?;
+        expr_or_rel.solve(&var)
+    }
+
+    /// Native helper: solves a relational `rel` for `var_name`.
+    #[doc(hidden)]
+    pub fn solve_inequality_native(&self, rel: &ZymExpr, var_name: &str) -> Result<ZymExpr> {
+        self.ensure_expr_ctx(rel)?;
+        let var = self.symbol(var_name)?;
+        rel.solve_inequality(&var)
+    }
+}
+
+pub(crate) fn predicate_assumption(pred: Predicate) -> Assumptions {
+    match pred {
+        Predicate::Real => Assumptions::REAL,
+        Predicate::Complex => Assumptions::COMPLEX,
+        Predicate::Integer => Assumptions::INTEGER,
+        Predicate::Rational => Assumptions::RATIONAL,
+        Predicate::Positive => Assumptions::POSITIVE,
+        Predicate::NonNegative => Assumptions::NONNEGATIVE,
+        Predicate::Negative => Assumptions::NEGATIVE,
+        Predicate::NonPositive => Assumptions::NONPOSITIVE,
+        Predicate::NonZero => Assumptions::NONZERO,
+        Predicate::Finite => Assumptions::FINITE,
+        Predicate::Even => Assumptions::EVEN,
+        Predicate::Odd => Assumptions::ODD,
+        Predicate::Zero => Assumptions::ZERO,
+    }
+}
+
+pub(crate) fn parse_predicate(name: &str) -> Result<(Predicate, Assumptions)> {
+    let norm = name.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "real" => Ok((Predicate::Real, Assumptions::REAL)),
+        "complex" => Ok((Predicate::Complex, Assumptions::COMPLEX)),
+        "integer" => Ok((Predicate::Integer, Assumptions::INTEGER)),
+        "rational" => Ok((Predicate::Rational, Assumptions::RATIONAL)),
+        "positive" => Ok((Predicate::Positive, Assumptions::POSITIVE)),
+        "nonnegative" | "non_negative" | "non-negative" => {
+            Ok((Predicate::NonNegative, Assumptions::NONNEGATIVE))
+        }
+        "negative" => Ok((Predicate::Negative, Assumptions::NEGATIVE)),
+        "nonpositive" | "non_positive" | "non-positive" => {
+            Ok((Predicate::NonPositive, Assumptions::NONPOSITIVE))
+        }
+        "nonzero" | "non_zero" | "non-zero" => Ok((Predicate::NonZero, Assumptions::NONZERO)),
+        "finite" => Ok((Predicate::Finite, Assumptions::FINITE)),
+        "even" => Ok((Predicate::Even, Assumptions::EVEN)),
+        "odd" => Ok((Predicate::Odd, Assumptions::ODD)),
+        "zero" => Ok((Predicate::Zero, Assumptions::ZERO)),
+        _ => Err(invalid(format!("unknown predicate {name:?}"))),
+    }
+}
+
+fn builtin_fun_kind(name: &str) -> Option<FunKind> {
+    match name {
+        "sin" => Some(FunKind::Sin),
+        "cos" => Some(FunKind::Cos),
+        "tan" => Some(FunKind::Tan),
+        "cot" => Some(FunKind::Cot),
+        "sec" => Some(FunKind::Sec),
+        "csc" => Some(FunKind::Csc),
+        "exp" => Some(FunKind::Exp),
+        "log" | "ln" => Some(FunKind::Log),
+        "sqrt" => Some(FunKind::Sqrt),
+        "abs" | "Abs" => Some(FunKind::Abs),
+        "sinh" => Some(FunKind::Sinh),
+        "cosh" => Some(FunKind::Cosh),
+        "tanh" => Some(FunKind::Tanh),
+        "asin" | "arcsin" => Some(FunKind::Asin),
+        "atan" | "arctan" => Some(FunKind::Atan),
+        _ => None,
+    }
+}
+
+fn parse_const_id(name: &str) -> Option<ConstId> {
+    match name.trim() {
+        "pi" => Some(ConstId::Pi),
+        "e" | "E" | "const_e" | "euler_e" => Some(ConstId::E),
+        "i" | "I" | "const_i" => Some(ConstId::I),
+        "oo" | "inf" | "infinity" | "Infinity" => Some(ConstId::Infinity),
+        "-oo" | "-inf" | "-infinity" | "neginfinity" | "NegInfinity" => Some(ConstId::NegInfinity),
+        "nan" | "NaN" => Some(ConstId::NaN),
+        "zoo" | "complexinfinity" | "ComplexInfinity" => Some(ConstId::Zoo),
+        "eulergamma" | "EulerGamma" | "gamma" => Some(ConstId::EulerGamma),
+        "catalan" | "Catalan" => Some(ConstId::Catalan),
+        "goldenratio" | "GoldenRatio" | "phi" => Some(ConstId::GoldenRatio),
+        _ => None,
     }
 }
 
@@ -617,25 +852,286 @@ impl ZymContext {
         Ok(d.into())
     }
 
-    /// Declares `sym` positive for subsequent simplification.
-    ///
-    /// Must be called before the symbol is first created in this context:
-    /// symbol attributes are immutable once registered.
+    /// Declares `sym` positive for subsequent simplification/queries.
     #[wasm_bindgen(js_name = assumePositive)]
     pub fn assume_positive(&self, sym: &str) -> Result<()> {
         self.state.assume(sym, Assumptions::POSITIVE)
     }
 
-    /// Declares `sym` real for subsequent simplification.
+    /// Declares `sym` real for subsequent simplification/queries.
     #[wasm_bindgen(js_name = assumeReal)]
     pub fn assume_real(&self, sym: &str) -> Result<()> {
         self.state.assume(sym, Assumptions::REAL)
+    }
+
+    /// Declares `predicate` on `symbol` (a `ZymExpr` symbol or string name).
+    pub fn assume(&self, symbol: &JsValue, predicate: &str) -> Result<()> {
+        let (_, bit) = parse_predicate(predicate)?;
+        let name = {
+            let arena = self.state.read()?;
+            let sym = crate::expr::coerce_symbol(&arena, &self.state, symbol, "assume() symbol")?;
+            arena.symbols.name(sym).to_string()
+        };
+        self.state.assume(&name, bit)
+    }
+
+    /// Retracts `predicate` (or all predicates when omitted) from `symbol`.
+    pub fn unassume(&self, symbol: &JsValue, predicate: Option<String>) -> Result<()> {
+        let bit = match predicate.as_deref() {
+            Some(p) => Some(parse_predicate(p)?.1),
+            None => None,
+        };
+        let name = {
+            let arena = self.state.read()?;
+            let sym = crate::expr::coerce_symbol(&arena, &self.state, symbol, "unassume() symbol")?;
+            arena.symbols.name(sym).to_string()
+        };
+        self.state.unassume(&name, bit);
+        Ok(())
     }
 
     /// Forgets every requested assumption.
     #[wasm_bindgen(js_name = clearAssumptions)]
     pub fn clear_assumptions(&self) {
         self.state.clear_assumptions();
+    }
+
+    /// Returns `{ [symbol]: string[] }` listing all active context assumptions.
+    #[wasm_bindgen(js_name = listAssumptions)]
+    pub fn list_assumptions(&self) -> Result<JsValue> {
+        let entries = self.state.list_assumptions_raw();
+        let obj = js_sys::Object::new();
+        for (name, preds) in entries {
+            let arr = js_sys::Array::new();
+            for p in preds {
+                arr.push(&JsValue::from_str(&p));
+            }
+            js_sys::Reflect::set(&obj, &JsValue::from_str(&name), &arr)
+                .map_err(|_| crate::error::err("engine error: cannot build assumptions map"))?;
+        }
+        Ok(obj.into())
+    }
+
+    /// 3-valued predicate query (`true`, `false`, or `undefined` for unknown).
+    pub fn ask(&self, expr: &ZymExpr, predicate: &str) -> Result<Option<bool>> {
+        self.ensure_expr_ctx(expr)?;
+        expr.ask(predicate)
+    }
+
+    /// Refines `expr` using the context's active assumptions.
+    pub fn refine(&self, expr: &ZymExpr) -> Result<ZymExpr> {
+        self.ensure_expr_ctx(expr)?;
+        expr.refine()
+    }
+
+    /// Simplifies `expr` under the context's active assumptions.
+    #[wasm_bindgen(js_name = simplifyWithAssumptions)]
+    pub fn simplify_with_assumptions(&self, expr: &ZymExpr) -> Result<ZymExpr> {
+        self.ensure_expr_ctx(expr)?;
+        expr.simplify_with_assumptions()
+    }
+
+    /// Alias for `parseLatex(text, splitMulticharVars)`.
+    #[wasm_bindgen(js_name = fromLatex)]
+    pub fn from_latex(&self, text: &str, split_multichar_vars: Option<bool>) -> Result<ZymExpr> {
+        self.parse_latex(text, split_multichar_vars)
+    }
+
+    /// Non-throwing infix parse returning `{ ok, expr?, error?: { kind, message, start, end, byteStart, byteEnd } }`.
+    #[wasm_bindgen(js_name = parseChecked)]
+    pub fn parse_checked(
+        &self,
+        text: &str,
+        circuit: Option<bool>,
+        implicit_mul: Option<bool>,
+    ) -> Result<ZymParseResult> {
+        let arena = self.state.read()?;
+        let cfg = zym_syntax::ParseConfig {
+            implicit_mul: implicit_mul.unwrap_or(true),
+            circuit_parallel_op: circuit.unwrap_or(false),
+            ..zym_syntax::ParseConfig::default()
+        };
+        Ok(
+            match zym_syntax::parse_infix_with_config(&arena, text, &cfg) {
+                Ok(id) => ZymParseResult::from_ok(ZymExpr::new(Arc::clone(&self.state), id)),
+                Err(err) => ZymParseResult::from_parse_err(text, err),
+            },
+        )
+    }
+
+    /// Non-throwing LaTeX parse returning `{ ok, expr?, error? }`.
+    #[wasm_bindgen(js_name = fromLatexChecked)]
+    pub fn from_latex_checked(
+        &self,
+        text: &str,
+        split_multichar_vars: Option<bool>,
+    ) -> Result<ZymParseResult> {
+        let arena = self.state.read()?;
+        let cfg = zym_syntax::LatexConfig {
+            split_multichar_vars: split_multichar_vars.unwrap_or(true),
+            ..zym_syntax::LatexConfig::default()
+        };
+        Ok(
+            match zym_syntax::parse_latex_with_config(&arena, text, &cfg) {
+                Ok(id) => ZymParseResult::from_ok(ZymExpr::new(Arc::clone(&self.state), id)),
+                Err(err) => ZymParseResult::from_parse_err(text, err),
+            },
+        )
+    }
+
+    /// Alias for `fromLatexChecked`.
+    #[wasm_bindgen(js_name = parseLatexChecked)]
+    pub fn parse_latex_checked(
+        &self,
+        text: &str,
+        split_multichar_vars: Option<bool>,
+    ) -> Result<ZymParseResult> {
+        self.from_latex_checked(text, split_multichar_vars)
+    }
+
+    /// Relation `lhs == rhs`.
+    pub fn eq(&self, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        self.relation_js(RelOp::Eq, lhs, rhs)
+    }
+
+    /// Relation `lhs != rhs`.
+    pub fn ne(&self, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        self.relation_js(RelOp::Ne, lhs, rhs)
+    }
+
+    /// Relation `lhs < rhs`.
+    pub fn lt(&self, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        self.relation_js(RelOp::Lt, lhs, rhs)
+    }
+
+    /// Relation `lhs <= rhs`.
+    pub fn le(&self, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        self.relation_js(RelOp::Le, lhs, rhs)
+    }
+
+    /// Relation `lhs > rhs`.
+    pub fn gt(&self, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        self.relation_js(RelOp::Gt, lhs, rhs)
+    }
+
+    /// Relation `lhs >= rhs`.
+    pub fn ge(&self, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+        self.relation_js(RelOp::Ge, lhs, rhs)
+    }
+
+    /// Solves an expression (`expr = 0`) or relational (`lhs <op> rhs`) for `var`.
+    pub fn solve(&self, expr_or_rel: &ZymExpr, var: &JsValue) -> Result<Vec<ZymExpr>> {
+        self.ensure_expr_ctx(expr_or_rel)?;
+        let var_expr = {
+            let arena = self.state.read()?;
+            let sym = crate::expr::coerce_symbol(&arena, &self.state, var, "solve() variable")?;
+            ZymExpr::new(
+                Arc::clone(&self.state),
+                arena.intern_sym(RegionKind::Base, sym),
+            )
+        };
+        expr_or_rel.solve(&var_expr)
+    }
+
+    /// Solves a univariate inequality or relation `rel` for `var`, returning a set expression.
+    #[wasm_bindgen(js_name = solveInequality)]
+    pub fn solve_inequality(&self, rel: &ZymExpr, var: &JsValue) -> Result<ZymExpr> {
+        self.ensure_expr_ctx(rel)?;
+        let var_expr = {
+            let arena = self.state.read()?;
+            let sym =
+                crate::expr::coerce_symbol(&arena, &self.state, var, "solveInequality() variable")?;
+            ZymExpr::new(
+                Arc::clone(&self.state),
+                arena.intern_sym(RegionKind::Base, sym),
+            )
+        };
+        rel.solve_inequality(&var_expr)
+    }
+
+    /// Builds a built-in or custom function node `name(args...)`.
+    pub fn func(&self, name: &str, args: &js_sys::Array) -> Result<ZymExpr> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(invalid("func() name cannot be empty"));
+        }
+        let arena = self.state.read()?;
+        let mut arg_ids = Vec::with_capacity(args.length() as usize);
+        for item in args.iter() {
+            arg_ids.push(crate::expr::coerce(
+                &arena,
+                &self.state,
+                &item,
+                "func() argument",
+            )?);
+        }
+        let id = if arg_ids.len() == 1 {
+            if let Some(kind) = builtin_fun_kind(trimmed) {
+                arena.fun(RegionKind::Base, kind, &arg_ids)
+            } else {
+                let sym = arena.symbol(trimmed);
+                arena.fun_custom(RegionKind::Base, sym, &arg_ids)
+            }
+        } else {
+            let sym = arena.symbol(trimmed);
+            arena.fun_custom(RegionKind::Base, sym, &arg_ids)
+        };
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Builds a `Piecewise((expr0, cond0), ...)` node from `[expr, cond]` pairs.
+    pub fn piecewise(&self, branches: &js_sys::Array) -> Result<ZymExpr> {
+        if branches.length() == 0 {
+            return Err(invalid(
+                "piecewise() needs at least one [expr, cond] branch",
+            ));
+        }
+        let arena = self.state.read()?;
+        let mut children = Vec::with_capacity(branches.length() as usize * 2);
+        for pair in branches.iter() {
+            let arr = pair
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| invalid("piecewise() branches must be [expr, cond] arrays"))?;
+            if arr.length() != 2 {
+                return Err(invalid("piecewise() branch must have length 2"));
+            }
+            let expr_id = crate::expr::coerce(
+                &arena,
+                &self.state,
+                &arr.get(0),
+                "piecewise() branch expression",
+            )?;
+            let cond_val = arr.get(1);
+            let cond_id = if let Some(b) = cond_val.as_bool() {
+                let sym = arena.symbol(if b { "True" } else { "False" });
+                arena.intern_sym(RegionKind::Base, sym)
+            } else {
+                crate::expr::coerce(
+                    &arena,
+                    &self.state,
+                    &cond_val,
+                    "piecewise() branch condition",
+                )?
+            };
+            children.push(expr_id);
+            children.push(cond_id);
+        }
+        let id = arena.intern_ext(
+            RegionKind::Base,
+            ExtNode::new(ExtKind::Piecewise, 0, 0, 0),
+            &children,
+        );
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Interns a named mathematical constant (`pi`, `e`, `i`, `oo`, `-oo`, `nan`, `zoo`, `eulergamma`, `catalan`, `goldenratio`).
+    #[wasm_bindgen(js_name = constExpr)]
+    pub fn const_expr(&self, name: &str) -> Result<ZymExpr> {
+        let cid =
+            parse_const_id(name).ok_or_else(|| invalid(format!("unknown constant {name:?}")))?;
+        let arena = self.state.read()?;
+        let id = arena.const_in_region(RegionKind::Base, cid);
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
     }
 
     /// Diagnostics string, e.g. `<ZymContext #3>`.

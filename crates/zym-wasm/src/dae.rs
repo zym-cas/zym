@@ -15,7 +15,7 @@ use zym_dae::{
     StateKind, SteadyConfig, SteadyPlan, TimeStepper, TransientConfig, TransientPlan,
 };
 
-use crate::context::{global_state, CtxState, ZymContext};
+use crate::context::{borrow_context, global_state, CtxState, ZymContext};
 use crate::error::{err, invalid, Result};
 use crate::expr::{borrow, coerce, expr_symbol, ZymExpr};
 
@@ -297,15 +297,17 @@ impl ZymDaeBuilder {
             .push((row, h_expr.id, qs, vs, alpha, beta));
         Ok(row)
     }
-}
 
-#[wasm_bindgen]
-impl ZymDaeBuilder {
-    #[wasm_bindgen(constructor)]
+    /// Native constructor (used by native Rust tests).
+    #[doc(hidden)]
     pub fn new(ctx: Option<ZymContext>) -> Self {
         let state = ctx
             .map(|c| Arc::clone(&c.state))
             .unwrap_or_else(global_state);
+        Self::from_state(state)
+    }
+
+    fn from_state(state: Arc<CtxState>) -> Self {
         Self {
             ctx: state,
             states: Vec::new(),
@@ -322,6 +324,22 @@ impl ZymDaeBuilder {
             baumgarte_constraints: Vec::new(),
             n_rows: 0,
         }
+    }
+}
+
+#[wasm_bindgen]
+impl ZymDaeBuilder {
+    /// Constructs a DAE builder bound to `ctx` (borrowing `ctx` without consuming it)
+    /// or the default context when omitted.
+    #[wasm_bindgen(constructor)]
+    pub fn new_js(ctx: &JsValue) -> Result<ZymDaeBuilder> {
+        let state = if ctx.is_undefined() || ctx.is_null() {
+            global_state()
+        } else {
+            borrow_context(ctx)
+                .ok_or_else(|| invalid("ZymDaeBuilder(ctx) expects a ZymContext or undefined"))?
+        };
+        Ok(Self::from_state(state))
     }
 
     #[wasm_bindgen(js_name = addState)]
@@ -342,6 +360,13 @@ impl ZymDaeBuilder {
         self.state_names.insert(name, idx);
         self.n_rows = self.n_rows.max(self.states.len());
         Ok(idx)
+    }
+
+    #[wasm_bindgen(js_name = setRegularizable)]
+    pub fn set_regularizable(&mut self, state: &JsValue, regularizable: bool) -> Result<()> {
+        let sid = self.resolve_state_js(state)?;
+        self.states[sid.0].2 = regularizable;
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = addControl)]
@@ -413,6 +438,36 @@ impl ZymDaeBuilder {
         self.n_rows = self.n_rows.max(row + 1);
         self.f_nl.push((row, eid));
         Ok(())
+    }
+
+    #[wasm_bindgen(js_name = addResidual)]
+    pub fn add_residual(&mut self, row: usize, expr: &JsValue) -> Result<()> {
+        self.add_f_nl(row, expr)
+    }
+
+    #[wasm_bindgen(js_name = addConservation)]
+    pub fn add_conservation(&mut self, row: usize, expr: &JsValue) -> Result<()> {
+        self.add_q_nl(row, expr)
+    }
+
+    #[wasm_bindgen(getter, js_name = nStates)]
+    pub fn n_states(&self) -> usize {
+        self.states.len()
+    }
+
+    #[wasm_bindgen(getter, js_name = nRows)]
+    pub fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
+    #[wasm_bindgen(getter, js_name = nControls)]
+    pub fn n_controls(&self) -> usize {
+        self.controls.len()
+    }
+
+    #[wasm_bindgen(getter, js_name = nParams)]
+    pub fn n_params(&self) -> usize {
+        self.params.len()
     }
 
     #[wasm_bindgen(js_name = addObservable)]
@@ -570,6 +625,59 @@ impl ZymDaeModel {
     }
 
     #[doc(hidden)]
+    pub fn freq_vjp_slice(
+        &self,
+        params: &[f64],
+        u0: &[f64],
+        freqs_hz: &[f64],
+        dloss_interleaved: &[f64],
+        grad_p: &mut [f64],
+        grad_u0: &mut [f64],
+    ) -> Result<()> {
+        let n = self.model.n_states();
+        let nu = self.model.n_controls();
+        let ny = self.model.n_observables();
+        let out_cols = if ny > 0 { ny } else { n };
+        let k_len = freqs_hz.len();
+        if dloss_interleaved.len() != k_len * out_cols * 2 {
+            return Err(invalid(format!(
+                "dlossInterleaved length mismatch: expected {}, got {}",
+                k_len * out_cols * 2,
+                dloss_interleaved.len()
+            )));
+        }
+        let freqs_s: Vec<[f64; 2]> = freqs_hz.iter().map(|&hz| [0.0, TAU * hz]).collect();
+        let mut u_in = vec![[0.0, 0.0]; k_len * nu];
+        if nu > 0 {
+            for k in 0..k_len {
+                u_in[k * nu] = [1.0, 0.0];
+            }
+        }
+        let loss_pairs: Vec<[f64; 2]> = dloss_interleaved
+            .chunks_exact(2)
+            .map(|c| [c[0], c[1]])
+            .collect();
+        let (dl_dx, dl_dy) = if ny > 0 {
+            (None, Some(&loss_pairs[..]))
+        } else {
+            (Some(&loss_pairs[..]), None)
+        };
+        let cfg = SteadyConfig::default();
+        let mut wk = self.workspace.borrow_mut();
+        wk.ensure_freq_points(k_len);
+        let mut x_star = vec![0.0; n];
+        self.steady
+            .solve_checked_into(params, u0, &mut x_star, &cfg, &mut wk)
+            .map_err(map_dae_err)?;
+        self.freq
+            .solve_vjp_into(
+                params, u0, &x_star, &freqs_s, &u_in, dl_dx, dl_dy, grad_p, grad_u0, cfg.t0,
+                &mut wk,
+            )
+            .map_err(map_dae_err)
+    }
+
+    #[doc(hidden)]
     pub fn transient_solve_slice(
         &self,
         params: &[f64],
@@ -685,6 +793,11 @@ impl ZymDaeModel {
         self.model.template_count()
     }
 
+    #[wasm_bindgen(getter, js_name = instanceCount)]
+    pub fn instance_count(&self) -> usize {
+        self.model.instance_count()
+    }
+
     #[wasm_bindgen(getter, js_name = isLinearInX)]
     pub fn is_linear_in_x(&self) -> bool {
         self.model.is_linear_in_x()
@@ -693,6 +806,11 @@ impl ZymDaeModel {
     #[wasm_bindgen(getter, js_name = isLtiJacobian)]
     pub fn is_lti_jacobian(&self) -> bool {
         self.model.is_lti_jacobian()
+    }
+
+    #[wasm_bindgen(getter, js_name = compileTimeSecs)]
+    pub fn compile_time_secs(&self) -> f64 {
+        self.model.compile_time_secs()
     }
 
     /// Steady-state solve writing into caller-provided `outX` (`Float64Array` of `nStates`).
@@ -793,6 +911,42 @@ impl ZymDaeModel {
         for (i, &[re, im]) in src.iter().enumerate() {
             out_interleaved[2 * i] = re;
             out_interleaved[2 * i + 1] = im;
+        }
+        Ok(())
+    }
+
+    /// Frequency-domain adjoint VJP writing parameter gradients into `gradPOut`.
+    #[wasm_bindgen(js_name = freqVjp)]
+    pub fn freq_vjp(
+        &self,
+        params: &[f64],
+        freqs_hz: &[f64],
+        dloss_interleaved: &[f64],
+        grad_p_out: &mut [f64],
+        u0: Option<Vec<f64>>,
+        grad_u0_out: Option<js_sys::Float64Array>,
+    ) -> Result<()> {
+        let nu = self.model.n_controls();
+        let u_vec = u0.unwrap_or_else(|| vec![0.0; nu]);
+        let mut gu_scratch = vec![0.0; nu];
+        if let Some(ref arr) = grad_u0_out {
+            if arr.length() as usize != nu {
+                return Err(invalid(format!(
+                    "gradU0Out length mismatch: expected {nu}, got {}",
+                    arr.length()
+                )));
+            }
+        }
+        self.freq_vjp_slice(
+            params,
+            &u_vec,
+            freqs_hz,
+            dloss_interleaved,
+            grad_p_out,
+            &mut gu_scratch,
+        )?;
+        if let Some(arr) = grad_u0_out {
+            arr.copy_from(&gu_scratch);
         }
         Ok(())
     }

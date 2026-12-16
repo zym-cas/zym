@@ -3,6 +3,7 @@
 //! [`SparseLuPlan`] with [`safe_pivot_order`], and reusable [`DaeWorkspace`].
 
 use std::collections::{BTreeSet, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use zym_core::{Arena, ExprId, RegionKind, SimdMode, SymbolId};
@@ -832,6 +833,7 @@ struct PendingTplInst {
 
 /// Compiles a [`DaeSystem`] into a [`DaeCompiledModel`].
 pub(crate) fn compile_system(arena: &Arena, sys: &DaeSystem) -> Result<DaeCompiledModel, DaeError> {
+    #[cfg(not(target_arch = "wasm32"))]
     let t_start = Instant::now();
     if sys.arena_uid != arena.uid() {
         return Err(DaeError::ArenaMismatch);
@@ -1690,7 +1692,10 @@ pub(crate) fn compile_system(arena: &Arena, sys: &DaeSystem) -> Result<DaeCompil
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     let compile_time_secs = t_start.elapsed().as_secs_f64();
+    #[cfg(target_arch = "wasm32")]
+    let compile_time_secs = 0.0;
 
     Ok(DaeCompiledModel {
         n_states,

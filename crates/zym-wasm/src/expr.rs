@@ -16,7 +16,10 @@ use std::sync::Arc;
 
 use malachite_nz::integer::Integer;
 use wasm_bindgen::prelude::*;
-use zym_core::{Arena, Assumptions, BigVal, Coeff8, ExprId, Op, RegionKind, SymbolId};
+use zym_core::{
+    Arena, Assumptions, BigVal, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, RelOp,
+    SymbolId, Tri,
+};
 
 use crate::context::CtxState;
 use crate::error::{err, expect_expr, invalid, Result};
@@ -139,6 +142,30 @@ impl ZymExpr {
             _ => return Err(err("engine error: unknown operator")),
         };
         Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    fn relation(&self, other: &ZymExpr, op: RelOp) -> Result<ZymExpr> {
+        self.ensure_same_ctx(other)?;
+        let arena = self.ctx.read()?;
+        let id = arena.relation(RegionKind::Base, op, self.id, other.id);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    fn relation_side(&self, left: bool, what: &str) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        match arena.ext_of(self.id) {
+            Some(ext) if ext.kind == ExtKind::Relation => {
+                let ch = arena.children_of(self.id);
+                if ch.len() == 2 {
+                    let id = ch[if left { 0 } else { 1 }];
+                    return Ok(ZymExpr::new(Arc::clone(&self.ctx), id));
+                }
+            }
+            _ => {}
+        }
+        Err(invalid(format!(
+            "{what}() requires a relational expression"
+        )))
     }
 }
 
@@ -510,6 +537,75 @@ impl ZymExpr {
         ))
     }
 
+    /// Relation `self == other`.
+    pub fn eq(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.relation(other, RelOp::Eq)
+    }
+
+    /// Relation `self != other`.
+    pub fn ne(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.relation(other, RelOp::Ne)
+    }
+
+    /// Relation `self < other`.
+    pub fn lt(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.relation(other, RelOp::Lt)
+    }
+
+    /// Relation `self <= other`.
+    pub fn le(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.relation(other, RelOp::Le)
+    }
+
+    /// Relation `self > other`.
+    pub fn gt(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.relation(other, RelOp::Gt)
+    }
+
+    /// Relation `self >= other`.
+    pub fn ge(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.relation(other, RelOp::Ge)
+    }
+
+    /// `true` when this expression is an `ExtKind::Relation` node.
+    #[wasm_bindgen(js_name = isRelation)]
+    pub fn is_relation(&self) -> Result<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Relation))
+    }
+
+    /// Relation operator (`"eq" | "ne" | "lt" | "le" | "gt" | "ge"`), or `undefined`.
+    #[wasm_bindgen(js_name = relOp)]
+    pub fn rel_op(&self) -> Result<Option<String>> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).and_then(|ext| {
+            (ext.kind == ExtKind::Relation)
+                .then(|| RelOp::from_u16(ext.sub))
+                .flatten()
+                .map(|op| {
+                    match op {
+                        RelOp::Eq => "eq",
+                        RelOp::Ne => "ne",
+                        RelOp::Lt => "lt",
+                        RelOp::Le => "le",
+                        RelOp::Gt => "gt",
+                        RelOp::Ge => "ge",
+                    }
+                    .to_string()
+                })
+        }))
+    }
+
+    /// Left-hand side of a relational expression.
+    pub fn lhs(&self) -> Result<ZymExpr> {
+        self.relation_side(true, "lhs")
+    }
+
+    /// Right-hand side of a relational expression.
+    pub fn rhs(&self) -> Result<ZymExpr> {
+        self.relation_side(false, "rhs")
+    }
+
     /// Canonical structural equality (same context, same hash-consed id).
     pub fn equals(&self, other: &ZymExpr) -> Result<bool> {
         self.ensure_same_ctx(other)?;
@@ -592,7 +688,8 @@ impl ZymExpr {
     #[wasm_bindgen(js_name = asRealImag)]
     pub fn as_real_imag(&self) -> Result<Vec<ZymExpr>> {
         let arena = self.ctx.read()?;
-        let (re, im) = zym_rules::as_real_imag(&arena, RegionKind::Base, self.id);
+        let overrides = self.ctx.assumption_overrides(&arena);
+        let (re, im) = zym_rules::as_real_imag_with(&arena, RegionKind::Base, self.id, &overrides);
         Ok(vec![
             ZymExpr::new(Arc::clone(&self.ctx), re),
             ZymExpr::new(Arc::clone(&self.ctx), im),
@@ -602,32 +699,117 @@ impl ZymExpr {
     /// Symbolic real part.
     pub fn re(&self) -> Result<ZymExpr> {
         let arena = self.ctx.read()?;
-        let id = zym_rules::re_expr(&arena, RegionKind::Base, self.id);
+        let overrides = self.ctx.assumption_overrides(&arena);
+        let id = zym_rules::re_expr_with(&arena, RegionKind::Base, self.id, &overrides);
         Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
     }
 
     /// Symbolic imaginary part.
     pub fn im(&self) -> Result<ZymExpr> {
         let arena = self.ctx.read()?;
-        let id = zym_rules::im_expr(&arena, RegionKind::Base, self.id);
+        let overrides = self.ctx.assumption_overrides(&arena);
+        let id = zym_rules::im_expr_with(&arena, RegionKind::Base, self.id, &overrides);
         Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
     }
 
     /// Symbolic complex conjugate.
     pub fn conjugate(&self) -> Result<ZymExpr> {
         let arena = self.ctx.read()?;
-        let id = zym_rules::conjugate_expr(&arena, RegionKind::Base, self.id);
+        let overrides = self.ctx.assumption_overrides(&arena);
+        let id = zym_rules::conjugate_expr_with(&arena, RegionKind::Base, self.id, &overrides);
         Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
     }
 
-    /// Symbols occurring in this expression.
+    /// Symbols occurring in this expression (sorted by name).
     #[wasm_bindgen(js_name = freeSymbols)]
     pub fn free_symbols(&self) -> Result<Vec<ZymExpr>> {
         let arena = self.ctx.read()?;
-        Ok(zym_rules::free_symbols(&arena, self.id)
+        let mut syms = zym_rules::free_symbols(&arena, self.id);
+        syms.sort_by(|&a, &b| arena.symbols.name(a).cmp(arena.symbols.name(b)));
+        Ok(syms
             .into_iter()
             .map(|s| ZymExpr::new(Arc::clone(&self.ctx), arena.intern_sym(RegionKind::Base, s)))
             .collect())
+    }
+
+    /// Sorted names of symbols occurring in this expression.
+    #[wasm_bindgen(js_name = freeSymbolNames)]
+    pub fn free_symbol_names(&self) -> Result<Vec<String>> {
+        let arena = self.ctx.read()?;
+        let mut names: Vec<String> = zym_rules::free_symbols(&arena, self.id)
+            .into_iter()
+            .map(|s| arena.symbols.name(s).to_string())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Canonical operator kind tag (`"Zero"`, `"Int"`, `"Rat"`, `"Sym"`, `"Add"`, `"Mul"`, `"Pow"`, `"Fun"`, `"Relation"`, `"Set"`, `"Piecewise"`, `"Const"`, `"Parallel"`, ...).
+    #[wasm_bindgen(js_name = opKind)]
+    pub fn op_kind(&self) -> Result<String> {
+        let arena = self.ctx.read()?;
+        Ok(op_kind_tag(&arena, self.id).to_string())
+    }
+
+    /// Symbol / function / constant name of this node, or `undefined`.
+    pub fn name(&self) -> Result<Option<String>> {
+        let arena = self.ctx.read()?;
+        Ok(node_name(&arena, self.id))
+    }
+
+    /// Direct child expressions in canonical order (empty for leaves).
+    pub fn args(&self) -> Result<Vec<ZymExpr>> {
+        let arena = self.ctx.read()?;
+        Ok(arena
+            .children_of(self.id)
+            .iter()
+            .map(|&id| ZymExpr::new(Arc::clone(&self.ctx), id))
+            .collect())
+    }
+
+    /// Number of unique DAG nodes reachable from this expression (including root).
+    #[wasm_bindgen(js_name = nodeCount)]
+    pub fn node_count(&self) -> Result<u32> {
+        let arena = self.ctx.read()?;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![self.id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for &child in arena.children_of(id) {
+                if !seen.contains(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+        Ok(seen.len() as u32)
+    }
+
+    /// SymPy-style `countOps()` weight of this expression.
+    #[wasm_bindgen(js_name = countOps)]
+    pub fn count_ops(&self) -> Result<u32> {
+        let arena = self.ctx.read()?;
+        Ok(arena.count_ops(self.id))
+    }
+
+    /// `true` when structurally the canonical zero node.
+    #[wasm_bindgen(js_name = isZero)]
+    pub fn is_zero(&self) -> Result<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Zero)
+    }
+
+    /// Three-valued predicate query (`true`, `false`, or `undefined` for unknown).
+    pub fn ask(&self, predicate: &str) -> Result<Option<bool>> {
+        let (pred, _) = crate::context::parse_predicate(predicate)?;
+        let arena = self.ctx.read()?;
+        let overrides = self.ctx.assumption_overrides(&arena);
+        Ok(match arena.ask_with(self.id, pred, &overrides) {
+            Tri::True => Some(true),
+            Tri::False => Some(false),
+            Tri::Unknown => None,
+        })
     }
 
     // ---------------- Simplifiers ----------------
@@ -849,7 +1031,26 @@ impl ZymExpr {
 
     /// Refine using the context's assumptions.
     pub fn refine(&self) -> Result<ZymExpr> {
-        self.rewrite(zym_rules::refine)
+        let arena = self.ctx.read()?;
+        let overrides = self.ctx.assumption_overrides(&arena);
+        let id = zym_rules::refine_with(&arena, self.id, &overrides);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Simplifies using the context's active assumptions.
+    #[wasm_bindgen(js_name = simplifyWithAssumptions)]
+    pub fn simplify_with_assumptions(&self) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let overrides = self.ctx.assumption_overrides(&arena);
+        let r1 = zym_rules::refine_with(&arena, self.id, &overrides);
+        let s1 = zym_rules::simplify(&arena, r1);
+        let r2 = zym_rules::refine_with(&arena, s1, &overrides);
+        let out = if r2 != s1 {
+            zym_rules::simplify_fast(&arena, r2)
+        } else {
+            r2
+        };
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), out))
     }
 
     /// Partial fractions in `var`.
@@ -1045,14 +1246,47 @@ impl ZymExpr {
         self.summation_native(var, &lo, &hi)
     }
 
-    /// Solutions of `self = 0` for `var`.
+    /// Solutions of `self = 0` (or relational `lhs <op> rhs`) for `var`.
     pub fn solve(&self, var: &ZymExpr) -> Result<Vec<ZymExpr>> {
         let var = self.symbol_id_of(var, "solve() variable")?;
         let arena = self.ctx.read()?;
+        if let Some(ext) = arena.ext_of(self.id) {
+            if ext.kind == ExtKind::Relation {
+                let op =
+                    RelOp::from_u16(ext.sub).ok_or_else(|| invalid("invalid relation operator"))?;
+                let ch = arena.children_of(self.id);
+                if ch.len() != 2 {
+                    return Err(invalid("invalid relation arity"));
+                }
+                if op == RelOp::Eq {
+                    let eq = arena.sub(RegionKind::Base, ch[0], ch[1]);
+                    return Ok(zym_rules::solve_expr(&arena, eq, var)
+                        .into_iter()
+                        .map(|id| ZymExpr::new(Arc::clone(&self.ctx), id))
+                        .collect());
+                }
+                let set_id = zym_rules::solve_inequality(&arena, self.id, var);
+                return Ok(vec![ZymExpr::new(Arc::clone(&self.ctx), set_id)]);
+            }
+        }
         Ok(zym_rules::solve_expr(&arena, self.id, var)
             .into_iter()
             .map(|id| ZymExpr::new(Arc::clone(&self.ctx), id))
             .collect())
+    }
+
+    /// Solves a univariate inequality or relation `self` for `var`, returning a set expression.
+    #[wasm_bindgen(js_name = solveInequality)]
+    pub fn solve_inequality(&self, var: &ZymExpr) -> Result<ZymExpr> {
+        let var = self.symbol_id_of(var, "solveInequality() variable")?;
+        let arena = self.ctx.read()?;
+        if arena.ext_of(self.id).map(|e| e.kind) != Some(ExtKind::Relation) {
+            return Err(invalid(
+                "solveInequality() requires a relational expression",
+            ));
+        }
+        let set_id = zym_rules::solve_inequality(&arena, self.id, var);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), set_id))
     }
 
     /// The context-local numeric id behind this handle.
@@ -1220,5 +1454,92 @@ impl ZymExpr {
             Arc::clone(&self.ctx),
             zym_rules::subs(&arena, self.id, &resolved),
         ))
+    }
+}
+
+/// Canonical tag of a node kind.
+pub(crate) fn op_kind_tag(arena: &Arena, id: ExprId) -> &'static str {
+    match arena.op(id) {
+        Op::Zero => "Zero",
+        Op::Int => "Int",
+        Op::Rat => "Rat",
+        Op::Sym => "Sym",
+        Op::Add => "Add",
+        Op::Mul => "Mul",
+        Op::Pow => "Pow",
+        Op::Fun => "Fun",
+        Op::Ext => match arena.ext_of(id).map(|e| e.kind) {
+            Some(ExtKind::Relation) => "Relation",
+            Some(ExtKind::Logic) => "Logic",
+            Some(ExtKind::Set) => "Set",
+            Some(ExtKind::Piecewise) => "Piecewise",
+            Some(ExtKind::Integral) => "Integral",
+            Some(ExtKind::Limit) => "Limit",
+            Some(ExtKind::Sum) => "Sum",
+            Some(ExtKind::Product) => "Product",
+            Some(ExtKind::RootOf) => "RootOf",
+            Some(ExtKind::Complex) => "Complex",
+            Some(ExtKind::Float) => "Float",
+            Some(ExtKind::BigFloat) => "BigFloat",
+            Some(ExtKind::Const) => "Const",
+            Some(ExtKind::Special) => "Special",
+            Some(ExtKind::Order) => "Order",
+            Some(ExtKind::Parallel) => "Parallel",
+            None => "Ext",
+        },
+    }
+}
+
+fn fun_kind_name(kind: FunKind) -> &'static str {
+    match kind {
+        FunKind::Sin => "sin",
+        FunKind::Cos => "cos",
+        FunKind::Tan => "tan",
+        FunKind::Cot => "cot",
+        FunKind::Sec => "sec",
+        FunKind::Csc => "csc",
+        FunKind::Exp => "exp",
+        FunKind::Log => "log",
+        FunKind::Sqrt => "sqrt",
+        FunKind::Abs => "Abs",
+        FunKind::Sinh => "sinh",
+        FunKind::Cosh => "cosh",
+        FunKind::Tanh => "tanh",
+        FunKind::Asin => "asin",
+        FunKind::Atan => "atan",
+    }
+}
+
+fn const_id_name(id: ConstId) -> &'static str {
+    match id {
+        ConstId::Pi => "pi",
+        ConstId::E => "E",
+        ConstId::I => "I",
+        ConstId::Infinity => "oo",
+        ConstId::NegInfinity => "-oo",
+        ConstId::NaN => "nan",
+        ConstId::Zoo => "zoo",
+        ConstId::EulerGamma => "EulerGamma",
+        ConstId::Catalan => "Catalan",
+        ConstId::GoldenRatio => "GoldenRatio",
+    }
+}
+
+fn node_name(arena: &Arena, id: ExprId) -> Option<String> {
+    match arena.op(id) {
+        Op::Sym => Some(
+            arena
+                .symbols
+                .name(SymbolId(arena.node(id).payload))
+                .to_string(),
+        ),
+        Op::Fun => match arena.fun_kind(id) {
+            Some(kind) => Some(fun_kind_name(kind).to_string()),
+            None => arena
+                .fun_custom_symbol(id)
+                .map(|sym| arena.symbols.name(sym).to_string()),
+        },
+        Op::Ext => arena.const_id(id).map(|cid| const_id_name(cid).to_string()),
+        _ => None,
     }
 }

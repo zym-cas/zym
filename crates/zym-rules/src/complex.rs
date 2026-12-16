@@ -9,7 +9,21 @@
 
 use std::collections::HashMap;
 
-use zym_core::{Arena, ConstId, ExprId, ExtKind, FunKind, Op, Predicate, RegionKind, Tri};
+use zym_core::{
+    Arena, Assumptions, ConstId, ExprId, ExtKind, FunKind, Op, Predicate, RegionKind, SymbolId, Tri,
+};
+
+fn ask_pred(
+    arena: &Arena,
+    id: ExprId,
+    pred: Predicate,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> Tri {
+    match overrides {
+        Some(ov) => arena.ask_with(id, pred, ov),
+        None => arena.ask(id, pred),
+    }
+}
 
 const MAX_DECOMP_DEPTH: usize = 128;
 const MAX_POW_EXP: u64 = 64;
@@ -126,6 +140,7 @@ fn decompose(
     id: ExprId,
     memo: &mut Memo,
     depth: usize,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
 ) -> Option<(ExprId, ExprId)> {
     if let Some(hit) = memo.get(&id) {
         return *hit;
@@ -133,7 +148,7 @@ fn decompose(
     if depth > MAX_DECOMP_DEPTH {
         return None;
     }
-    let result = decompose_uncached(arena, region, id, memo, depth);
+    let result = decompose_uncached(arena, region, id, memo, depth, overrides);
     memo.insert(id, result);
     result
 }
@@ -144,8 +159,9 @@ fn decompose_uncached(
     id: ExprId,
     memo: &mut Memo,
     depth: usize,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
 ) -> Option<(ExprId, ExprId)> {
-    if arena.ask(id, Predicate::Real) == Tri::True {
+    if ask_pred(arena, id, Predicate::Real, overrides) == Tri::True {
         return Some((id, zero(arena, region)));
     }
     if arena.const_id(id) == Some(ConstId::I) {
@@ -155,7 +171,7 @@ fn decompose_uncached(
         Op::Add => {
             let mut total = (zero(arena, region), zero(arena, region));
             for &child in arena.children_of(id) {
-                let parts = decompose(arena, region, child, memo, depth + 1)?;
+                let parts = decompose(arena, region, child, memo, depth + 1, overrides)?;
                 total = cadd(arena, region, total, parts);
             }
             Some(total)
@@ -166,10 +182,10 @@ fn decompose_uncached(
             let mut complex = (one(arena, region), zero(arena, region));
             let mut saw_complex = false;
             for &child in arena.children_of(id) {
-                if arena.ask(child, Predicate::Real) == Tri::True {
+                if ask_pred(arena, child, Predicate::Real, overrides) == Tri::True {
                     scalar = arena.mul(region, &[scalar, child]);
                 } else {
-                    let parts = decompose(arena, region, child, memo, depth + 1)?;
+                    let parts = decompose(arena, region, child, memo, depth + 1, overrides)?;
                     complex = cmul(arena, region, complex, parts);
                     saw_complex = true;
                 }
@@ -198,7 +214,7 @@ fn decompose_uncached(
                 };
                 arena.coeff_to_i64(kind, c)
             })?;
-            let base = decompose(arena, region, children[0], memo, depth + 1)?;
+            let base = decompose(arena, region, children[0], memo, depth + 1, overrides)?;
             cpow_int(arena, region, base, exponent)
         }
         Op::Ext => {
@@ -215,7 +231,7 @@ fn decompose_uncached(
                     // 1 / sum(1/z_k); invert exactly once at the end.
                     let mut admittance = (zero(arena, region), zero(arena, region));
                     for &branch in arena.children_of(id) {
-                        let parts = decompose(arena, region, branch, memo, depth + 1)?;
+                        let parts = decompose(arena, region, branch, memo, depth + 1, overrides)?;
                         let inv = invert(arena, region, parts)?;
                         admittance = cadd(arena, region, admittance, inv);
                     }
@@ -232,7 +248,8 @@ fn decompose_uncached(
                         if children.len() != 1 {
                             return None;
                         }
-                        let (a, b) = decompose(arena, region, children[0], memo, depth + 1)?;
+                        let (a, b) =
+                            decompose(arena, region, children[0], memo, depth + 1, overrides)?;
                         if is_zero(arena, b) {
                             return Some((id, zero(arena, region)));
                         }
@@ -252,8 +269,14 @@ fn decompose_uncached(
                 let sym = arena.fun_custom_symbol(id)?;
                 let name = arena.symbols.name(sym);
                 if (name == "conjugate" || name == "conj") && arena.children_of(id).len() == 1 {
-                    let (re, im) =
-                        decompose(arena, region, arena.children_of(id)[0], memo, depth + 1)?;
+                    let (re, im) = decompose(
+                        arena,
+                        region,
+                        arena.children_of(id)[0],
+                        memo,
+                        depth + 1,
+                        overrides,
+                    )?;
                     Some((re, arena.neg(region, im)))
                 } else {
                     None
@@ -268,8 +291,27 @@ fn decompose_uncached(
 ///
 /// Opaque subexpressions become symbolic `re(z)` / `im(z)` nodes.
 pub fn as_real_imag(arena: &Arena, region: RegionKind, id: ExprId) -> (ExprId, ExprId) {
+    as_real_imag_impl(arena, region, id, None)
+}
+
+/// Splits `id` into `(real part, imaginary part)` with per-symbol overrides.
+pub fn as_real_imag_with(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: &HashMap<SymbolId, Assumptions>,
+) -> (ExprId, ExprId) {
+    as_real_imag_impl(arena, region, id, Some(overrides))
+}
+
+fn as_real_imag_impl(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> (ExprId, ExprId) {
     let mut memo = Memo::new();
-    match decompose(arena, region, id, &mut memo, 0) {
+    match decompose(arena, region, id, &mut memo, 0, overrides) {
         Some(parts) => parts,
         None => (
             custom(arena, region, "re", id),
@@ -280,8 +322,27 @@ pub fn as_real_imag(arena: &Arena, region: RegionKind, id: ExprId) -> (ExprId, E
 
 /// Real part, simplified when the input decomposes.
 pub fn re_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+    re_expr_impl(arena, region, id, None)
+}
+
+/// Real part with per-symbol assumption overrides.
+pub fn re_expr_with(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: &HashMap<SymbolId, Assumptions>,
+) -> ExprId {
+    re_expr_impl(arena, region, id, Some(overrides))
+}
+
+fn re_expr_impl(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     let mut memo = Memo::new();
-    match decompose(arena, region, id, &mut memo, 0) {
+    match decompose(arena, region, id, &mut memo, 0, overrides) {
         Some((re, _)) => re,
         None => custom(arena, region, "re", id),
     }
@@ -289,8 +350,27 @@ pub fn re_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
 
 /// Imaginary part, simplified when the input decomposes.
 pub fn im_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+    im_expr_impl(arena, region, id, None)
+}
+
+/// Imaginary part with per-symbol assumption overrides.
+pub fn im_expr_with(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: &HashMap<SymbolId, Assumptions>,
+) -> ExprId {
+    im_expr_impl(arena, region, id, Some(overrides))
+}
+
+fn im_expr_impl(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     let mut memo = Memo::new();
-    match decompose(arena, region, id, &mut memo, 0) {
+    match decompose(arena, region, id, &mut memo, 0, overrides) {
         Some((_, im)) => im,
         None => custom(arena, region, "im", id),
     }
@@ -298,8 +378,27 @@ pub fn im_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
 
 /// Complex conjugate, simplified when the input decomposes.
 pub fn conjugate_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+    conjugate_expr_impl(arena, region, id, None)
+}
+
+/// Complex conjugate with per-symbol assumption overrides.
+pub fn conjugate_expr_with(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: &HashMap<SymbolId, Assumptions>,
+) -> ExprId {
+    conjugate_expr_impl(arena, region, id, Some(overrides))
+}
+
+fn conjugate_expr_impl(
+    arena: &Arena,
+    region: RegionKind,
+    id: ExprId,
+    overrides: Option<&HashMap<SymbolId, Assumptions>>,
+) -> ExprId {
     let mut memo = Memo::new();
-    match decompose(arena, region, id, &mut memo, 0) {
+    match decompose(arena, region, id, &mut memo, 0, overrides) {
         Some((re, im)) => {
             if is_zero(arena, im) {
                 re
@@ -316,7 +415,7 @@ pub fn conjugate_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
 /// Argument, exact on obviously signed real values and otherwise symbolic.
 pub fn arg_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
     let mut memo = Memo::new();
-    if let Some((re, im)) = decompose(arena, region, id, &mut memo, 0) {
+    if let Some((re, im)) = decompose(arena, region, id, &mut memo, 0, None) {
         if is_zero(arena, im) {
             if is_zero(arena, re) {
                 return zero(arena, region);

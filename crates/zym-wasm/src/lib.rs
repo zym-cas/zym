@@ -59,6 +59,7 @@ pub use compiled::{WgslBindings, WgslDescriptor, ZymCompiledProgram, ZymSweepSes
 pub use context::{ArenaStats, ZymContext};
 #[cfg(feature = "dae")]
 pub use dae::{ZymDaeBuilder, ZymDaeModel};
+pub use error::{ZymParseDiagnostic, ZymParseResult};
 pub use expr::{ZymCancelResult, ZymExpr, ZymFactor, ZymRootOfParts};
 pub use matrix::{ZymIntMatrix, ZymMatrix};
 
@@ -82,6 +83,174 @@ pub fn parse(text: &str, circuit: Option<bool>, implicit_mul: Option<bool>) -> R
 #[wasm_bindgen(js_name = parseLatex)]
 pub fn parse_latex(text: &str, split_multichar_vars: Option<bool>) -> Result<ZymExpr> {
     global_context().parse_latex(text, split_multichar_vars)
+}
+
+/// Alias for `parseLatex` in the default context.
+#[wasm_bindgen(js_name = fromLatex)]
+pub fn from_latex(text: &str, split_multichar_vars: Option<bool>) -> Result<ZymExpr> {
+    global_context().from_latex(text, split_multichar_vars)
+}
+
+/// Non-throwing `parse` returning `{ ok, expr?, error? }` with UTF-16 spans.
+#[wasm_bindgen(js_name = parseChecked)]
+pub fn parse_checked(
+    text: &str,
+    circuit: Option<bool>,
+    implicit_mul: Option<bool>,
+) -> Result<ZymParseResult> {
+    global_context().parse_checked(text, circuit, implicit_mul)
+}
+
+/// Non-throwing `fromLatex` returning `{ ok, expr?, error? }` with UTF-16 spans.
+#[wasm_bindgen(js_name = fromLatexChecked)]
+pub fn from_latex_checked(
+    text: &str,
+    split_multichar_vars: Option<bool>,
+) -> Result<ZymParseResult> {
+    global_context().from_latex_checked(text, split_multichar_vars)
+}
+
+/// Alias for `fromLatexChecked`.
+#[wasm_bindgen(js_name = parseLatexChecked)]
+pub fn parse_latex_checked(
+    text: &str,
+    split_multichar_vars: Option<bool>,
+) -> Result<ZymParseResult> {
+    global_context().from_latex_checked(text, split_multichar_vars)
+}
+
+fn relation_top(op: zym_core::RelOp, lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    let ctx = resolve_ctx(&[lhs.clone(), rhs.clone()]);
+    let arena = ctx.read()?;
+    let l = coerce(&arena, &ctx, lhs, "relation lhs")?;
+    let r = coerce(&arena, &ctx, rhs, "relation rhs")?;
+    let id = arena.relation(RegionKind::Base, op, l, r);
+    Ok(Expr::new(Arc::clone(&ctx), id))
+}
+
+/// Relation `lhs == rhs` (uses operand context if any, else default context).
+#[wasm_bindgen]
+pub fn eq(lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    relation_top(zym_core::RelOp::Eq, lhs, rhs)
+}
+
+/// Relation `lhs != rhs`.
+#[wasm_bindgen]
+pub fn ne(lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    relation_top(zym_core::RelOp::Ne, lhs, rhs)
+}
+
+/// Relation `lhs < rhs`.
+#[wasm_bindgen]
+pub fn lt(lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    relation_top(zym_core::RelOp::Lt, lhs, rhs)
+}
+
+/// Relation `lhs <= rhs`.
+#[wasm_bindgen]
+pub fn le(lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    relation_top(zym_core::RelOp::Le, lhs, rhs)
+}
+
+/// Relation `lhs > rhs`.
+#[wasm_bindgen]
+pub fn gt(lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    relation_top(zym_core::RelOp::Gt, lhs, rhs)
+}
+
+/// Relation `lhs >= rhs`.
+#[wasm_bindgen]
+pub fn ge(lhs: &JsValue, rhs: &JsValue) -> Result<ZymExpr> {
+    relation_top(zym_core::RelOp::Ge, lhs, rhs)
+}
+
+/// Solves `exprOrRel` (expression `= 0` or `Relation`) for `var` (using `exprOrRel`'s context).
+#[wasm_bindgen]
+pub fn solve(expr_or_rel: &ZymExpr, var: &JsValue) -> Result<Vec<ZymExpr>> {
+    expr_or_rel.context().solve(expr_or_rel, var)
+}
+
+/// Solves univariate inequality/relation `rel` for `var` (using `rel`'s context).
+#[wasm_bindgen(js_name = solveInequality)]
+pub fn solve_inequality(rel: &ZymExpr, var: &JsValue) -> Result<ZymExpr> {
+    rel.context().solve_inequality(rel, var)
+}
+
+/// Declares `predicate` on `symbol` in the default context (or `symbol`'s context).
+#[wasm_bindgen]
+pub fn assume(symbol: &JsValue, predicate: &str) -> Result<()> {
+    let ctx = borrow(symbol)
+        .map(|e| e.context())
+        .unwrap_or_else(global_context);
+    ctx.assume(symbol, predicate)
+}
+
+/// Retracts `predicate` (or all predicates when omitted) on `symbol`.
+#[wasm_bindgen]
+pub fn unassume(symbol: &JsValue, predicate: Option<String>) -> Result<()> {
+    let ctx = borrow(symbol)
+        .map(|e| e.context())
+        .unwrap_or_else(global_context);
+    ctx.unassume(symbol, predicate)
+}
+
+/// Clears all requested assumptions in the default context.
+#[wasm_bindgen(js_name = clearAssumptions)]
+pub fn clear_assumptions() {
+    global_context().clear_assumptions();
+}
+
+/// Lists active assumptions in the default context.
+#[wasm_bindgen(js_name = listAssumptions)]
+pub fn list_assumptions() -> Result<JsValue> {
+    global_context().list_assumptions()
+}
+
+/// 3-valued predicate query on `expr` in its owning context.
+#[wasm_bindgen]
+pub fn ask(expr: &ZymExpr, predicate: &str) -> Result<Option<bool>> {
+    expr.ask(predicate)
+}
+
+/// Refines `expr` under its owning context's assumptions.
+#[wasm_bindgen]
+pub fn refine(expr: &ZymExpr) -> Result<ZymExpr> {
+    expr.refine()
+}
+
+/// Simplifies `expr` under its owning context's assumptions.
+#[wasm_bindgen(js_name = simplifyWithAssumptions)]
+pub fn simplify_with_assumptions(expr: &ZymExpr) -> Result<ZymExpr> {
+    expr.simplify_with_assumptions()
+}
+
+/// Builds a built-in or custom function node `name(args...)` in the first argument's context (or default).
+#[wasm_bindgen]
+pub fn func(name: &str, args: &js_sys::Array) -> Result<ZymExpr> {
+    let items: Vec<JsValue> = args.iter().collect();
+    let ctx = ZymContext::from_state(resolve_ctx(&items));
+    ctx.func(name, args)
+}
+
+/// Builds a `Piecewise((expr0, cond0), ...)` node.
+#[wasm_bindgen]
+pub fn piecewise(branches: &js_sys::Array) -> Result<ZymExpr> {
+    let mut flat = Vec::new();
+    for pair in branches.iter() {
+        if let Some(arr) = pair.dyn_ref::<js_sys::Array>() {
+            for v in arr.iter() {
+                flat.push(v);
+            }
+        }
+    }
+    let ctx = ZymContext::from_state(resolve_ctx(&flat));
+    ctx.piecewise(branches)
+}
+
+/// Interns a named constant (`pi`, `e`, `i`, `oo`, `-oo`, ...) in the default context.
+#[wasm_bindgen(js_name = constExpr)]
+pub fn const_expr(name: &str) -> Result<ZymExpr> {
+    global_context().const_expr(name)
 }
 
 /// `symbols("x y")` in the default context (always an array).
