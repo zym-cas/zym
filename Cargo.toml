@@ -143,6 +143,11 @@ name = "a1_symbolic_approx"
 path = "benches/a1_symbolic_approx.rs"
 harness = false
 
+[[bench]]
+name = "a2a_symbolic_approx"
+path = "benches/a2a_symbolic_approx.rs"
+harness = false
+
 [workspace.package]
 version = "0.3.0"
 edition = "2021"

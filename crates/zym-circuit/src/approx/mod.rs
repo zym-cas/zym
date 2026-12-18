@@ -15,22 +15,28 @@
 
 pub mod analog_ic;
 pub(crate) mod generalized_sag;
+pub mod loop_stability;
 pub mod power_ssa;
 pub mod report;
 pub mod rf_osc;
 pub(crate) mod sbg;
+pub mod switched_cap;
 
 pub use analog_ic::{approx_analog_ic, approx_analog_ic_from_plans, AnalogIcRequest};
+pub use loop_stability::{
+    approx_loop_stability, approx_loop_stability_from_plan, LoopStabilityRequest,
+};
 pub use power_ssa::{approx_power_ssa, approx_power_ssa_from_plan, PowerSsaRequest};
 pub use report::{
     ActiveRegime, AnalogIcApproxResult, ApproxConfig, ApproxReport, DropStage, DroppedTerm,
-    OscLeesonApproxResult, PelgromParams, PowerSsaApproxResult, RfDriveConvention,
-    RfIip3ApproxResult, SensitivityEntry, SymbolLevel,
+    LoopStabilityApproxResult, OscLeesonApproxResult, PelgromParams, PowerSsaApproxResult,
+    RfDriveConvention, RfIip3ApproxResult, SensitivityEntry, SwitchedCapApproxResult, SymbolLevel,
 };
 pub use rf_osc::{
     approx_osc_leeson, approx_osc_leeson_from_plan, approx_rf_iip3, approx_rf_iip3_from_plan,
     extract_device_taylor3_at_dc, OscLeesonRequest, RfIip3Request,
 };
+pub use switched_cap::{approx_switched_cap, approx_switched_cap_from_plans, SwitchedCapRequest};
 
 #[cfg(test)]
 mod tests {

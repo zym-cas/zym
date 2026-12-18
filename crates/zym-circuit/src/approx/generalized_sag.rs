@@ -576,22 +576,22 @@ fn node_idx_postorder(arena: &Arena, root: ExprId) -> (Vec<ExprId>, HashMap<Expr
     (order, idx_map)
 }
 
-/// Evaluates `root` over an angular-frequency grid `omegas`, choosing the
+/// Evaluates `root` at complex points `pts` for `var_name`, choosing the
 /// zero-compile single-pass DAG evaluator for `<= 64` points and `zym_jit::FlatProgram`
 /// above 64 points.
-pub(crate) fn eval_expr_complex_grid(
+pub(crate) fn eval_expr_complex_pts(
     arena: &Arena,
     root: ExprId,
     bindings: &HashMap<String, f64>,
-    s_name: &str,
-    omegas: &[f64],
+    var_name: &str,
+    pts: &[[f64; 2]],
 ) -> Result<Vec<[f64; 2]>, CircuitError> {
-    if omegas.is_empty() {
+    if pts.is_empty() {
         return Ok(Vec::new());
     }
-    if omegas.len() <= 64 {
-        let m = omegas.len();
-        let s_sym = arena.symbols.lookup(s_name);
+    if pts.len() <= 64 {
+        let m = pts.len();
+        let s_sym = arena.symbols.lookup(var_name);
         let sym_map = build_sym_bindings(arena, bindings);
         let (order, idx_map) = node_idx_postorder(arena, root);
         let n_nodes = order.len();
@@ -737,9 +737,7 @@ pub(crate) fn eval_expr_complex_grid(
             let id = order[ni];
             match arena.op(id) {
                 Op::Sym => {
-                    for (k, &w) in omegas.iter().enumerate() {
-                        dyn_grid[dp * m + k] = [0.0, w];
-                    }
+                    dyn_grid[dp * m..(dp + 1) * m].copy_from_slice(pts);
                 }
                 Op::Add => {
                     let ch = arena.children_of(id);
@@ -815,7 +813,7 @@ pub(crate) fn eval_expr_complex_grid(
     } else {
         root
     };
-    let s_sym = arena.symbol(s_name);
+    let s_sym = arena.symbol(var_name);
     let syms = zym_rules::collect_symbols(arena, &[expanded]);
     let mut params = Vec::new();
     let mut param_vals = Vec::new();
@@ -831,13 +829,26 @@ pub(crate) fn eval_expr_complex_grid(
         param_vals.push(val);
     }
     let prog = zym_jit::compile_multi(arena, &[expanded], &[s_sym], &params)?;
-    let mut vars: Vec<[f64; 2]> = Vec::with_capacity(omegas.len());
-    for &w in omegas {
-        vars.push([0.0, w]);
-    }
-    let mut out = vec![[0.0, 0.0]; omegas.len()];
-    prog.eval_multi_complex_aos_into(&[&vars], &param_vals, &mut [&mut out])?;
+    let mut out = vec![[0.0, 0.0]; pts.len()];
+    prog.eval_multi_complex_aos_into(&[pts], &param_vals, &mut [&mut out])?;
     Ok(out)
+}
+
+/// Evaluates `root` over an angular-frequency grid `omegas`, choosing the
+/// zero-compile single-pass DAG evaluator for `<= 64` points and `zym_jit::FlatProgram`
+/// above 64 points.
+pub(crate) fn eval_expr_complex_grid(
+    arena: &Arena,
+    root: ExprId,
+    bindings: &HashMap<String, f64>,
+    s_name: &str,
+    omegas: &[f64],
+) -> Result<Vec<[f64; 2]>, CircuitError> {
+    if omegas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pts: Vec<[f64; 2]> = omegas.iter().map(|&w| [0.0, w]).collect();
+    eval_expr_complex_pts(arena, root, bindings, s_name, &pts)
 }
 
 // ----------------------------------------------------------------------
@@ -3202,6 +3213,81 @@ pub(crate) fn sag_prune_transfer_fast_with_state(
     max_err_db: Option<f64>,
     max_terms: usize,
 ) -> Result<TransferSagResult, CircuitError> {
+    let rel_floor = (max_rel_error * 0.05).clamp(5e-4, 2e-3);
+    sag_prune_transfer_fast_impl(
+        work_arena,
+        num_raw,
+        den_raw,
+        s_sym,
+        sym_map,
+        memo,
+        stack,
+        dist_memo,
+        omegas,
+        oracle_h,
+        max_rel_error,
+        max_err_db,
+        max_terms,
+        rel_floor,
+        rel_floor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sag_prune_transfer_fast_with_den_floor(
+    work_arena: &Arena,
+    num_raw: ExprId,
+    den_raw: ExprId,
+    s_sym: SymbolId,
+    sym_map: &HashMap<SymbolId, f64>,
+    memo: &mut HashMap<ExprId, f64>,
+    stack: &mut Vec<(ExprId, bool)>,
+    dist_memo: &mut HashMap<ExprId, Vec<FlatMonomial>>,
+    omegas: &[f64],
+    oracle_h: &[[f64; 2]],
+    max_rel_error: f64,
+    max_err_db: Option<f64>,
+    max_terms: usize,
+    den_rel_floor: f64,
+) -> Result<TransferSagResult, CircuitError> {
+    let num_rel_floor = (max_rel_error * 0.05).clamp(5e-4, 2e-3);
+    sag_prune_transfer_fast_impl(
+        work_arena,
+        num_raw,
+        den_raw,
+        s_sym,
+        sym_map,
+        memo,
+        stack,
+        dist_memo,
+        omegas,
+        oracle_h,
+        max_rel_error,
+        max_err_db,
+        max_terms,
+        num_rel_floor,
+        den_rel_floor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sag_prune_transfer_fast_impl(
+    work_arena: &Arena,
+    num_raw: ExprId,
+    den_raw: ExprId,
+    s_sym: SymbolId,
+    sym_map: &HashMap<SymbolId, f64>,
+    memo: &mut HashMap<ExprId, f64>,
+    stack: &mut Vec<(ExprId, bool)>,
+    dist_memo: &mut HashMap<ExprId, Vec<FlatMonomial>>,
+    omegas: &[f64],
+    oracle_h: &[[f64; 2]],
+    max_rel_error: f64,
+    max_err_db: Option<f64>,
+    max_terms: usize,
+    num_rel_floor: f64,
+    den_rel_floor: f64,
+) -> Result<TransferSagResult, CircuitError> {
     let num_exp = num_raw;
     let den_exp = den_raw;
 
@@ -3211,39 +3297,40 @@ pub(crate) fn sag_prune_transfer_fast_with_state(
         k: usize,
         mon: FlatMonomial,
     }
-    let rel_floor = (max_rel_error * 0.05).clamp(5e-4, 2e-3);
     let mut terms: Vec<TTerm> = Vec::with_capacity(64);
     let mut hit_cap = false;
     let mut bump: Vec<(u16, FlatMonomial)> = Vec::with_capacity(256);
     let mut flat_poly_memo: HashMap<ExprId, FlatPolyRef> = HashMap::with_capacity(64);
 
+    let n_ref_opt = collect_flat_poly_in_s_bump(
+        work_arena,
+        num_exp,
+        s_sym,
+        max_terms,
+        sym_map,
+        memo,
+        stack,
+        num_rel_floor,
+        &mut bump,
+        &mut flat_poly_memo,
+    );
+    if (den_rel_floor - num_rel_floor).abs() > 1e-15 {
+        flat_poly_memo.clear();
+    }
+    let d_ref_opt = collect_flat_poly_in_s_bump(
+        work_arena,
+        den_exp,
+        s_sym,
+        max_terms,
+        sym_map,
+        memo,
+        stack,
+        den_rel_floor,
+        &mut bump,
+        &mut flat_poly_memo,
+    );
     let (n_num_powers, n_den_powers, ncoef, dcoef): (usize, usize, Vec<ExprId>, Vec<ExprId>) =
-        if let (Some(n_ref), Some(d_ref)) = (
-            collect_flat_poly_in_s_bump(
-                work_arena,
-                num_exp,
-                s_sym,
-                max_terms,
-                sym_map,
-                memo,
-                stack,
-                rel_floor,
-                &mut bump,
-                &mut flat_poly_memo,
-            ),
-            collect_flat_poly_in_s_bump(
-                work_arena,
-                den_exp,
-                s_sym,
-                max_terms,
-                sym_map,
-                memo,
-                stack,
-                rel_floor,
-                &mut bump,
-                &mut flat_poly_memo,
-            ),
-        ) {
+        if let (Some(n_ref), Some(d_ref)) = (n_ref_opt, d_ref_opt) {
             if d_ref.len == 0 {
                 return Err(CircuitError::Singular);
             }
@@ -3315,6 +3402,14 @@ pub(crate) fn sag_prune_transfer_fast_with_state(
                 return Err(CircuitError::Singular);
             }
             'collect: for (side, coeffs) in [(0u8, &ncoef), (1u8, &dcoef)] {
+                if side == 1 && (den_rel_floor - num_rel_floor).abs() > 1e-15 {
+                    dist_memo.clear();
+                }
+                let side_floor = if side == 0 {
+                    num_rel_floor
+                } else {
+                    den_rel_floor
+                };
                 for (k, &c) in coeffs.iter().enumerate() {
                     if c == ExprId::ZERO {
                         continue;
@@ -3326,7 +3421,7 @@ pub(crate) fn sag_prune_transfer_fast_with_state(
                         sym_map,
                         memo,
                         stack,
-                        rel_floor,
+                        side_floor,
                         dist_memo,
                     ) else {
                         hit_cap = true;

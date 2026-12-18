@@ -975,6 +975,7 @@ pub fn approx_analog_ic_from_plans(
         latex: h_latex,
         rel_error: max_rel_h,
         err_db: Some(max_db_h),
+        err_deg: None,
         oracle_value: ac_oracle
             .first()
             .map_or(dc_gain_oracle, |c| c[0].hypot(c[1])),
@@ -1102,6 +1103,7 @@ pub fn approx_analog_ic_from_plans(
         latex: dc_latex,
         rel_error: dc_rel,
         err_db: Some(dc_db),
+        err_deg: None,
         oracle_value: dc_gain_oracle,
         approx_value: h_dc_val,
         active_regime: active_regime.clone(),
@@ -1361,7 +1363,7 @@ fn poly_roots_from_integers(coeffs: &[malachite_nz::integer::Integer]) -> Vec<[f
     find_poly_roots_aberth(&fcoeffs)
 }
 
-fn find_poly_roots_aberth(coeffs_asc: &[f64]) -> Vec<[f64; 2]> {
+pub(crate) fn find_poly_roots_aberth(coeffs_asc: &[f64]) -> Vec<[f64; 2]> {
     let max_c = coeffs_asc.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
     if max_c == 0.0 {
         return Vec::new();
@@ -1634,6 +1636,7 @@ fn extract_poles_and_zeros(
                     latex,
                     rel_error: rel,
                     err_db: Some(mag_err_db(approx_val, r_curr_mag)),
+                    err_deg: None,
                     oracle_value: r_curr_mag,
                     approx_value: approx_val,
                     active_regime: active_regime.clone(),
@@ -1749,6 +1752,7 @@ fn extract_poles_and_zeros(
                     latex,
                     rel_error: rel,
                     err_db: Some(db),
+                    err_deg: None,
                     oracle_value: oracle_real,
                     approx_value: approx_val,
                     active_regime: active_regime.clone(),
@@ -2060,6 +2064,7 @@ where
         latex,
         rel_error: rel,
         err_db: Some(db),
+        err_deg: None,
         oracle_value: oracle_val,
         approx_value: approx_val,
         active_regime: active_regime.clone(),
@@ -2259,6 +2264,7 @@ fn build_mismatch_report(
         latex,
         rel_error: rel,
         err_db: None,
+        err_deg: None,
         oracle_value: oracle_vos2,
         approx_value: approx_val,
         active_regime: active_regime.clone(),

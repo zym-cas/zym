@@ -304,3 +304,224 @@ def test_template3_osc_leeson_and_rf_iip3_and_taylor3():
     assert rf_res.iip3_dbm.certified
     assert abs(rf_res.iip3_v.approx_value - math.sqrt(8.0) * vt_val) < 1e-9
     assert isinstance(rf_res.iip3_v.formula + ctx.symbol("margin"), zym.Expr)
+
+
+def test_template2_sepic_4th_order_topology_agnostic():
+    period = 5.0e-6
+    duty = 0.40
+    ctx = zym.Context()
+    net = zym.NonlinearNetlist(ctx)
+    vin = net.node("vin")
+    ctrl = net.node("ctrl")
+    sw = net.node("sw")
+    d_an = net.node("d_an")
+    vout = net.node("vout")
+
+    net.add_vsrc(vin, 0, 12.0)
+    net.add_vsrc_waveform(
+        ctrl,
+        0,
+        {
+            "type": "pulse",
+            "v1": 0.0,
+            "v2": 5.0,
+            "delay": 0.04 * period,
+            "rise": 0.008 * period,
+            "fall": 0.008 * period,
+            "width": (duty - 0.008) * period,
+            "period": period,
+        },
+    )
+    net.add_inductor(vin, sw, 200.0e-6)
+    net.add_smooth_switch(sw, 0, ctrl, 0, 5e-3, 1.0e6, 2.5, 0.2)
+    net.add_capacitor(sw, d_an, 10.0e-6)
+    net.add_inductor(d_an, 0, 200.0e-6)
+    net.add_diode(d_an, vout, 5e-3, 0.01)
+    net.add_capacitor(vout, 0, 47.0e-6)
+    net.add_resistor(vout, 0, 10.0)
+
+    pss = net.compile_shooting_pss_plan(
+        period,
+        steps_per_period=128,
+        min_edge_steps=4,
+        method="trap",
+        rannacher_steps=2,
+        linear_solver="direct_monodromy",
+        abs_tol_v=1e-11,
+        rel_tol_v=1e-11,
+    )
+    sol = pss.solve_single()
+    assert sol["converged"]
+
+    res = zym.approx_power_ssa_from_plan(net, pss, sol["traj"], vout, 0)
+    assert res.state_count == 4
+    assert res.conversion_ratio.active_regime == "power_ccm"
+    assert res.conversion_ratio.certified
+    expected_m = duty / (1.0 - duty)
+    assert abs((res.conversion_ratio.approx_value - expected_m) / expected_m) < 0.02
+    assert len(res.inductor_ripples) == 2
+    assert all(rep.certified for _, rep in res.inductor_ripples)
+    assert res.rhp_zero is not None and res.rhp_zero.certified
+    assert isinstance(res.conversion_ratio.formula + ctx.symbol("m_pad"), zym.Expr)
+
+
+def test_template4_loop_stability_tian_borrowed_and_one_shot():
+    ctx = zym.Context()
+    cfg = zym.ApproxConfig(max_err_deg=3.0)
+    assert cfg.max_err_deg == 3.0
+    cfg.max_err_deg = 2.5
+    assert cfg.max_err_deg == 2.5
+    cfg.max_err_deg = 3.0
+
+    net = zym.NonlinearNetlist(ctx)
+    vdd = net.node("vdd")
+    vbias = net.node("vbias")
+    inp = net.node("inp")
+    inn = net.node("inn")
+    tail = net.node("tail")
+    d1 = net.node("d1")
+    out1 = net.node("out1")
+    out = net.node("out")
+
+    net.add_vsrc(vdd, 0, 1.8)
+    net.add_vsrc(vbias, 0, 0.68)
+    net.add_vsrc(inn, 0, 0.90)
+    probe_idx = net.add_vsrc(out, inp, 0.0)
+
+    def add_mos(d, g, s, b, pol, w, l):
+        net.add_ekv_mos(
+            d,
+            g,
+            s,
+            b,
+            w=w,
+            l=l,
+            kp=1.8e-4,
+            vto=0.45,
+            lambda_expr=0.05,
+            cox=8.5e-3,
+            cgso=2.0e-10,
+            cgdo=2.0e-10,
+            pmos=(pol == "pmos"),
+        )
+
+    add_mos(vbias, vbias, 0, 0, "nmos", 20.0e-6, 1.0e-6)
+    add_mos(tail, vbias, 0, 0, "nmos", 40.0e-6, 1.0e-6)
+    add_mos(d1, inp, tail, 0, "nmos", 30.0e-6, 0.5e-6)
+    add_mos(out1, inn, tail, 0, "nmos", 30.0e-6, 0.5e-6)
+    add_mos(d1, d1, vdd, vdd, "pmos", 25.0e-6, 0.5e-6)
+    add_mos(out1, d1, vdd, vdd, "pmos", 25.0e-6, 0.5e-6)
+    add_mos(out, out1, vdd, vdd, "pmos", 120.0e-6, 0.5e-6)
+    add_mos(out, vbias, 0, 0, "nmos", 40.0e-6, 1.0e-6)
+    net.add_capacitor(out1, out, 10.0e-12)
+    net.add_capacitor(out, 0, 2.0e-12)
+
+    res1 = zym.approx_loop_stability(
+        net,
+        break_elem=probe_idx,
+        f_min=1.0,
+        f_max=1.0e9,
+        config=cfg,
+    )
+    assert res1.loop_gain.certified
+    assert res1.dc_loop_gain.certified
+    assert res1.loop_gain.active_regime.startswith("loop_stable")
+    assert res1.ugf_hz is not None and res1.ugf_hz.certified
+    assert res1.phase_margin_deg is not None and res1.phase_margin_deg.certified
+    assert res1.phase_margin_deg.err_deg is not None and res1.phase_margin_deg.err_deg <= 3.0
+    assert res1.phase_margin_deg._repr_latex_() == f"$${res1.phase_margin_deg.latex}$$"
+    assert isinstance(res1.phase_margin_deg.formula + ctx.symbol("pm_pad"), zym.Expr)
+
+    dc_plan = net.compile_dc_plan()
+    dc_x = dc_plan.solve_single()
+    res2 = zym.approx_loop_stability_from_plan(
+        net,
+        dc_plan,
+        dc_x,
+        break_elem=probe_idx,
+        f_min=1.0,
+        f_max=1.0e9,
+        config=cfg,
+    )
+    assert res2.loop_gain.certified
+    assert res2.phase_margin_deg is not None and res2.phase_margin_deg.certified
+    assert abs(res2.phase_margin_deg.approx_value - res1.phase_margin_deg.approx_value) < 1e-9
+
+
+def test_template5_switched_cap_borrowed_and_one_shot():
+    f_clk = 1.0e6
+    r_on = 40.0e3
+    ctx = zym.Context()
+    net = zym.NonlinearNetlist(ctx)
+    vin = net.node("vin")
+    n_l = net.node("n_l")
+    n_r = net.node("n_r")
+    n_pl = net.node("n_pl")
+    n_pr = net.node("n_pr")
+    vsum = net.node("vsum")
+    vout = net.node("vout")
+    clk1 = net.node("clk1")
+    clk2 = net.node("clk2")
+
+    net.add_vsrc_sine(clk1, 0, 0.0, 2.0, f_clk, 0.0, 0.0, 0.0)
+    net.add_vsrc_sine(clk2, 0, 0.0, 2.0, f_clk, 0.0, 0.0, 180.0)
+    in_src = net.add_vsrc(vin, 0, 0.0)
+    for p, n in [(vin, n_l), (n_r, 0), (vout, n_pl), (n_pr, 0)]:
+        net.add_smooth_switch(p, n, clk1, 0, r_on, 1.0e9, 0.6, 0.15)
+    for p, n in [(n_l, 0), (n_r, vsum), (n_pl, vsum), (n_pr, 0)]:
+        net.add_smooth_switch(p, n, clk2, 0, r_on, 1.0e9, 0.6, 0.15)
+    net.add_capacitor(n_l, n_r, 1.0e-12)
+    net.add_capacitor(n_pl, n_pr, 1.0e-12)
+    net.add_capacitor(vsum, vout, 5.0e-12)
+    net.add_vcvs(vout, 0, 0, vsum, 1.0e4)
+    net.add_resistor(vsum, 0, 1.0e9)
+    net.add_resistor(vout, 0, 1.0e9)
+
+    f_grid = [2.0e4, 8.0e4, 2.0e5]
+    res1 = zym.approx_switched_cap(
+        net,
+        in_src,
+        vout,
+        0,
+        f_clk,
+        7,
+        f_sig_grid=f_grid,
+        max_iters=80,
+    )
+    assert res1.transfer_z.active_regime == "sc_complete_settling"
+    assert res1.settling_ratio >= 5.0
+    assert res1.transfer_z.certified
+    assert res1.dc_gain.certified
+    assert res1.eq_resistance is not None and res1.eq_resistance.certified
+    assert res1.ktc_noise_var is not None and res1.ktc_noise_var.certified
+    assert res1.transfer_z._repr_latex_() == f"$${res1.transfer_z.latex}$$"
+    assert isinstance(res1.transfer_z.formula + ctx.symbol("z_pad"), zym.Expr)
+
+    pac_plan = net.compile_hb_pac_plan(
+        f_clk,
+        7,
+        [vout - 1],
+        input_source=in_src,
+        max_iters=80,
+    )
+    pnoise_plan = net.compile_hb_pnoise_plan(
+        f_clk,
+        7,
+        vout,
+        0,
+        input_source=in_src,
+        max_iters=80,
+    )
+    res2 = zym.approx_switched_cap_from_plans(
+        net,
+        pac_plan,
+        in_src,
+        vout,
+        0,
+        f_clk,
+        pnoise_plan=pnoise_plan,
+        f_sig_grid=f_grid,
+    )
+    assert res2.transfer_z.certified
+    assert res2.ktc_noise_var is not None and res2.ktc_noise_var.certified
+    assert abs(res2.ktc_noise_var.approx_value - res1.ktc_noise_var.approx_value) < 1e-18

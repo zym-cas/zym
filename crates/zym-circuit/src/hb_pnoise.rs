@@ -1272,6 +1272,11 @@ impl HbPnoisePlan {
     }
 
     #[inline]
+    pub fn input_source(&self) -> Option<usize> {
+        self.cfg.input_source
+    }
+
+    #[inline]
     pub fn num_noise_sources(&self) -> usize {
         self.noise.num_sources()
     }

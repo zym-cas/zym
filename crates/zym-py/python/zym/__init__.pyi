@@ -2217,6 +2217,7 @@ class ApproxConfig:
         *,
         max_rel_error: float = ...,
         max_err_db: Optional[float] = ...,
+        max_err_deg: Optional[float] = ...,
         sbg_error_fraction: float = ...,
         max_reduced_nodes: int = ...,
         max_symbolic_terms: int = ...,
@@ -2232,6 +2233,10 @@ class ApproxConfig:
     def max_err_db(self) -> Optional[float]: ...
     @max_err_db.setter
     def max_err_db(self, value: Optional[float]) -> None: ...
+    @property
+    def max_err_deg(self) -> Optional[float]: ...
+    @max_err_deg.setter
+    def max_err_deg(self, value: Optional[float]) -> None: ...
     @property
     def sbg_error_fraction(self) -> float: ...
     @sbg_error_fraction.setter
@@ -2317,6 +2322,8 @@ class ApproxReport:
     @property
     def err_db(self) -> Optional[float]: ...
     @property
+    def err_deg(self) -> Optional[float]: ...
+    @property
     def oracle_value(self) -> float: ...
     @property
     def approx_value(self) -> float: ...
@@ -2360,6 +2367,46 @@ class PowerSsaApproxResult:
     def inductor_ripple(self) -> ApproxReport: ...
     @property
     def output_ripple(self) -> ApproxReport: ...
+    @property
+    def inductor_ripples(self) -> list[tuple[str, ApproxReport]]: ...
+    @property
+    def state_count(self) -> int: ...
+
+
+class LoopStabilityApproxResult:
+    @property
+    def loop_gain(self) -> ApproxReport: ...
+    @property
+    def dc_loop_gain(self) -> ApproxReport: ...
+    @property
+    def ugf_hz(self) -> Optional[ApproxReport]: ...
+    @property
+    def phase_margin_deg(self) -> Optional[ApproxReport]: ...
+    @property
+    def gain_margin_db(self) -> Optional[ApproxReport]: ...
+    @property
+    def dominant_poles(self) -> list[ApproxReport]: ...
+    @property
+    def dominant_zeros(self) -> list[ApproxReport]: ...
+    @property
+    def bidirectional_used(self) -> bool: ...
+    @property
+    def reverse_ratio(self) -> float: ...
+    def _repr_latex_(self) -> str: ...
+
+
+class SwitchedCapApproxResult:
+    @property
+    def transfer_z(self) -> ApproxReport: ...
+    @property
+    def dc_gain(self) -> ApproxReport: ...
+    @property
+    def eq_resistance(self) -> Optional[ApproxReport]: ...
+    @property
+    def ktc_noise_var(self) -> Optional[ApproxReport]: ...
+    @property
+    def settling_ratio(self) -> float: ...
+    def _repr_latex_(self) -> str: ...
 
 
 class OscLeesonApproxResult:
@@ -2558,6 +2605,86 @@ def approx_rf_iip3_from_plan(
     params: Optional[Any] = ...,
     config: Optional[ApproxConfig] = ...,
 ) -> RfIip3ApproxResult: ...
+
+
+def approx_loop_stability(
+    netlist: NonlinearNetlist,
+    *,
+    break_elem: Optional[int] = ...,
+    break_node: Optional[int] = ...,
+    downstream_elems: Optional[list[int]] = ...,
+    f_min: float = ...,
+    f_max: float = ...,
+    n_grid: int = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> LoopStabilityApproxResult: ...
+
+
+def approx_loop_stability_from_plan(
+    netlist: NonlinearNetlist,
+    dc_plan: NonlinearDcPlan,
+    dc_x: Any,
+    *,
+    break_elem: Optional[int] = ...,
+    break_node: Optional[int] = ...,
+    downstream_elems: Optional[list[int]] = ...,
+    f_min: float = ...,
+    f_max: float = ...,
+    n_grid: int = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> LoopStabilityApproxResult: ...
+
+
+def approx_switched_cap(
+    netlist: NonlinearNetlist,
+    in_source: int,
+    out_p: int,
+    out_n: int = ...,
+    f_clk: float = ...,
+    harmonics: int = ...,
+    *,
+    phi1_switches: Optional[list[int]] = ...,
+    phi2_switches: Optional[list[int]] = ...,
+    f_sig_grid: Optional[Any] = ...,
+    temp_k: float = ...,
+    compute_ktc_noise: bool = ...,
+    n_samples: Optional[int] = ...,
+    linear_solver: str = ...,
+    max_iters: int = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    abs_tol_i: float = ...,
+    max_step_v: float = ...,
+    gmin: float = ...,
+    dc_warm_start: bool = ...,
+    enable_continuation: bool = ...,
+    gmres_tol: float = ...,
+    gmres_max_iters: int = ...,
+    mode: str = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> SwitchedCapApproxResult: ...
+
+
+def approx_switched_cap_from_plans(
+    netlist: NonlinearNetlist,
+    pac_plan: HbPacPlan,
+    in_source: int,
+    out_p: int,
+    out_n: int = ...,
+    f_clk: float = ...,
+    *,
+    pnoise_plan: Optional[HbPnoisePlan] = ...,
+    phi1_switches: Optional[list[int]] = ...,
+    phi2_switches: Optional[list[int]] = ...,
+    f_sig_grid: Optional[Any] = ...,
+    temp_k: float = ...,
+    compute_ktc_noise: bool = ...,
+    params: Optional[Any] = ...,
+    config: Optional[ApproxConfig] = ...,
+) -> SwitchedCapApproxResult: ...
 
 
 def extract_device_taylor3_at_dc(

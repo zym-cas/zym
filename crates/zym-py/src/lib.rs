@@ -639,6 +639,8 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<approx::PyPowerSsaApproxResult>()?;
     m.add_class::<approx::PyOscLeesonApproxResult>()?;
     m.add_class::<approx::PyRfIip3ApproxResult>()?;
+    m.add_class::<approx::PyLoopStabilityApproxResult>()?;
+    m.add_class::<approx::PySwitchedCapApproxResult>()?;
     m.add_class::<dae::PyParamBinding>()?;
     m.add_class::<dae::PyKernelTemplateDef>()?;
     m.add_class::<dae::PyDaeBuilder>()?;
@@ -704,6 +706,13 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(approx::approx_osc_leeson_from_plan, m)?)?;
     m.add_function(wrap_pyfunction!(approx::approx_rf_iip3, m)?)?;
     m.add_function(wrap_pyfunction!(approx::approx_rf_iip3_from_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_loop_stability, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        approx::approx_loop_stability_from_plan,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_switched_cap, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::approx_switched_cap_from_plans, m)?)?;
     m.add_function(wrap_pyfunction!(approx::extract_device_taylor3_at_dc, m)?)?;
     m.add("CANCEL_MAX_OPS", zym_rules::CANCEL_MAX_OPS)?;
     m.add("CANCEL_MAX_TERMS", zym_rules::CANCEL_MAX_TERMS)?;

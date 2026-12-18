@@ -1817,7 +1817,7 @@ fn mat_det_3x3(arena: &Arena, m: &[ExprId]) -> ExprId {
     sym_add(arena, sym_sub(arena, t0, t1), t2)
 }
 
-fn sparse_laplace_det_rec(
+pub(crate) fn sparse_laplace_det_rec(
     arena: &Arena,
     entries: &[ExprId],
     n: usize,
@@ -1857,7 +1857,7 @@ fn sparse_laplace_det_rec(
     acc
 }
 
-fn sparse_laplace_det(arena: &Arena, entries: &[ExprId], n: usize) -> ExprId {
+pub(crate) fn sparse_laplace_det(arena: &Arena, entries: &[ExprId], n: usize) -> ExprId {
     let mut memo = vec![None; 1usize << n];
     let full_mask = ((1u32 << n) - 1) as u16;
     sparse_laplace_det_rec(arena, entries, n, 0, full_mask, &mut memo)

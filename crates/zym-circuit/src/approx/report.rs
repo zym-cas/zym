@@ -42,6 +42,15 @@ pub enum ActiveRegime {
     RfWeakCubic,
     RfModerateCompression,
     RfStrongCompression,
+    LoopStable {
+        pm_deg_tenths: i32,
+    },
+    LoopMarginallyStable,
+    LoopUnstable,
+    LoopNoCrossover,
+    ScCompleteSettling,
+    ScIncompleteSettling,
+    ScFiniteOpampGain,
 }
 
 impl ActiveRegime {
@@ -60,6 +69,15 @@ impl ActiveRegime {
             Self::RfWeakCubic => "rf_weak_cubic".to_string(),
             Self::RfModerateCompression => "rf_moderate_compression".to_string(),
             Self::RfStrongCompression => "rf_strong_compression".to_string(),
+            Self::LoopStable { pm_deg_tenths } => {
+                format!("loop_stable:pm={:.1}deg", *pm_deg_tenths as f64 / 10.0)
+            }
+            Self::LoopMarginallyStable => "loop_marginally_stable".to_string(),
+            Self::LoopUnstable => "loop_unstable".to_string(),
+            Self::LoopNoCrossover => "loop_no_crossover".to_string(),
+            Self::ScCompleteSettling => "sc_complete_settling".to_string(),
+            Self::ScIncompleteSettling => "sc_incomplete_settling".to_string(),
+            Self::ScFiniteOpampGain => "sc_finite_opamp_gain".to_string(),
         }
     }
 }
@@ -106,6 +124,8 @@ pub struct ApproxConfig {
     pub max_rel_error: f64,
     /// Maximum allowed error in dB for Bode/PNOISE/IIP3 (default `Some(0.5)`).
     pub max_err_db: Option<f64>,
+    /// Maximum allowed angular error in degrees for phase margin (default `Some(3.0)`).
+    pub max_err_deg: Option<f64>,
     /// Fraction of the error budget reserved for Stage-2 SBG pruning (default `0.5`).
     pub sbg_error_fraction: f64,
     /// Hard circuit breaker on reduced node count before symbolic stamping (default `10`).
@@ -125,6 +145,7 @@ impl Default for ApproxConfig {
         Self {
             max_rel_error: 0.05,
             max_err_db: Some(0.5),
+            max_err_deg: Some(3.0),
             sbg_error_fraction: 0.5,
             max_reduced_nodes: 10,
             max_symbolic_terms: 512,
@@ -143,12 +164,13 @@ pub struct ApproxReport {
     pub latex: String,
     pub rel_error: f64,
     pub err_db: Option<f64>,
+    pub err_deg: Option<f64>,
     pub oracle_value: f64,
     pub approx_value: f64,
     pub active_regime: ActiveRegime,
     /// Distance to CCM/DCM boundary, P1dB compression, or saturation edge.
     pub regime_margin: Option<f64>,
-    /// True iff `rel_error <= max_rel_error` (and `err_db <= max_err_db` when set) and regime is valid.
+    /// True iff `rel_error <= max_rel_error` (and `err_db <= max_err_db` / `err_deg <= max_err_deg` when set) and regime is valid.
     pub certified: bool,
     /// Nominal numeric values for every symbol appearing in `formula`.
     pub symbol_bindings: Vec<(String, f64)>,
@@ -231,6 +253,32 @@ pub struct PowerSsaApproxResult {
     pub rhp_zero: Option<ApproxReport>,
     pub inductor_ripple: ApproxReport,
     pub output_ripple: ApproxReport,
+    pub inductor_ripples: Vec<(String, ApproxReport)>,
+    pub state_count: usize,
+}
+
+/// Composite result for Template ④ (Closed-loop Tian bidirectional loop stability, UGF, PM & GM).
+#[derive(Clone, Debug)]
+pub struct LoopStabilityApproxResult {
+    pub loop_gain: ApproxReport,
+    pub dc_loop_gain: ApproxReport,
+    pub ugf_hz: Option<ApproxReport>,
+    pub phase_margin_deg: Option<ApproxReport>,
+    pub gain_margin_db: Option<ApproxReport>,
+    pub dominant_poles: Vec<ApproxReport>,
+    pub dominant_zeros: Vec<ApproxReport>,
+    pub bidirectional_used: bool,
+    pub reverse_ratio: f64,
+}
+
+/// Composite result for Template ⑤ (Switched-capacitor z-domain transfer & sampled kT/C noise).
+#[derive(Clone, Debug)]
+pub struct SwitchedCapApproxResult {
+    pub transfer_z: ApproxReport,
+    pub dc_gain: ApproxReport,
+    pub eq_resistance: Option<ApproxReport>,
+    pub ktc_noise_var: Option<ApproxReport>,
+    pub settling_ratio: f64,
 }
 
 /// Composite result for Template ③A (Autonomous LC / Ring oscillator Leeson phase noise).
@@ -714,24 +762,158 @@ fn factor_monomial_content_of_sum(
     Some((pull_coef, common_bases, residual))
 }
 
-/// `< 1 us` Arena-native structural cancellation for single-fraction quotients.
+/// Strips redundant negative signs inside bases raised to any nonzero even integer
+/// power (e.g., `(-C_f)^2 -> C_f^2`, `(-C_3*(C_3-C_f))^2 -> (C_3*(C_3-C_f))^2`)
+/// in `< 1 us` directly on the Arena DAG.
+fn strip_even_neg_powers(arena: &Arena, expr: ExprId) -> ExprId {
+    fn flip_sign_if_neg_lead(arena: &Arena, base: ExprId) -> Option<ExprId> {
+        let reg = if base.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        match arena.op(base) {
+            Op::Int => {
+                let k = arena
+                    .coeff_of(base)
+                    .and_then(|c| arena.coeff_to_i64(reg, c))?;
+                (k < 0).then(|| arena.int(RegionKind::Base, k.saturating_neg()))
+            }
+            Op::Mul => {
+                let ch = arena.children_of(base);
+                let mut flipped = false;
+                let mut parts = Vec::with_capacity(ch.len());
+                for &c in ch {
+                    let ck = if c.is_scratch() {
+                        RegionKind::Scratch
+                    } else {
+                        RegionKind::Base
+                    };
+                    if !flipped && arena.op(c) == Op::Int {
+                        if let Some(k) = arena.coeff_of(c).and_then(|cf| arena.coeff_to_i64(ck, cf))
+                        {
+                            if k < 0 {
+                                flipped = true;
+                                if k != -1 {
+                                    parts.push(arena.int(RegionKind::Base, k.saturating_neg()));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    parts.push(c);
+                }
+                if !flipped {
+                    return None;
+                }
+                Some(match parts.len() {
+                    0 => ExprId::ONE,
+                    1 => parts[0],
+                    _ => arena.mul(RegionKind::Base, &parts),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn rec(arena: &Arena, id: ExprId, depth: usize, memo: &mut HashMap<ExprId, ExprId>) -> ExprId {
+        if arena.node(id).is_leaf() || depth > 32 {
+            return id;
+        }
+        if let Some(&hit) = memo.get(&id) {
+            return hit;
+        }
+        let op = arena.op(id);
+        let res = match op {
+            Op::Add | Op::Mul => {
+                let ch = arena.children_of(id);
+                let mut changed = false;
+                let mut new_ch = Vec::with_capacity(ch.len());
+                for &c in ch {
+                    let nc = rec(arena, c, depth + 1, memo);
+                    if nc != c {
+                        changed = true;
+                    }
+                    new_ch.push(nc);
+                }
+                if !changed {
+                    id
+                } else if op == Op::Add {
+                    arena.add(RegionKind::Base, &new_ch)
+                } else {
+                    arena.mul(RegionKind::Base, &new_ch)
+                }
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() == 2 {
+                    let b0 = rec(arena, ch[0], depth + 1, memo);
+                    let rk = if ch[1].is_scratch() {
+                        RegionKind::Scratch
+                    } else {
+                        RegionKind::Base
+                    };
+                    let mut b1 = b0;
+                    if arena.op(ch[1]) == Op::Int {
+                        if let Some(p) = arena
+                            .coeff_of(ch[1])
+                            .and_then(|cf| arena.coeff_to_i64(rk, cf))
+                        {
+                            if p != 0 && p % 2 == 0 {
+                                if let Some(nb) = flip_sign_if_neg_lead(arena, b0) {
+                                    b1 = nb;
+                                }
+                            }
+                        }
+                    }
+                    if b1 != ch[0] {
+                        arena.pow(RegionKind::Base, b1, ch[1])
+                    } else {
+                        id
+                    }
+                } else {
+                    id
+                }
+            }
+            _ => id,
+        };
+        if memo.len() < 512 {
+            memo.insert(id, res);
+        }
+        res
+    }
+
+    let mut memo = HashMap::new();
+    rec(arena, expr, 0, &mut memo)
+}
+
+/// `< 1 us` Arena-native structural cancellation & nested-quotient flattening for
+/// single-fraction quotients.
 ///
 /// Factors monomial content out of small `Add` factors in numerator &
 /// denominator (e.g. `(-gm3*gm5*gm6 - gm3*gm4*gm6) / (-C20*gm3*gm4 - C20*gm3*gm5)`
-/// becomes `(-1)*gm3*gm6*(gm4+gm5) / ((-1)*C20*gm3*(gm4+gm5))`) and cancels
-/// identical hash-consed `ExprId` factors and signs in `O(1)` without `MPoly`.
-fn cancel_factored_quotient(arena: &Arena, expr: ExprId) -> ExprId {
+/// becomes `(-1)*gm3*gm6*(gm4+gm5) / ((-1)*C20*gm3*(gm4+gm5))`), hoists inverted
+/// denominator factors (e.g. `D / ((-D+1)/n) -> D*n / (-D+1)`), strips even
+/// negative signs, and cancels identical hash-consed `ExprId` factors and signs
+/// in `O(1)` without `MPoly`.
+pub(crate) fn cancel_factored_quotient(arena: &Arena, expr: ExprId) -> ExprId {
+    let expr = strip_even_neg_powers(arena, expr);
     let mut num_coef = 1i64;
     let mut den_coef = 1i64;
     let mut num_raw: Vec<(ExprId, i64)> = Vec::new();
     let mut den_raw: Vec<(ExprId, i64)> = Vec::new();
+    let mut hoisted = false;
 
-    let push_item = |c: ExprId,
-                     num_coef: &mut i64,
-                     den_coef: &mut i64,
-                     num_raw: &mut Vec<(ExprId, i64)>,
-                     den_raw: &mut Vec<(ExprId, i64)>|
-     -> Option<()> {
+    fn push_polarized(
+        arena: &Arena,
+        c: ExprId,
+        mult_exp: i64,
+        num_coef: &mut i64,
+        den_coef: &mut i64,
+        num_raw: &mut Vec<(ExprId, i64)>,
+        den_raw: &mut Vec<(ExprId, i64)>,
+        hoisted: &mut bool,
+    ) -> Option<()> {
         let ck = if c.is_scratch() {
             RegionKind::Scratch
         } else {
@@ -741,7 +923,14 @@ fn cancel_factored_quotient(arena: &Arena, expr: ExprId) -> ExprId {
             let k = arena
                 .coeff_of(c)
                 .and_then(|cf| arena.coeff_to_i64(ck, cf))?;
-            *num_coef = num_coef.checked_mul(k)?;
+            let ap = mult_exp.unsigned_abs();
+            for _ in 0..ap {
+                if mult_exp > 0 {
+                    *num_coef = num_coef.checked_mul(k)?;
+                } else {
+                    *den_coef = den_coef.checked_mul(k)?;
+                }
+            }
             return Some(());
         }
         if arena.op(c) == Op::Pow {
@@ -756,47 +945,58 @@ fn cancel_factored_quotient(arena: &Arena, expr: ExprId) -> ExprId {
                     .coeff_of(ch[1])
                     .and_then(|cf| arena.coeff_to_i64(rk, cf))
                 {
-                    if p < 0 {
-                        let ap = p.checked_neg()?;
-                        if arena.op(ch[0]) == Op::Int {
-                            let bk = if ch[0].is_scratch() {
-                                RegionKind::Scratch
-                            } else {
-                                RegionKind::Base
-                            };
-                            let k = arena
-                                .coeff_of(ch[0])
-                                .and_then(|cf| arena.coeff_to_i64(bk, cf))?;
-                            for _ in 0..ap {
-                                *den_coef = den_coef.checked_mul(k)?;
+                    let total_exp = mult_exp.checked_mul(p)?;
+                    if total_exp != 0 {
+                        if arena.op(ch[0]) == Op::Int || arena.op(ch[0]) == Op::Mul {
+                            if mult_exp < 0 {
+                                *hoisted = true;
                             }
-                        } else {
-                            bump_factor_exp(den_raw, ch[0], ap);
+                            return push_polarized(
+                                arena, ch[0], total_exp, num_coef, den_coef, num_raw, den_raw,
+                                hoisted,
+                            );
                         }
-                        return Some(());
-                    } else if p > 0 {
-                        bump_factor_exp(num_raw, ch[0], p);
+                        if mult_exp < 0 && p < 0 {
+                            *hoisted = true;
+                        }
+                        if total_exp > 0 {
+                            bump_factor_exp(num_raw, ch[0], total_exp);
+                        } else {
+                            bump_factor_exp(den_raw, ch[0], -total_exp);
+                        }
                         return Some(());
                     }
                 }
             }
         }
-        bump_factor_exp(num_raw, c, 1);
-        Some(())
-    };
-
-    if arena.op(expr) == Op::Mul {
-        for &c in arena.children_of(expr) {
-            if push_item(c, &mut num_coef, &mut den_coef, &mut num_raw, &mut den_raw).is_none() {
-                return expr;
+        if arena.op(c) == Op::Mul {
+            if mult_exp < 0 {
+                *hoisted = true;
             }
+            for &mc in arena.children_of(c) {
+                push_polarized(
+                    arena, mc, mult_exp, num_coef, den_coef, num_raw, den_raw, hoisted,
+                )?;
+            }
+            return Some(());
         }
-    } else if push_item(
+        if mult_exp > 0 {
+            bump_factor_exp(num_raw, c, mult_exp);
+        } else {
+            bump_factor_exp(den_raw, c, -mult_exp);
+        }
+        Some(())
+    }
+
+    if push_polarized(
+        arena,
         expr,
+        1,
         &mut num_coef,
         &mut den_coef,
         &mut num_raw,
         &mut den_raw,
+        &mut hoisted,
     )
     .is_none()
     {
@@ -847,7 +1047,7 @@ fn cancel_factored_quotient(arena: &Arena, expr: ExprId) -> ExprId {
         bump_factor_exp(&mut den_factors, b, e);
     }
 
-    let mut cancelled_any = false;
+    let mut cancelled_any = hoisted;
     if den_coef < 0 && num_coef < 0 {
         num_coef = -num_coef;
         den_coef = -den_coef;
@@ -915,6 +1115,104 @@ fn cancel_factored_quotient(arena: &Arena, expr: ExprId) -> ExprId {
     }
 }
 
+pub(crate) fn fast_skip_mpoly_cancel(arena: &Arena, expr: ExprId) -> bool {
+    let is_neg_pow = |e: ExprId| -> Option<ExprId> {
+        if arena.op(e) == Op::Pow {
+            let ch = arena.children_of(e);
+            if ch.len() == 2 && arena.op(ch[1]) == Op::Int {
+                if let Some(p) = arena
+                    .coeff_of(ch[1])
+                    .and_then(|c| arena.coeff_to_i64(RegionKind::Base, c))
+                {
+                    if p < 0 {
+                        return Some(ch[0]);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let is_simple_atom_or_pow = |e: ExprId| -> bool {
+        match arena.op(e) {
+            Op::Int | Op::Rat | Op::Sym => true,
+            Op::Pow => {
+                let ch = arena.children_of(e);
+                ch.len() == 2 && arena.op(ch[0]) == Op::Sym && arena.op(ch[1]) == Op::Int
+            }
+            _ => false,
+        }
+    };
+    let is_numeric_binomial = |e: ExprId| -> bool {
+        arena.op(e) == Op::Add
+            && arena.children_of(e).len() == 2
+            && arena
+                .children_of(e)
+                .iter()
+                .any(|&c| matches!(arena.op(c), Op::Int | Op::Rat))
+            && arena.children_of(e).iter().all(|&c| {
+                is_simple_atom_or_pow(c)
+                    || (arena.op(c) == Op::Mul
+                        && arena
+                            .children_of(c)
+                            .iter()
+                            .all(|&mc| is_simple_atom_or_pow(mc)))
+            })
+    };
+
+    let mut n_bin = 0u8;
+    let mut d_bin = 0u8;
+    let mut classify = |e: ExprId, is_den: bool| -> bool {
+        if is_simple_atom_or_pow(e) {
+            return true;
+        }
+        let is_bin_pow = is_numeric_binomial(e)
+            || (arena.op(e) == Op::Pow && {
+                let ch = arena.children_of(e);
+                ch.len() == 2 && is_numeric_binomial(ch[0]) && arena.op(ch[1]) == Op::Int
+            });
+        if is_bin_pow {
+            if is_den {
+                d_bin += 1;
+            } else {
+                n_bin += 1;
+            }
+            return true;
+        }
+        false
+    };
+
+    if let Some(base) = is_neg_pow(expr) {
+        if !classify(base, true) {
+            return false;
+        }
+    } else if arena.op(expr) == Op::Mul {
+        for &c in arena.children_of(expr) {
+            if let Some(base) = is_neg_pow(c) {
+                if base == ExprId::ZERO {
+                    return false;
+                }
+                if !classify(base, true) {
+                    if arena.op(base) == Op::Mul {
+                        for &bc in arena.children_of(base) {
+                            if !classify(bc, true) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            } else if !classify(c, false) {
+                return false;
+            }
+        }
+    } else if !classify(expr, false) {
+        return false;
+    }
+
+    (n_bin == 0 && d_bin <= 1) || (d_bin == 0 && n_bin <= 1)
+}
+
 /// Strictly-bounded polynomial GCD cancellation for compact single-fraction formulas.
 ///
 /// First runs `< 1 us` Arena-native structural factor cancellation (handling
@@ -942,6 +1240,9 @@ pub(crate) fn cancel_compact_rational(arena: &Arena, mut expr: ExprId) -> ExprId
     if !is_simple_single_fraction(arena, expr) {
         return expr;
     }
+    if fast_skip_mpoly_cancel(arena, expr) {
+        return expr;
+    }
     expr = cancel_factored_quotient(arena, expr);
     if arena.node(expr).is_leaf() || !is_simple_single_fraction(arena, expr) {
         return expr;
@@ -966,6 +1267,92 @@ pub(crate) fn cancel_compact_rational(arena: &Arena, mut expr: ExprId) -> ExprId
     }
 }
 
+/// Bounded textbook rational normalizer that also clears nested denominators
+/// (e.g. Boost/Flyback/SEPIC `omega_z`, Flyback `M(D)`, SC `H(z)`) and
+/// combines sums of fractions (e.g. SC LPF `kT/C` variance) without sacrificing
+/// hot-path performance on `cancel_compact_rational`.
+pub(crate) fn normalize_textbook_rational(
+    arena: &Arena,
+    expr: ExprId,
+    max_ops: usize,
+    max_syms: usize,
+) -> ExprId {
+    let cleaned = cancel_factored_quotient(arena, strip_even_neg_powers(arena, expr));
+    if arena.node(cleaned).is_leaf() {
+        return cleaned;
+    }
+    let mask = arena.meta(cleaned).feat_mask;
+    if (mask & FeatFlags::HAS_NON_POS_INT_POW) == 0 {
+        return cleaned;
+    }
+    const REJECT_MASK: u32 = FeatFlags::HAS_PARALLEL
+        | FeatFlags::HAS_FUN
+        | FeatFlags::HAS_EXT
+        | FeatFlags::HAS_FLOAT
+        | FeatFlags::HAS_CONST;
+    if (mask & REJECT_MASK) != 0 {
+        return cleaned;
+    }
+    if is_simple_single_fraction(arena, cleaned) && fast_skip_mpoly_cancel(arena, cleaned) {
+        return cleaned;
+    }
+    let Some((orig_ops, orig_adds, orig_syms)) = count_unique_ops_bounded(arena, cleaned, max_ops)
+    else {
+        return cleaned;
+    };
+    if orig_syms > max_syms {
+        return cleaned;
+    }
+    let raw_cand = zym_rules::rat_normal(arena, cleaned);
+    let cand = cancel_factored_quotient(arena, strip_even_neg_powers(arena, raw_cand));
+    if cand == cleaned {
+        return cleaned;
+    }
+    let was_non_simple = !is_simple_single_fraction(arena, cleaned);
+    let max_accept_ops = if was_non_simple {
+        orig_ops.max(16).saturating_add(4).min(max_ops)
+    } else {
+        orig_ops
+    };
+    let Some((cand_ops, cand_adds, _)) = count_unique_ops_bounded(arena, cand, max_accept_ops)
+    else {
+        return cleaned;
+    };
+    let is_now_simple = arena.node(cand).is_leaf() || is_simple_single_fraction(arena, cand);
+    if cand_ops < orig_ops
+        || (cand_ops == orig_ops && cand_adds < orig_adds)
+        || (was_non_simple && is_now_simple && cand_syms_improved(arena, cleaned, cand))
+    {
+        cand
+    } else {
+        cleaned
+    }
+}
+
+fn cand_syms_improved(arena: &Arena, orig: ExprId, cand: ExprId) -> bool {
+    let orig_info = count_unique_ops_bounded(arena, orig, 256);
+    let cand_info = count_unique_ops_bounded(arena, cand, 256);
+    match (orig_info, cand_info) {
+        (Some((_, _, os)), Some((_, _, cs))) => cs <= os,
+        _ => true,
+    }
+}
+
+fn is_pure_monomial(arena: &Arena, expr: ExprId) -> bool {
+    let is_atom = |e: ExprId| -> bool {
+        match arena.op(e) {
+            Op::Int | Op::Rat | Op::Sym => true,
+            Op::Pow => {
+                let ch = arena.children_of(e);
+                ch.len() == 2 && arena.op(ch[0]) == Op::Sym && arena.op(ch[1]) == Op::Int
+            }
+            _ => false,
+        }
+    };
+    is_atom(expr)
+        || (arena.op(expr) == Op::Mul && arena.children_of(expr).iter().all(|&c| is_atom(c)))
+}
+
 fn finalize_report_expr_inner(
     out_arena: &Arena,
     work_arena: &Arena,
@@ -973,10 +1360,14 @@ fn finalize_report_expr_inner(
     fold_parallel: bool,
     cache: &mut PromoteCache,
 ) -> (ExprId, ExprId, String) {
-    if !work_arena.node(expr).is_leaf() {
+    if !work_arena.node(expr).is_leaf() && !is_pure_monomial(work_arena, expr) {
         expr = combine_like_add_terms_memo(work_arena, expr, &mut cache.comb_memo);
         expr = cancel_compact_rational(work_arena, expr);
-        if fold_parallel && (work_arena.meta(expr).feat_mask & FeatFlags::HAS_PARALLEL) == 0 {
+        let feat = work_arena.meta(expr).feat_mask;
+        if fold_parallel
+            && (feat & FeatFlags::HAS_PARALLEL) == 0
+            && (feat & FeatFlags::HAS_NON_POS_INT_POW) != 0
+        {
             expr = fold_simple_parallel_memo(work_arena, expr, &mut cache.fold_memo);
         }
     }
@@ -1509,6 +1900,31 @@ fn combine_like_add_terms_memo(arena: &Arena, id: ExprId, memo: &mut SmallExprMe
     combine_rec(arena, id, memo)
 }
 
+/// Evaluates whether an approximation meets relative error, optional dB, and optional degree bounds.
+#[inline]
+pub(crate) fn is_certified_full(
+    rel_error: f64,
+    err_db: Option<f64>,
+    err_deg: Option<f64>,
+    cfg: &ApproxConfig,
+    regime_valid: bool,
+) -> bool {
+    if !regime_valid || !rel_error.is_finite() || rel_error > cfg.max_rel_error {
+        return false;
+    }
+    if let (Some(limit), Some(db)) = (cfg.max_err_db, err_db) {
+        if !db.is_finite() || db > limit {
+            return false;
+        }
+    }
+    if let (Some(limit), Some(deg)) = (cfg.max_err_deg, err_deg) {
+        if !deg.is_finite() || deg > limit {
+            return false;
+        }
+    }
+    true
+}
+
 /// Evaluates whether an approximation meets both relative error and optional dB bounds.
 #[inline]
 pub(crate) fn is_certified(
@@ -1517,13 +1933,7 @@ pub(crate) fn is_certified(
     cfg: &ApproxConfig,
     regime_valid: bool,
 ) -> bool {
-    if !regime_valid || !rel_error.is_finite() || rel_error > cfg.max_rel_error {
-        return false;
-    }
-    match (cfg.max_err_db, err_db) {
-        (Some(limit), Some(db)) => db.is_finite() && db <= limit,
-        _ => true,
-    }
+    is_certified_full(rel_error, err_db, None, cfg, regime_valid)
 }
 
 /// Computes relative error `|approx - oracle| / max(|oracle|, floor)`.

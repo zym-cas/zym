@@ -3397,7 +3397,7 @@ fn hb_stats(py: Python<'_>, result: &HbBatchResult) -> PyResult<Py<PyAny>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hb_config(
+pub(crate) fn hb_config(
     f0: f64,
     harmonics: usize,
     n_samples: Option<usize>,
@@ -4894,7 +4894,7 @@ fn check_disjoint_slices(a: &[f64], b: &[f64]) -> PyResult<()> {
 
 #[pyclass(name = "HbPacPlan", module = "zym")]
 pub struct PyHbPacPlan {
-    plan: HbPacPlan,
+    pub(crate) plan: HbPacPlan,
 }
 
 #[pymethods]
@@ -5277,7 +5277,7 @@ fn auto_pnoise_summary_dict(py: Python<'_>, s: &AutonomousPnoiseSummary) -> PyRe
 /// Compiled driven cyclostationary HB-PNOISE plan + O(1) coupled HB->PNOISE adjoint.
 #[pyclass(name = "HbPnoisePlan", module = "zym")]
 pub struct PyHbPnoisePlan {
-    plan: HbPnoisePlan,
+    pub(crate) plan: HbPnoisePlan,
 }
 
 #[pymethods]

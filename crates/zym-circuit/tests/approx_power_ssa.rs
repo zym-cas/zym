@@ -13,6 +13,20 @@ use zym_circuit::{
 };
 use zym_core::Arena;
 
+fn median_ms_of_15(mut f: impl FnMut()) -> f64 {
+    for _ in 0..3 {
+        f();
+    }
+    let mut times = [0.0f64; 15];
+    for slot in &mut times {
+        let t0 = Instant::now();
+        f();
+        *slot = t0.elapsed().as_secs_f64() * 1e3;
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    times[7]
+}
+
 #[test]
 fn buck_ccm_ssa_ripple_and_borrowed_speed() {
     let period = 2.0e-6; // 500 kHz
@@ -118,23 +132,17 @@ fn buck_ccm_ssa_ripple_and_borrowed_speed() {
         res.output_ripple.latex
     );
 
-    // Borrowed-plan fast path (< 0.5 ms release)
-    for _ in 0..3 {
+    // Borrowed-plan fast path (< 0.10 ms release median of 15)
+    let med_ms = median_ms_of_15(|| {
         let _ = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).unwrap();
-    }
-    let iters = 20;
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        let _ = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).unwrap();
-    }
-    let avg_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    });
     #[cfg(not(debug_assertions))]
     assert!(
-        avg_ms < 0.5,
-        "Buck borrowed PowerSSA exceeded 0.5 ms: {avg_ms:.3} ms"
+        med_ms < 0.10,
+        "Buck borrowed PowerSSA median exceeded 0.10 ms: {med_ms:.3} ms"
     );
     #[cfg(debug_assertions)]
-    assert!(avg_ms < 50.0, "unexpectedly slow: {avg_ms:.2} ms");
+    assert!(med_ms < 50.0, "unexpectedly slow: {med_ms:.2} ms");
 }
 
 #[test]
@@ -229,6 +237,11 @@ fn boost_ccm_and_dcm_rhp_zero_and_charge_balance() {
             "Boost RHP zero failed: rel={:.3e}, val={:.3e}, latex={}",
             wz.rel_error,
             wz.approx_value,
+            wz.latex
+        );
+        assert!(
+            !wz.latex.contains("V_{in}"),
+            "expected Boost CCM RHP zero to cancel V_in cleanly, got latex={}",
             wz.latex
         );
         let expected_wz = (1.0 - duty) * (1.0 - duty) * r_load / l_val;
@@ -345,6 +358,11 @@ fn boost_ccm_and_dcm_rhp_zero_and_charge_balance() {
             res.conversion_ratio.approx_value,
             res.conversion_ratio.latex
         );
+        assert!(
+            !res.conversion_ratio.latex.contains("V_{in}"),
+            "expected Boost DCM M to be dimensionless without V_in, got latex={}",
+            res.conversion_ratio.latex
+        );
         let ke = 2.0 * l_val / (period * r_load);
         let expected_dcm_m = 0.5 * (1.0 + (1.0 + 4.0 * duty_dcm * duty_dcm / ke).sqrt());
         assert!(
@@ -450,6 +468,11 @@ fn flyback_ccm_and_dcm_tight_coupling_magnetizing_reduction() {
             res.conversion_ratio.approx_value,
             res.conversion_ratio.latex
         );
+        assert!(
+            !res.conversion_ratio.latex.contains("\\frac{D}{\\frac"),
+            "expected Flyback CCM M without nested fractions, got latex={}",
+            res.conversion_ratio.latex
+        );
         let wz = res.rhp_zero.as_ref().expect("Flyback CCM RHP zero");
         let expected_wz = (1.0 - duty) * (1.0 - duty) * r_load / (n_ratio * n_ratio * duty * l_p);
         assert!(
@@ -460,6 +483,11 @@ fn flyback_ccm_and_dcm_tight_coupling_magnetizing_reduction() {
             wz.latex
         );
         assert!(
+            !wz.latex.contains("V_{in}"),
+            "expected Flyback CCM RHP zero to cancel V_in, got latex={}",
+            wz.latex
+        );
+        assert!(
             res.inductor_ripple.certified,
             "Flyback magnetizing ripple failed: rel={:.3e}, oracle={:.4}, approx={:.4}",
             res.inductor_ripple.rel_error,
@@ -467,23 +495,17 @@ fn flyback_ccm_and_dcm_tight_coupling_magnetizing_reduction() {
             res.inductor_ripple.approx_value
         );
 
-        // Borrowed-plan fast path (< 0.5 ms release)
-        for _ in 0..3 {
+        // Borrowed-plan fast path (< 0.10 ms release median of 15)
+        let med_ms = median_ms_of_15(|| {
             let _ = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).unwrap();
-        }
-        let iters = 20;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            let _ = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).unwrap();
-        }
-        let avg_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        });
         #[cfg(not(debug_assertions))]
         assert!(
-            avg_ms < 0.5,
-            "Flyback borrowed PowerSSA exceeded 0.5 ms: {avg_ms:.3} ms"
+            med_ms < 0.10,
+            "Flyback borrowed PowerSSA median exceeded 0.10 ms: {med_ms:.3} ms"
         );
         #[cfg(debug_assertions)]
-        assert!(avg_ms < 50.0, "unexpectedly slow: {avg_ms:.2} ms");
+        assert!(med_ms < 50.0, "unexpectedly slow: {med_ms:.2} ms");
     }
 
     // 2. Flyback DCM (`M = n D sqrt(1 / K_e)`)
@@ -537,12 +559,14 @@ fn flyback_ccm_and_dcm_tight_coupling_magnetizing_reduction() {
 
         let mut cfg = ShootingPssConfig::new(period)
             .with_steps_per_period(128)
+            .with_min_edge_steps(4)
             .with_method(TransientMethod::Bdf2)
             .with_rannacher_steps(2)
-            .with_pre_shoot_cycles(2);
+            .with_pre_shoot_cycles(2)
+            .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
         cfg.abs_tol_v = 1e-11;
         cfg.rel_tol_v = 1e-11;
-        cfg.max_shooting_iters = 50;
+        cfg.max_shooting_iters = 60;
         let plan = ShootingPssPlan::compile(&net, &cfg).unwrap();
         let (traj, pss_res) = plan.solve_single(&[]).unwrap();
         assert!(pss_res.converged);
@@ -622,10 +646,14 @@ fn parasitic_sbg_pruning_vs_retention() {
         (net, vout)
     };
 
-    let cfg = ShootingPssConfig::new(period)
-        .with_steps_per_period(96)
+    let mut cfg = ShootingPssConfig::new(period)
+        .with_steps_per_period(128)
+        .with_min_edge_steps(4)
         .with_method(TransientMethod::Trapezoidal)
-        .with_rannacher_steps(2);
+        .with_rannacher_steps(2)
+        .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+    cfg.abs_tol_v = 1e-11;
+    cfg.rel_tol_v = 1e-11;
     let out_arena = Arena::new(4);
 
     // Small R_on = 5 mOhm (< 0.13% of R_load=4) -> pruned at SbgTopology!
@@ -676,5 +704,438 @@ fn parasitic_sbg_pruning_vs_retention() {
         res_big.conversion_ratio.oracle_value,
         res_big.conversion_ratio.approx_value,
         res_big.conversion_ratio.latex
+    );
+}
+
+#[test]
+fn cuk_4th_order_ccm_ssa_dual_ripples_and_speed() {
+    let period = 5.0e-6; // 200 kHz
+    let duty = 0.40;
+    let v_in = 12.0;
+
+    let mut net = NonlinearNetlist::new();
+    let vin_n = net.node("vin");
+    let ctrl = net.node("ctrl");
+    let sw = net.node("sw");
+    let d_an = net.node("d_an");
+    let vout = net.node("vout");
+
+    net.add_vsrc(vin_n, GND, v_in);
+    net.add_vsrc_pulse(
+        ctrl,
+        GND,
+        0.0,
+        5.0,
+        0.04 * period,
+        0.008 * period,
+        0.008 * period,
+        (duty - 0.008) * period,
+        period,
+    );
+    net.add_inductor(vin_n, sw, 200.0e-6);
+    net.add_smooth_switch(
+        sw,
+        GND,
+        ctrl,
+        GND,
+        ElemValue::Numeric(5e-3),
+        ElemValue::Numeric(1.0e6),
+        ElemValue::Numeric(2.5),
+        ElemValue::Numeric(0.2),
+    )
+    .unwrap();
+    net.add_capacitor(sw, d_an, 10.0e-6);
+    net.add_diode(
+        d_an,
+        GND,
+        ElemValue::Numeric(5e-3),
+        ElemValue::Numeric(0.01),
+    )
+    .unwrap();
+    net.add_inductor(d_an, vout, 200.0e-6);
+    net.add_capacitor(vout, GND, 47.0e-6);
+    net.add_resistor(vout, GND, 10.0);
+
+    let mut cfg = ShootingPssConfig::new(period)
+        .with_steps_per_period(128)
+        .with_min_edge_steps(4)
+        .with_method(TransientMethod::Trapezoidal)
+        .with_rannacher_steps(2)
+        .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+    cfg.abs_tol_v = 1e-11;
+    cfg.rel_tol_v = 1e-11;
+    let plan = ShootingPssPlan::compile(&net, &cfg).expect("compile cuk");
+    let (traj, pss_res) = plan.solve_single(&[]).expect("shoot cuk");
+    assert!(pss_res.converged);
+
+    let out_arena = Arena::new(4);
+    let req = PowerSsaRequest::new(vout, GND, &[]);
+    let res = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).expect("cuk approx");
+
+    assert_eq!(res.state_count, 4, "expected 4th-order state space for Cuk");
+    assert_eq!(res.conversion_ratio.active_regime, ActiveRegime::PowerCcm);
+    assert!(
+        res.conversion_ratio.certified,
+        "Cuk M(D) not certified: rel={:.3e}, oracle={:.4}, approx={:.4}, latex={}",
+        res.conversion_ratio.rel_error,
+        res.conversion_ratio.oracle_value,
+        res.conversion_ratio.approx_value,
+        res.conversion_ratio.latex
+    );
+    let expected_m = -duty / (1.0 - duty);
+    assert!(
+        ((res.conversion_ratio.approx_value - expected_m) / expected_m).abs() < 0.02,
+        "expected Cuk M(D) ~ {expected_m:.4}, got {:.4} (latex={})",
+        res.conversion_ratio.approx_value,
+        res.conversion_ratio.latex
+    );
+    assert_eq!(
+        res.inductor_ripples.len(),
+        2,
+        "expected dual inductor ripples for Cuk, got {:?}",
+        res.inductor_ripples
+    );
+    for (name, r) in &res.inductor_ripples {
+        assert!(
+            r.certified,
+            "Cuk inductor ripple {name} not certified: rel={:.3e}, oracle={:.4}, approx={:.4}, latex={}",
+            r.rel_error, r.oracle_value, r.approx_value, r.latex
+        );
+    }
+    assert!(
+        res.output_ripple.certified,
+        "Cuk output ripple not certified: rel={:.3e}, oracle={:.4e}, approx={:.4e}, latex={}",
+        res.output_ripple.rel_error,
+        res.output_ripple.oracle_value,
+        res.output_ripple.approx_value,
+        res.output_ripple.latex
+    );
+    let g_vd = res.control_to_output.as_ref().expect("Cuk G_vd(s)");
+    assert!(
+        g_vd.certified,
+        "Cuk G_vd(s) not certified: rel={:.3e}, db={:?}, latex={}",
+        g_vd.rel_error, g_vd.err_db, g_vd.latex
+    );
+
+    let med_ms = median_ms_of_15(|| {
+        let _ = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).unwrap();
+    });
+    #[cfg(not(debug_assertions))]
+    assert!(
+        med_ms < 0.50,
+        "Cuk borrowed PowerSSA median exceeded 0.50 ms: {med_ms:.3} ms"
+    );
+    #[cfg(debug_assertions)]
+    assert!(med_ms < 50.0, "unexpectedly slow: {med_ms:.2} ms");
+}
+
+#[test]
+fn sepic_4th_order_ccm_and_dcm_rhp_zero() {
+    let period = 5.0e-6; // 200 kHz
+    let v_in = 12.0;
+
+    // 1. SEPIC CCM (4th order, M = D/(1-D), dual ripples, RHP zero)
+    {
+        let duty = 0.40;
+        let mut net = NonlinearNetlist::new();
+        let vin_n = net.node("vin");
+        let ctrl = net.node("ctrl");
+        let sw = net.node("sw");
+        let d_an = net.node("d_an");
+        let vout = net.node("vout");
+
+        net.add_vsrc(vin_n, GND, v_in);
+        net.add_vsrc_pulse(
+            ctrl,
+            GND,
+            0.0,
+            5.0,
+            0.04 * period,
+            0.008 * period,
+            0.008 * period,
+            (duty - 0.008) * period,
+            period,
+        );
+        net.add_inductor(vin_n, sw, 200.0e-6);
+        net.add_smooth_switch(
+            sw,
+            GND,
+            ctrl,
+            GND,
+            ElemValue::Numeric(5e-3),
+            ElemValue::Numeric(1.0e6),
+            ElemValue::Numeric(2.5),
+            ElemValue::Numeric(0.2),
+        )
+        .unwrap();
+        net.add_capacitor(sw, d_an, 10.0e-6);
+        net.add_inductor(d_an, GND, 200.0e-6);
+        net.add_diode(
+            d_an,
+            vout,
+            ElemValue::Numeric(5e-3),
+            ElemValue::Numeric(0.01),
+        )
+        .unwrap();
+        net.add_capacitor(vout, GND, 47.0e-6);
+        net.add_resistor(vout, GND, 10.0);
+
+        let mut cfg = ShootingPssConfig::new(period)
+            .with_steps_per_period(128)
+            .with_min_edge_steps(4)
+            .with_method(TransientMethod::Trapezoidal)
+            .with_rannacher_steps(2)
+            .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+        cfg.abs_tol_v = 1e-11;
+        cfg.rel_tol_v = 1e-11;
+        let plan = ShootingPssPlan::compile(&net, &cfg).expect("compile sepic ccm");
+        let (traj, pss_res) = plan.solve_single(&[]).expect("shoot sepic ccm");
+        assert!(pss_res.converged);
+
+        let out_arena = Arena::new(4);
+        let req = PowerSsaRequest::new(vout, GND, &[]);
+        let res = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req)
+            .expect("sepic ccm approx");
+
+        assert_eq!(
+            res.state_count, 4,
+            "expected 4th-order state space for SEPIC"
+        );
+        assert_eq!(res.conversion_ratio.active_regime, ActiveRegime::PowerCcm);
+        assert!(
+            res.conversion_ratio.certified,
+            "SEPIC M(D) not certified: rel={:.3e}, oracle={:.4}, approx={:.4}, latex={}",
+            res.conversion_ratio.rel_error,
+            res.conversion_ratio.oracle_value,
+            res.conversion_ratio.approx_value,
+            res.conversion_ratio.latex
+        );
+        let expected_m = duty / (1.0 - duty);
+        assert!(
+            ((res.conversion_ratio.approx_value - expected_m) / expected_m).abs() < 0.02,
+            "expected SEPIC M(D) ~ {expected_m:.4}, got {:.4} (latex={})",
+            res.conversion_ratio.approx_value,
+            res.conversion_ratio.latex
+        );
+        assert_eq!(res.inductor_ripples.len(), 2);
+        for (name, r) in &res.inductor_ripples {
+            assert!(
+                r.certified,
+                "SEPIC inductor ripple {name} not certified: rel={:.3e}, oracle={:.4}, approx={:.4}",
+                r.rel_error, r.oracle_value, r.approx_value
+            );
+        }
+        let g_vd = res.control_to_output.as_ref().expect("SEPIC G_vd(s)");
+        assert!(
+            g_vd.certified,
+            "SEPIC G_vd(s) not certified: rel={:.3e}, db={:?}, latex={}",
+            g_vd.rel_error, g_vd.err_db, g_vd.latex
+        );
+        let rhpz = res.rhp_zero.as_ref().expect("expected SEPIC RHP zero");
+        assert!(
+            rhpz.certified && rhpz.approx_value > 0.0,
+            "SEPIC RHP zero failed: rel={:.3e}, oracle={:.2}, approx={:.2}, latex={}",
+            rhpz.rel_error,
+            rhpz.oracle_value,
+            rhpz.approx_value,
+            rhpz.latex
+        );
+        assert!(
+            !rhpz.latex.contains("V_{in}") && rhpz.latex.len() < 120,
+            "expected compact SEPIC CCM RHP zero without V_in, got len={} latex={}",
+            rhpz.latex.len(),
+            rhpz.latex
+        );
+
+        let med_ms = median_ms_of_15(|| {
+            let _ = approx_power_ssa_from_plan(&out_arena, &net, &plan, &traj, &req).unwrap();
+        });
+        #[cfg(not(debug_assertions))]
+        assert!(
+            med_ms < 0.50,
+            "SEPIC borrowed PowerSSA median exceeded 0.50 ms: {med_ms:.3} ms"
+        );
+        #[cfg(debug_assertions)]
+        assert!(med_ms < 50.0, "unexpectedly slow: {med_ms:.2} ms");
+    }
+
+    // 2. SEPIC DCM (diode current returns to 0 in interval 3)
+    {
+        let duty = 0.35;
+        let mut net = NonlinearNetlist::new();
+        let vin_n = net.node("vin");
+        let ctrl = net.node("ctrl");
+        let sw = net.node("sw");
+        let d_an = net.node("d_an");
+        let vout = net.node("vout");
+
+        net.add_vsrc(vin_n, GND, v_in);
+        net.add_vsrc_pulse(
+            ctrl,
+            GND,
+            0.0,
+            5.0,
+            0.04 * period,
+            0.008 * period,
+            0.008 * period,
+            (duty - 0.008) * period,
+            period,
+        );
+        net.add_inductor(vin_n, sw, 40.0e-6);
+        net.add_smooth_switch(
+            sw,
+            GND,
+            ctrl,
+            GND,
+            ElemValue::Numeric(5e-3),
+            ElemValue::Numeric(1.0e6),
+            ElemValue::Numeric(2.5),
+            ElemValue::Numeric(0.2),
+        )
+        .unwrap();
+        net.add_capacitor(sw, d_an, 4.7e-6);
+        net.add_inductor(d_an, GND, 40.0e-6);
+        net.add_diode(
+            d_an,
+            vout,
+            ElemValue::Numeric(1e-5),
+            ElemValue::Numeric(0.01),
+        )
+        .unwrap();
+        net.add_capacitor(vout, GND, 4.7e-6);
+        net.add_resistor(vout, GND, 120.0);
+
+        let mut cfg = ShootingPssConfig::new(period)
+            .with_steps_per_period(128)
+            .with_min_edge_steps(4)
+            .with_method(TransientMethod::Bdf2)
+            .with_rannacher_steps(2)
+            .with_pre_shoot_cycles(2)
+            .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+        cfg.abs_tol_v = 1e-11;
+        cfg.rel_tol_v = 1e-11;
+        cfg.max_shooting_iters = 60;
+        let out_arena = Arena::new(4);
+        let res = approx_power_ssa(
+            &out_arena,
+            &net,
+            &cfg,
+            &PowerSsaRequest::new(vout, GND, &[]),
+        )
+        .expect("sepic dcm approx");
+
+        assert_eq!(res.conversion_ratio.active_regime, ActiveRegime::PowerDcm);
+        assert!(
+            res.conversion_ratio.certified,
+            "SEPIC DCM M not certified: rel={:.3e}, oracle={:.4}, approx={:.4}, latex={}",
+            res.conversion_ratio.rel_error,
+            res.conversion_ratio.oracle_value,
+            res.conversion_ratio.approx_value,
+            res.conversion_ratio.latex
+        );
+    }
+}
+
+#[test]
+fn synchronous_buck_ccm_complementary_switches_zero_diodes() {
+    let period = 2.0e-6; // 500 kHz
+    let duty = 0.50;
+    let v_in = 12.0;
+
+    let mut net = NonlinearNetlist::new();
+    let vin_n = net.node("vin");
+    let ctrl_hs = net.node("ctrl_hs");
+    let ctrl_ls = net.node("ctrl_ls");
+    let sw = net.node("sw");
+    let vout = net.node("vout");
+
+    net.add_vsrc(vin_n, GND, v_in);
+    // High-side gate pulse: sharp symmetric edges so effective duty tracks D=0.50
+    net.add_vsrc_pulse(
+        ctrl_hs,
+        GND,
+        0.0,
+        5.0,
+        0.04 * period,
+        0.002 * period,
+        0.002 * period,
+        (duty - 0.002) * period,
+        period,
+    );
+    // Complementary low-side gate pulse (inverted from HS, zero shoot-through deadtime kickback)
+    net.add_vsrc_pulse(
+        ctrl_ls,
+        GND,
+        5.0,
+        0.0,
+        0.04 * period,
+        0.002 * period,
+        0.002 * period,
+        (duty - 0.002) * period,
+        period,
+    );
+    net.add_smooth_switch(
+        vin_n,
+        sw,
+        ctrl_hs,
+        GND,
+        ElemValue::Numeric(5e-3),
+        ElemValue::Numeric(1.0e6),
+        ElemValue::Numeric(2.5),
+        ElemValue::Numeric(0.15),
+    )
+    .unwrap();
+    net.add_smooth_switch(
+        GND,
+        sw,
+        ctrl_ls,
+        GND,
+        ElemValue::Numeric(5e-3),
+        ElemValue::Numeric(1.0e6),
+        ElemValue::Numeric(2.5),
+        ElemValue::Numeric(0.15),
+    )
+    .unwrap();
+    net.add_inductor(sw, vout, 22.0e-6);
+    net.add_capacitor(vout, GND, 22.0e-6);
+    net.add_resistor(vout, GND, 4.0);
+
+    let mut cfg = ShootingPssConfig::new(period)
+        .with_steps_per_period(128)
+        .with_min_edge_steps(4)
+        .with_method(TransientMethod::Trapezoidal)
+        .with_rannacher_steps(2)
+        .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+    cfg.abs_tol_v = 1e-11;
+    cfg.rel_tol_v = 1e-11;
+    let out_arena = Arena::new(4);
+    let res = approx_power_ssa(
+        &out_arena,
+        &net,
+        &cfg,
+        &PowerSsaRequest::new(vout, GND, &[]),
+    )
+    .expect("sync buck approx");
+
+    assert_eq!(res.conversion_ratio.active_regime, ActiveRegime::PowerCcm);
+    assert!(
+        res.conversion_ratio.certified,
+        "Sync Buck M(D) not certified: rel={:.3e}, oracle={:.4}, approx={:.4}, latex={}",
+        res.conversion_ratio.rel_error,
+        res.conversion_ratio.oracle_value,
+        res.conversion_ratio.approx_value,
+        res.conversion_ratio.latex
+    );
+    assert!(
+        res.inductor_ripple.certified,
+        "Sync Buck dI_L not certified: rel={:.3e}, oracle={:.4}, approx={:.4}",
+        res.inductor_ripple.rel_error,
+        res.inductor_ripple.oracle_value,
+        res.inductor_ripple.approx_value
+    );
+    assert!(
+        res.output_ripple.certified,
+        "Sync Buck dV_o not certified: rel={:.3e}, oracle={:.4e}, approx={:.4e}",
+        res.output_ripple.rel_error, res.output_ripple.oracle_value, res.output_ripple.approx_value
     );
 }

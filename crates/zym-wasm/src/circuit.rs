@@ -2452,7 +2452,11 @@ fn hb_solver_name(solver: HbLinearSolver) -> &'static str {
     }
 }
 
-fn hb_config(f0: f64, harmonics: usize, options: &Option<js_sys::Object>) -> Result<HbConfig> {
+pub(crate) fn hb_config(
+    f0: f64,
+    harmonics: usize,
+    options: &Option<js_sys::Object>,
+) -> Result<HbConfig> {
     if !f0.is_finite() || f0 <= 0.0 {
         return Err(invalid(format!("f0 must be finite and positive, got {f0}")));
     }
@@ -4010,7 +4014,17 @@ impl ZymShootingPssPlan {
 /// Compiled Harmonic Balance Periodic AC (HB-PAC) plan.
 #[wasm_bindgen]
 pub struct ZymHbPacPlan {
-    plan: HbPacPlan,
+    pub(crate) plan: HbPacPlan,
+}
+
+impl ZymHbPacPlan {
+    pub fn from_raw_native(plan: HbPacPlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &HbPacPlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]
@@ -4197,7 +4211,17 @@ impl ZymAutonomousHbPlan {
 /// Compiled driven cyclostationary HB-PNOISE plan.
 #[wasm_bindgen]
 pub struct ZymHbPnoisePlan {
-    plan: HbPnoisePlan,
+    pub(crate) plan: HbPnoisePlan,
+}
+
+impl ZymHbPnoisePlan {
+    pub fn from_raw_native(plan: HbPnoisePlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &HbPnoisePlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]

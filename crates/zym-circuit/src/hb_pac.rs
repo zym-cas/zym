@@ -21,6 +21,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PAC_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
 use zym_core::SimdMode;
 
@@ -227,6 +230,7 @@ struct PacPreconditioner {
 /// Compiled Periodic Small-Signal (HB-PAC) frequency-conversion plan.
 #[derive(Clone)]
 pub struct HbPacPlan {
+    plan_id: u64,
     hb: HarmonicBalancePlan,
     cfg: HbPacConfig,
     solver: HbLinearSolver,
@@ -321,6 +325,8 @@ pub(crate) struct PacWorker {
     pub(crate) v_bar_time: Vec<f64>,
     x_bar: Vec<f64>,
     spec_tmp: Vec<f64>,
+    cached_plan_id: u64,
+    cached_params: Vec<f64>,
 }
 
 thread_local! {
@@ -356,6 +362,11 @@ impl PacWorker {
         let dfft_len = n_derivs.max(1) * (4 * h + 1);
         if self.x_star.len() < n_hb {
             self.x_star.resize(n_hb, 0.0);
+            self.cached_plan_id = 0;
+        }
+        if self.cached_params.capacity() < n_params {
+            self.cached_params
+                .reserve(n_params - self.cached_params.capacity());
         }
         if self.vt.len() < vt_len {
             self.vt.resize(vt_len, 0.0);
@@ -753,6 +764,7 @@ impl HbPacPlan {
         let hess = HessProgram::compile_for_netlist(netlist)?;
 
         Ok(Self {
+            plan_id: NEXT_PAC_PLAN_ID.fetch_add(1, Ordering::Relaxed),
             hb,
             cfg: config.clone(),
             solver,
@@ -805,6 +817,10 @@ impl HbPacPlan {
 
     pub fn input_sideband(&self) -> isize {
         self.cfg.input_sideband
+    }
+
+    pub fn input_source(&self) -> Option<usize> {
+        self.cfg.input_source
     }
 
     pub fn probe_count(&self) -> usize {
@@ -1597,6 +1613,10 @@ impl HbPacPlan {
         params: &[f64],
         wk: &mut PacWorker,
     ) -> Result<(), CircuitError> {
+        if wk.cached_plan_id == self.plan_id && wk.cached_params.as_slice() == params {
+            return Ok(());
+        }
+        wk.cached_plan_id = 0;
         let converged = self.hb.solve_single_and_capture_state(
             params,
             &mut wk.x_star[..self.n_pac],
@@ -1609,6 +1629,9 @@ impl HbPacPlan {
         }
         self.compute_deriv_ffts(wk);
         self.build_static_matrix(wk);
+        wk.cached_params.clear();
+        wk.cached_params.extend_from_slice(params);
+        wk.cached_plan_id = self.plan_id;
         Ok(())
     }
 

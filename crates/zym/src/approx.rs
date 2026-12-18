@@ -32,13 +32,13 @@
 
 pub use zym_circuit::approx::{
     extract_device_taylor3_at_dc, ActiveRegime, AnalogIcRequest, ApproxConfig, DropStage,
-    DroppedTerm, OscLeesonRequest, PelgromParams, PowerSsaRequest, RfDriveConvention,
-    RfIip3Request, SensitivityEntry, SymbolLevel,
+    DroppedTerm, LoopStabilityRequest, OscLeesonRequest, PelgromParams, PowerSsaRequest,
+    RfDriveConvention, RfIip3Request, SensitivityEntry, SwitchedCapRequest, SymbolLevel,
 };
 use zym_circuit::{
-    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult, CircuitError, NoisePlan,
-    NonlinearDcPlan, NonlinearNetlist, ShootingPssConfig, ShootingPssPlan, TwoToneHbConfig,
-    TwoToneHbPlan,
+    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult, CircuitError, HbConfig,
+    HbPacPlan, HbPnoisePlan, NoisePlan, NonlinearDcPlan, NonlinearNetlist, ShootingPssConfig,
+    ShootingPssPlan, TwoToneHbConfig, TwoToneHbPlan,
 };
 
 use crate::context::Context;
@@ -51,6 +51,7 @@ pub struct ApproxReport {
     pub latex: String,
     pub rel_error: f64,
     pub err_db: Option<f64>,
+    pub err_deg: Option<f64>,
     pub oracle_value: f64,
     pub approx_value: f64,
     pub active_regime: ActiveRegime,
@@ -69,6 +70,7 @@ impl ApproxReport {
             latex: raw.latex,
             rel_error: raw.rel_error,
             err_db: raw.err_db,
+            err_deg: raw.err_deg,
             oracle_value: raw.oracle_value,
             approx_value: raw.approx_value,
             active_regime: raw.active_regime,
@@ -121,6 +123,8 @@ pub struct PowerSsaApproxResult {
     pub rhp_zero: Option<ApproxReport>,
     pub inductor_ripple: ApproxReport,
     pub output_ripple: ApproxReport,
+    pub inductor_ripples: Vec<(String, ApproxReport)>,
+    pub state_count: usize,
 }
 
 impl PowerSsaApproxResult {
@@ -133,6 +137,72 @@ impl PowerSsaApproxResult {
             rhp_zero: raw.rhp_zero.map(|r| ApproxReport::from_raw(ctx, r)),
             inductor_ripple: ApproxReport::from_raw(ctx, raw.inductor_ripple),
             output_ripple: ApproxReport::from_raw(ctx, raw.output_ripple),
+            inductor_ripples: raw
+                .inductor_ripples
+                .into_iter()
+                .map(|(n, r)| (n, ApproxReport::from_raw(ctx, r)))
+                .collect(),
+            state_count: raw.state_count,
+        }
+    }
+}
+
+/// Composite result for Template ④ (Closed-loop Tian stability: loop gain, UGF, PM & GM).
+#[derive(Clone, Debug)]
+pub struct LoopStabilityApproxResult {
+    pub loop_gain: ApproxReport,
+    pub dc_loop_gain: ApproxReport,
+    pub ugf_hz: Option<ApproxReport>,
+    pub phase_margin_deg: Option<ApproxReport>,
+    pub gain_margin_db: Option<ApproxReport>,
+    pub dominant_poles: Vec<ApproxReport>,
+    pub dominant_zeros: Vec<ApproxReport>,
+    pub bidirectional_used: bool,
+    pub reverse_ratio: f64,
+}
+
+impl LoopStabilityApproxResult {
+    pub fn from_raw(ctx: &Context, raw: zym_circuit::approx::LoopStabilityApproxResult) -> Self {
+        Self {
+            loop_gain: ApproxReport::from_raw(ctx, raw.loop_gain),
+            dc_loop_gain: ApproxReport::from_raw(ctx, raw.dc_loop_gain),
+            ugf_hz: raw.ugf_hz.map(|r| ApproxReport::from_raw(ctx, r)),
+            phase_margin_deg: raw.phase_margin_deg.map(|r| ApproxReport::from_raw(ctx, r)),
+            gain_margin_db: raw.gain_margin_db.map(|r| ApproxReport::from_raw(ctx, r)),
+            dominant_poles: raw
+                .dominant_poles
+                .into_iter()
+                .map(|r| ApproxReport::from_raw(ctx, r))
+                .collect(),
+            dominant_zeros: raw
+                .dominant_zeros
+                .into_iter()
+                .map(|r| ApproxReport::from_raw(ctx, r))
+                .collect(),
+            bidirectional_used: raw.bidirectional_used,
+            reverse_ratio: raw.reverse_ratio,
+        }
+    }
+}
+
+/// Composite result for Template ⑤ (Switched-capacitor z-domain H(z), R_eq & kT/C noise).
+#[derive(Clone, Debug)]
+pub struct SwitchedCapApproxResult {
+    pub transfer_z: ApproxReport,
+    pub dc_gain: ApproxReport,
+    pub eq_resistance: Option<ApproxReport>,
+    pub ktc_noise_var: Option<ApproxReport>,
+    pub settling_ratio: f64,
+}
+
+impl SwitchedCapApproxResult {
+    pub fn from_raw(ctx: &Context, raw: zym_circuit::approx::SwitchedCapApproxResult) -> Self {
+        Self {
+            transfer_z: ApproxReport::from_raw(ctx, raw.transfer_z),
+            dc_gain: ApproxReport::from_raw(ctx, raw.dc_gain),
+            eq_resistance: raw.eq_resistance.map(|r| ApproxReport::from_raw(ctx, r)),
+            ktc_noise_var: raw.ktc_noise_var.map(|r| ApproxReport::from_raw(ctx, r)),
+            settling_ratio: raw.settling_ratio,
         }
     }
 }
@@ -288,4 +358,63 @@ pub fn approx_rf_iip3_from_plan(
         zym_circuit::approx::approx_rf_iip3_from_plan(out_arena, netlist, plan, spectrum, req)
     })?;
     Ok(RfIip3ApproxResult::from_raw(ctx, raw))
+}
+
+/// One-shot Template ④ wrapper returning [`Expr`]-bound results on `ctx`.
+pub fn approx_loop_stability(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    req: &LoopStabilityRequest<'_>,
+) -> Result<LoopStabilityApproxResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::approx_loop_stability(out_arena, netlist, req)
+    })?;
+    Ok(LoopStabilityApproxResult::from_raw(ctx, raw))
+}
+
+/// Borrowed-state Template ④ fast path returning [`Expr`]-bound results on `ctx`.
+pub fn approx_loop_stability_from_plan(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    dc_plan: &NonlinearDcPlan,
+    dc_x: &[f64],
+    req: &LoopStabilityRequest<'_>,
+) -> Result<LoopStabilityApproxResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::approx_loop_stability_from_plan(out_arena, netlist, dc_plan, dc_x, req)
+    })?;
+    Ok(LoopStabilityApproxResult::from_raw(ctx, raw))
+}
+
+/// One-shot Template ⑤ wrapper returning [`Expr`]-bound results on `ctx`.
+pub fn approx_switched_cap(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    hb_cfg: &HbConfig,
+    req: &SwitchedCapRequest<'_>,
+) -> Result<SwitchedCapApproxResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::approx_switched_cap(out_arena, netlist, hb_cfg, req)
+    })?;
+    Ok(SwitchedCapApproxResult::from_raw(ctx, raw))
+}
+
+/// Borrowed-state Template ⑤ fast path returning [`Expr`]-bound results on `ctx`.
+pub fn approx_switched_cap_from_plans(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    pac_plan: &HbPacPlan,
+    pnoise_plan: Option<&HbPnoisePlan>,
+    req: &SwitchedCapRequest<'_>,
+) -> Result<SwitchedCapApproxResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::approx_switched_cap_from_plans(
+            out_arena,
+            netlist,
+            pac_plan,
+            pnoise_plan,
+            req,
+        )
+    })?;
+    Ok(SwitchedCapApproxResult::from_raw(ctx, raw))
 }

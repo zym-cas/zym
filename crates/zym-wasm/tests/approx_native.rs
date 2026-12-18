@@ -1,26 +1,30 @@
-//! Native parity tests for Batch A1 `zym-wasm` approximation APIs
+//! Native parity tests for Batch A1 + A2a `zym-wasm` approximation APIs
 //! (`camelCase` getters/setters, non-consuming handles, `circuit-lite` clean).
 
 use std::f64::consts::TAU;
 
 use wasm_bindgen::JsError;
 use zym_circuit::approx::{
-    AnalogIcRequest, OscLeesonRequest, PelgromParams, PowerSsaRequest, RfDriveConvention,
-    RfIip3Request, SymbolLevel,
+    AnalogIcRequest, LoopStabilityRequest, OscLeesonRequest, PelgromParams, PowerSsaRequest,
+    RfDriveConvention, RfIip3Request, SwitchedCapRequest, SymbolLevel,
 };
 use zym_circuit::{
     AutoStartup, AutonomousPnoiseConfig, AutonomousPnoisePlan, DcSolveConfig, EkvMosValues,
-    ElemValue, MosPolarity, NoiseConfig, NoisePlan, NonlinearDcPlan, ShootingLinearSolver,
-    ShootingPssConfig, ShootingPssPlan, SimdMode, TransientMethod, TwoToneHbConfig, TwoToneHbPlan,
-    TwoToneSource, TwoToneTruncation, GND,
+    ElemValue, HbConfig, HbPacConfig, HbPacPlan, HbPnoiseConfig, HbPnoisePlan, MosPolarity,
+    NoiseConfig, NoisePlan, NonlinearDcPlan, ShootingLinearSolver, ShootingPssConfig,
+    ShootingPssPlan, SimdMode, TransientMethod, TwoToneHbConfig, TwoToneHbPlan, TwoToneSource,
+    TwoToneTruncation, GND,
 };
 use zym_core::RegionKind;
 use zym_wasm::{
     approx_analog_ic_from_plans_native, approx_analog_ic_native,
+    approx_loop_stability_from_plan_native, approx_loop_stability_native,
     approx_osc_leeson_from_plan_native, approx_power_ssa_from_plan_native,
-    approx_rf_iip3_from_plan_native, extract_device_taylor3_at_dc_native, ZymApproxConfig,
-    ZymAutonomousPnoisePlan, ZymContext, ZymNoisePlan, ZymNonlinearDcPlan, ZymNonlinearNetlist,
-    ZymPelgromParams, ZymShootingPssPlan, ZymTwoToneHbPlan,
+    approx_rf_iip3_from_plan_native, approx_switched_cap_from_plans_native,
+    approx_switched_cap_native, extract_device_taylor3_at_dc_native, ZymApproxConfig,
+    ZymAutonomousPnoisePlan, ZymContext, ZymHbPacPlan, ZymHbPnoisePlan, ZymNoisePlan,
+    ZymNonlinearDcPlan, ZymNonlinearNetlist, ZymPelgromParams, ZymShootingPssPlan,
+    ZymTwoToneHbPlan,
 };
 
 fn ok<T>(r: Result<T, JsError>) -> T {
@@ -35,12 +39,15 @@ fn wasm_config_and_pelgrom_getters_setters() {
     let mut cfg = ZymApproxConfig::new();
     assert!((cfg.max_rel_error() - 0.05).abs() < 1e-12);
     assert_eq!(cfg.max_err_db(), Some(0.5));
+    assert_eq!(cfg.max_err_deg(), Some(3.0));
     assert_eq!(cfg.symbol_level(), "small_signal");
     assert!(cfg.fold_parallel());
     cfg.set_max_rel_error(0.03);
+    cfg.set_max_err_deg(Some(2.5));
     cfg.set_fold_parallel(false);
     ok(cfg.set_symbol_level("physical"));
     assert!((cfg.max_rel_error() - 0.03).abs() < 1e-12);
+    assert_eq!(cfg.max_err_deg(), Some(2.5));
     assert!(!cfg.fold_parallel());
     assert_eq!(cfg.symbol_level(), "physical");
 
@@ -301,4 +308,274 @@ fn wasm_approx_templates_non_consuming_handles_and_arena_binding() {
     assert!(res_rf.iip3_v().certified());
     assert!(res_rf.iip3_dbm().certified());
     assert!((res_rf.iip3_v().approx_value() - 8.0_f64.sqrt() * vt_val).abs() < 1e-9);
+}
+
+#[test]
+fn wasm_a2a_sepic_tian_loop_stability_and_switched_cap_native() {
+    let ctx = ZymContext::new(None);
+    let delta = ok(ctx.symbol("delta"));
+
+    // 1. Topology-agnostic 4th-order SEPIC CCM SSA
+    let period = 5.0e-6;
+    let duty = 0.40;
+    let mut wn_sepic = ZymNonlinearNetlist::new(&ctx);
+    let vout_sepic = {
+        let net = wn_sepic.net_mut_native();
+        let vin_n = net.node("vin");
+        let ctrl = net.node("ctrl");
+        let sw = net.node("sw");
+        let d_an = net.node("d_an");
+        let vout = net.node("vout");
+        net.add_vsrc(vin_n, GND, 12.0);
+        net.add_vsrc_pulse(
+            ctrl,
+            GND,
+            0.0,
+            5.0,
+            0.04 * period,
+            0.008 * period,
+            0.008 * period,
+            (duty - 0.008) * period,
+            period,
+        );
+        net.add_inductor(vin_n, sw, 200.0e-6);
+        net.add_smooth_switch(
+            sw,
+            GND,
+            ctrl,
+            GND,
+            ElemValue::Numeric(5e-3),
+            ElemValue::Numeric(1.0e6),
+            ElemValue::Numeric(2.5),
+            ElemValue::Numeric(0.2),
+        )
+        .unwrap();
+        net.add_capacitor(sw, d_an, 10.0e-6);
+        net.add_inductor(d_an, GND, 200.0e-6);
+        net.add_diode(
+            d_an,
+            vout,
+            ElemValue::Numeric(5e-3),
+            ElemValue::Numeric(0.01),
+        )
+        .unwrap();
+        net.add_capacitor(vout, GND, 47.0e-6);
+        net.add_resistor(vout, GND, 10.0);
+        vout
+    };
+    let mut sepic_cfg = ShootingPssConfig::new(period)
+        .with_steps_per_period(128)
+        .with_min_edge_steps(4)
+        .with_method(TransientMethod::Trapezoidal)
+        .with_rannacher_steps(2)
+        .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+    sepic_cfg.abs_tol_v = 1e-11;
+    sepic_cfg.rel_tol_v = 1e-11;
+    let sepic_plan = ZymShootingPssPlan::from_raw_native(
+        ShootingPssPlan::compile(wn_sepic.net_native(), &sepic_cfg).unwrap(),
+    );
+    let (sepic_traj, sepic_pss) = sepic_plan.plan_native().solve_single(&[]).unwrap();
+    assert!(sepic_pss.converged);
+    let req_sepic = PowerSsaRequest::new(vout_sepic, GND, &[]);
+    let res_sepic = ok(approx_power_ssa_from_plan_native(
+        &wn_sepic,
+        &sepic_plan,
+        &sepic_traj,
+        &req_sepic,
+    ));
+    assert_eq!(res_sepic.state_count(), 4);
+    assert_eq!(res_sepic.inductor_ripples_native().len(), 2);
+    assert!(res_sepic.conversion_ratio().certified());
+    assert!(res_sepic.rhp_zero().unwrap().certified());
+    let f_sepic = res_sepic.conversion_ratio().formula();
+    assert!(ok(ok(f_sepic.add(&delta)).to_infix(Some(true), None)).contains("delta"));
+
+    // 2. Template ④: Feedback 2-stage Miller op-amp (one-shot + borrowed-plan)
+    let mut wn_loop = ZymNonlinearNetlist::new(&ctx);
+    let probe_idx = {
+        let net = wn_loop.net_mut_native();
+        let vdd = net.node("vdd");
+        let vbias = net.node("vbias");
+        let inp = net.node("inp");
+        let inn = net.node("inn");
+        let tail = net.node("tail");
+        let d1 = net.node("d1");
+        let out1 = net.node("out1");
+        let out = net.node("out");
+        net.add_vsrc(vdd, GND, 1.8);
+        net.add_vsrc(vbias, GND, 0.68);
+        net.add_vsrc(inn, GND, 0.90);
+        let probe_idx = net.add_vsrc(out, inp, 0.0);
+        let card = |pol: MosPolarity, w: f64, l: f64| {
+            let mut m = EkvMosValues::with_geometry(w, l, 1.8e-4, 0.45);
+            m.polarity = pol;
+            m.lambda = ElemValue::Numeric(0.05);
+            m.cox = ElemValue::Numeric(8.5e-3);
+            m.cgso = ElemValue::Numeric(2.0e-10);
+            m.cgdo = ElemValue::Numeric(2.0e-10);
+            m
+        };
+        net.add_ekv_mos_values(
+            vbias,
+            vbias,
+            GND,
+            GND,
+            &card(MosPolarity::Nmos, 20e-6, 1e-6),
+        )
+        .unwrap();
+        net.add_ekv_mos_values(tail, vbias, GND, GND, &card(MosPolarity::Nmos, 40e-6, 1e-6))
+            .unwrap();
+        let m_in = card(MosPolarity::Nmos, 30e-6, 0.5e-6);
+        net.add_ekv_mos_values(d1, inp, tail, GND, &m_in).unwrap();
+        net.add_ekv_mos_values(out1, inn, tail, GND, &m_in).unwrap();
+        let m_load = card(MosPolarity::Pmos, 25e-6, 0.5e-6);
+        net.add_ekv_mos_values(d1, d1, vdd, vdd, &m_load).unwrap();
+        net.add_ekv_mos_values(out1, d1, vdd, vdd, &m_load).unwrap();
+        net.add_ekv_mos_values(
+            out,
+            out1,
+            vdd,
+            vdd,
+            &card(MosPolarity::Pmos, 120e-6, 0.5e-6),
+        )
+        .unwrap();
+        net.add_ekv_mos_values(out, vbias, GND, GND, &card(MosPolarity::Nmos, 40e-6, 1e-6))
+            .unwrap();
+        net.add_capacitor(out1, out, 10.0e-12);
+        net.add_capacitor(out, GND, 2.0e-12);
+        probe_idx
+    };
+    let mut req_loop = LoopStabilityRequest::from_elem(probe_idx, &[]);
+    req_loop.f_min = 1.0;
+    req_loop.f_max = 1.0e9;
+
+    let res_loop_1 = ok(approx_loop_stability_native(&wn_loop, &req_loop));
+    assert!(res_loop_1.loop_gain().certified());
+    let pm1 = res_loop_1.phase_margin_deg().unwrap();
+    let pm2 = res_loop_1.phase_margin_deg().unwrap();
+    assert!(pm1.certified());
+    assert_eq!(pm1.latex(), pm2.latex());
+    assert!(pm1.err_deg().unwrap() <= 3.0);
+    assert!(res_loop_1
+        .loop_gain()
+        .active_regime()
+        .starts_with("loop_stable"));
+    assert!(ok(ok(pm1.formula().add(&delta)).to_infix(Some(true), None)).contains("delta"));
+
+    let loop_dc_plan = ZymNonlinearDcPlan::from_raw_native(
+        NonlinearDcPlan::compile(wn_loop.net_native()).unwrap(),
+    );
+    let loop_dc_x = loop_dc_plan
+        .plan_native()
+        .solve_single(&[], &DcSolveConfig::default(), SimdMode::Off)
+        .unwrap();
+    let res_loop_fast = ok(approx_loop_stability_from_plan_native(
+        &wn_loop,
+        &loop_dc_plan,
+        &loop_dc_x,
+        &req_loop,
+    ));
+    assert!(res_loop_fast.loop_gain().certified());
+    assert!(res_loop_fast.ugf_hz().unwrap().certified());
+    assert!(res_loop_fast.phase_margin_deg().unwrap().certified());
+
+    // 3. Template ⑤: Switched-Capacitor 1st-Order LPF (H = 7, one-shot + borrowed-plans)
+    let f_clk = 1.0e6;
+    let mut wn_sc = ZymNonlinearNetlist::new(&ctx);
+    let (in_src, vout_sc, u_out) = {
+        let r_on = 40.0e3;
+        let net = wn_sc.net_mut_native();
+        let vin = net.node("vin");
+        let n_l = net.node("n_l");
+        let n_r = net.node("n_r");
+        let n_pl = net.node("n_pl");
+        let n_pr = net.node("n_pr");
+        let vsum = net.node("vsum");
+        let vout = net.node("vout");
+        let clk1 = net.node("clk1");
+        let clk2 = net.node("clk2");
+        net.add_vsrc_sine(clk1, GND, 0.0, 2.0, f_clk, 0.0, 0.0, 0.0);
+        net.add_vsrc_sine(clk2, GND, 0.0, 2.0, f_clk, 0.0, 0.0, 180.0);
+        let in_src = net.add_vsrc(vin, GND, 0.0);
+        for (p, n) in [(vin, n_l), (n_r, GND), (vout, n_pl), (n_pr, GND)] {
+            net.add_smooth_switch(
+                p,
+                n,
+                clk1,
+                GND,
+                ElemValue::Numeric(r_on),
+                ElemValue::Numeric(1.0e9),
+                ElemValue::Numeric(0.6),
+                ElemValue::Numeric(0.15),
+            )
+            .unwrap();
+        }
+        for (p, n) in [(n_l, GND), (n_r, vsum), (n_pl, vsum), (n_pr, GND)] {
+            net.add_smooth_switch(
+                p,
+                n,
+                clk2,
+                GND,
+                ElemValue::Numeric(r_on),
+                ElemValue::Numeric(1.0e9),
+                ElemValue::Numeric(0.6),
+                ElemValue::Numeric(0.15),
+            )
+            .unwrap();
+        }
+        net.add_capacitor(n_l, n_r, 1.0e-12);
+        net.add_capacitor(n_pl, n_pr, 1.0e-12);
+        net.add_capacitor(vsum, vout, 5.0e-12);
+        net.add_vcvs(vout, GND, GND, vsum, 1.0e4);
+        net.add_resistor(vsum, GND, 1.0e9);
+        net.add_resistor(vout, GND, 1.0e9);
+        let u_out = net.net().node_unknown(vout).unwrap();
+        (in_src, vout, u_out)
+    };
+    let mut hb_cfg = HbConfig::new(f_clk, 7);
+    hb_cfg.max_iters = 80;
+    let mut req_sc = SwitchedCapRequest::new(in_src, vout_sc, GND, f_clk, &[]);
+    req_sc.f_sig_grid = vec![2.0e4, 8.0e4, 2.0e5];
+
+    let res_sc_1 = ok(approx_switched_cap_native(&wn_sc, &hb_cfg, &req_sc));
+    assert!(res_sc_1.transfer_z().certified());
+    assert!(res_sc_1.ktc_noise_var().unwrap().certified());
+    assert!(res_sc_1.settling_ratio() >= 5.0);
+    assert_eq!(
+        res_sc_1.transfer_z().active_regime(),
+        "sc_complete_settling"
+    );
+
+    let pac_plan = ZymHbPacPlan::from_raw_native(
+        HbPacPlan::compile(
+            wn_sc.net_native(),
+            &HbPacConfig {
+                hb: hb_cfg.clone(),
+                input_source: Some(in_src),
+                input_sideband: 0,
+                probes: vec![u_out],
+            },
+        )
+        .unwrap(),
+    );
+    let mut pn_cfg = HbPnoiseConfig::new(f_clk, 7, vout_sc, GND);
+    pn_cfg.hb = hb_cfg;
+    pn_cfg.input_source = Some(in_src);
+    let pnoise_plan = ZymHbPnoisePlan::from_raw_native(
+        HbPnoisePlan::compile(wn_sc.net_native(), &pn_cfg).unwrap(),
+    );
+
+    let res_sc_fast = ok(approx_switched_cap_from_plans_native(
+        &wn_sc,
+        &pac_plan,
+        Some(&pnoise_plan),
+        &req_sc,
+    ));
+    assert!(res_sc_fast.transfer_z().certified());
+    assert!(res_sc_fast.eq_resistance().unwrap().certified());
+    assert!(res_sc_fast.ktc_noise_var().unwrap().certified());
+    assert!(
+        ok(ok(res_sc_fast.transfer_z().formula().add(&delta)).to_infix(Some(true), None))
+            .contains("delta")
+    );
 }

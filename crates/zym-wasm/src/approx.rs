@@ -7,25 +7,32 @@ use wasm_bindgen::prelude::*;
 use zym_circuit::approx::{
     approx_analog_ic as rs_approx_analog_ic,
     approx_analog_ic_from_plans as rs_approx_analog_ic_from_plans,
+    approx_loop_stability as rs_approx_loop_stability,
+    approx_loop_stability_from_plan as rs_approx_loop_stability_from_plan,
     approx_osc_leeson as rs_approx_osc_leeson,
     approx_osc_leeson_from_plan as rs_approx_osc_leeson_from_plan,
     approx_power_ssa as rs_approx_power_ssa,
     approx_power_ssa_from_plan as rs_approx_power_ssa_from_plan,
     approx_rf_iip3 as rs_approx_rf_iip3, approx_rf_iip3_from_plan as rs_approx_rf_iip3_from_plan,
+    approx_switched_cap as rs_approx_switched_cap,
+    approx_switched_cap_from_plans as rs_approx_switched_cap_from_plans,
     extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc, AnalogIcApproxResult,
-    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, OscLeesonApproxResult,
-    OscLeesonRequest, PelgromParams, PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention,
-    RfIip3ApproxResult, RfIip3Request, SensitivityEntry, SymbolLevel,
+    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, LoopStabilityApproxResult,
+    LoopStabilityRequest, OscLeesonApproxResult, OscLeesonRequest, PelgromParams,
+    PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention, RfIip3ApproxResult, RfIip3Request,
+    SensitivityEntry, SwitchedCapApproxResult, SwitchedCapRequest, SymbolLevel,
 };
 use zym_circuit::{
     AutoStartup, AutonomousHbConfig, AutonomousHbSummary, AutonomousPnoiseConfig,
-    AutonomousPnoiseResult, AutonomousPnoiseSummary, NodeId, ShootingPssConfig, TwoToneHbConfig,
+    AutonomousPnoiseResult, AutonomousPnoiseSummary, HbConfig, NodeId, ShootingPssConfig,
+    TwoToneHbConfig,
 };
 
 use crate::circuit::{
-    f64_array, parse_wasm_two_tone_sources, wasm_shooting_pss_config, wasm_two_tone_hb_config,
-    wasm_two_tone_truncation, ZymAutonomousPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan,
-    ZymNonlinearNetlist, ZymShootingPssPlan, ZymTwoToneHbPlan,
+    f64_array, hb_config, parse_wasm_two_tone_sources, wasm_shooting_pss_config,
+    wasm_two_tone_hb_config, wasm_two_tone_truncation, ZymAutonomousPnoisePlan, ZymHbPacPlan,
+    ZymHbPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan, ZymNonlinearNetlist, ZymShootingPssPlan,
+    ZymTwoToneHbPlan,
 };
 use crate::context::CtxState;
 use crate::error::{invalid, Result};
@@ -94,6 +101,16 @@ impl ZymApproxConfig {
     #[wasm_bindgen(setter, js_name = maxErrDb)]
     pub fn set_max_err_db(&mut self, v: Option<f64>) {
         self.inner.max_err_db = v;
+    }
+
+    #[wasm_bindgen(getter, js_name = maxErrDeg)]
+    pub fn max_err_deg(&self) -> Option<f64> {
+        self.inner.max_err_deg
+    }
+
+    #[wasm_bindgen(setter, js_name = maxErrDeg)]
+    pub fn set_max_err_deg(&mut self, v: Option<f64>) {
+        self.inner.max_err_deg = v;
     }
 
     #[wasm_bindgen(getter, js_name = sbgErrorFraction)]
@@ -339,6 +356,11 @@ impl ZymApproxReport {
         self.raw.err_db
     }
 
+    #[wasm_bindgen(getter, js_name = errDeg)]
+    pub fn err_deg(&self) -> Option<f64> {
+        self.raw.err_deg
+    }
+
     #[wasm_bindgen(getter, js_name = oracleValue)]
     pub fn oracle_value(&self) -> f64 {
         self.raw.oracle_value
@@ -519,6 +541,183 @@ impl ZymPowerSsaApproxResult {
     #[wasm_bindgen(getter, js_name = outputRipple)]
     pub fn output_ripple(&self) -> ZymApproxReport {
         ZymApproxReport::from_raw(&self.ctx, self.raw.output_ripple.clone())
+    }
+
+    #[wasm_bindgen(getter, js_name = stateCount)]
+    pub fn state_count(&self) -> usize {
+        self.raw.state_count
+    }
+
+    #[wasm_bindgen(getter, js_name = inductorRipples)]
+    pub fn inductor_ripples(&self) -> Result<js_sys::Array> {
+        let arr = js_sys::Array::new();
+        for (name, rep) in &self.raw.inductor_ripples {
+            let entry = js_sys::Object::new();
+            js_sys::Reflect::set(&entry, &JsValue::from_str("name"), &JsValue::from_str(name))
+                .map_err(|_| invalid("failed to set inductorRipples entry name"))?;
+            js_sys::Reflect::set(
+                &entry,
+                &JsValue::from_str("report"),
+                &JsValue::from(ZymApproxReport::from_raw(&self.ctx, rep.clone())),
+            )
+            .map_err(|_| invalid("failed to set inductorRipples entry report"))?;
+            arr.push(&entry);
+        }
+        Ok(arr)
+    }
+}
+
+impl ZymPowerSsaApproxResult {
+    pub fn inductor_ripples_native(&self) -> Vec<(String, ZymApproxReport)> {
+        self.raw
+            .inductor_ripples
+            .iter()
+            .map(|(n, r)| (n.clone(), ZymApproxReport::from_raw(&self.ctx, r.clone())))
+            .collect()
+    }
+}
+
+/// Composite result for Template ④ (Closed-loop Tian stability: loop gain, UGF, PM & GM).
+#[wasm_bindgen]
+pub struct ZymLoopStabilityApproxResult {
+    ctx: Arc<CtxState>,
+    raw: LoopStabilityApproxResult,
+}
+
+impl ZymLoopStabilityApproxResult {
+    pub fn dominant_poles_native(&self) -> Vec<ZymApproxReport> {
+        self.raw
+            .dominant_poles
+            .iter()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+
+    pub fn dominant_zeros_native(&self) -> Vec<ZymApproxReport> {
+        self.raw
+            .dominant_zeros
+            .iter()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+}
+
+#[wasm_bindgen]
+impl ZymLoopStabilityApproxResult {
+    #[wasm_bindgen(getter, js_name = loopGain)]
+    pub fn loop_gain(&self) -> ZymApproxReport {
+        ZymApproxReport::from_raw(&self.ctx, self.raw.loop_gain.clone())
+    }
+
+    #[wasm_bindgen(getter, js_name = dcLoopGain)]
+    pub fn dc_loop_gain(&self) -> ZymApproxReport {
+        ZymApproxReport::from_raw(&self.ctx, self.raw.dc_loop_gain.clone())
+    }
+
+    #[wasm_bindgen(getter, js_name = ugfHz)]
+    pub fn ugf_hz(&self) -> Option<ZymApproxReport> {
+        self.raw
+            .ugf_hz
+            .as_ref()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[wasm_bindgen(getter, js_name = phaseMarginDeg)]
+    pub fn phase_margin_deg(&self) -> Option<ZymApproxReport> {
+        self.raw
+            .phase_margin_deg
+            .as_ref()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[wasm_bindgen(getter, js_name = gainMarginDb)]
+    pub fn gain_margin_db(&self) -> Option<ZymApproxReport> {
+        self.raw
+            .gain_margin_db
+            .as_ref()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[wasm_bindgen(getter, js_name = dominantPoles)]
+    pub fn dominant_poles(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for r in &self.raw.dominant_poles {
+            arr.push(&JsValue::from(ZymApproxReport::from_raw(
+                &self.ctx,
+                r.clone(),
+            )));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = dominantZeros)]
+    pub fn dominant_zeros(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for r in &self.raw.dominant_zeros {
+            arr.push(&JsValue::from(ZymApproxReport::from_raw(
+                &self.ctx,
+                r.clone(),
+            )));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = bidirectionalUsed)]
+    pub fn bidirectional_used(&self) -> bool {
+        self.raw.bidirectional_used
+    }
+
+    #[wasm_bindgen(getter, js_name = reverseRatio)]
+    pub fn reverse_ratio(&self) -> f64 {
+        self.raw.reverse_ratio
+    }
+}
+
+/// Composite result for Template ⑤ (Switched-capacitor z-domain H(z), R_eq & kT/C noise).
+#[wasm_bindgen]
+pub struct ZymSwitchedCapApproxResult {
+    ctx: Arc<CtxState>,
+    raw: SwitchedCapApproxResult,
+}
+
+#[wasm_bindgen]
+impl ZymSwitchedCapApproxResult {
+    #[wasm_bindgen(getter, js_name = transferZ)]
+    pub fn transfer_z(&self) -> ZymApproxReport {
+        ZymApproxReport::from_raw(&self.ctx, self.raw.transfer_z.clone())
+    }
+
+    #[wasm_bindgen(getter, js_name = dcGain)]
+    pub fn dc_gain(&self) -> ZymApproxReport {
+        ZymApproxReport::from_raw(&self.ctx, self.raw.dc_gain.clone())
+    }
+
+    #[wasm_bindgen(getter, js_name = eqResistance)]
+    pub fn eq_resistance(&self) -> Option<ZymApproxReport> {
+        self.raw
+            .eq_resistance
+            .as_ref()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[wasm_bindgen(getter, js_name = ktcNoiseVar)]
+    pub fn ktc_noise_var(&self) -> Option<ZymApproxReport> {
+        self.raw
+            .ktc_noise_var
+            .as_ref()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[wasm_bindgen(getter, js_name = settlingRatio)]
+    pub fn settling_ratio(&self) -> f64 {
+        self.raw.settling_ratio
     }
 }
 
@@ -1065,4 +1264,217 @@ pub fn extract_device_taylor3_at_dc(
         ctrl_port_idx.unwrap_or(0),
     )?;
     Ok(f64_array(&jet))
+}
+
+pub fn approx_loop_stability_native(
+    netlist: &ZymNonlinearNetlist,
+    req: &LoopStabilityRequest<'_>,
+) -> Result<ZymLoopStabilityApproxResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_loop_stability(&out_arena, &netlist.net, req)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymLoopStabilityApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn approx_loop_stability_from_plan_native(
+    netlist: &ZymNonlinearNetlist,
+    dc_plan: &ZymNonlinearDcPlan,
+    dc_x: &[f64],
+    req: &LoopStabilityRequest<'_>,
+) -> Result<ZymLoopStabilityApproxResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw =
+        rs_approx_loop_stability_from_plan(&out_arena, &netlist.net, &dc_plan.plan, dc_x, req)
+            .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymLoopStabilityApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn approx_switched_cap_native(
+    netlist: &ZymNonlinearNetlist,
+    hb_cfg: &HbConfig,
+    req: &SwitchedCapRequest<'_>,
+) -> Result<ZymSwitchedCapApproxResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_switched_cap(&out_arena, &netlist.net, hb_cfg, req)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSwitchedCapApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn approx_switched_cap_from_plans_native(
+    netlist: &ZymNonlinearNetlist,
+    pac_plan: &ZymHbPacPlan,
+    pnoise_plan: Option<&ZymHbPnoisePlan>,
+    req: &SwitchedCapRequest<'_>,
+) -> Result<ZymSwitchedCapApproxResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_switched_cap_from_plans(
+        &out_arena,
+        &netlist.net,
+        &pac_plan.plan,
+        pnoise_plan.map(|p| &p.plan),
+        req,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSwitchedCapApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+#[wasm_bindgen(js_name = approxLoopStability)]
+#[allow(clippy::too_many_arguments)]
+pub fn approx_loop_stability(
+    netlist: &ZymNonlinearNetlist,
+    break_elem: Option<usize>,
+    break_node: Option<u32>,
+    downstream_elems: Option<Vec<usize>>,
+    f_min: Option<f64>,
+    f_max: Option<f64>,
+    n_grid: Option<usize>,
+    params: Option<Vec<f64>>,
+    config: Option<ZymApproxConfig>,
+) -> Result<ZymLoopStabilityApproxResult> {
+    let params_vec = params.unwrap_or_default();
+    let req = LoopStabilityRequest {
+        break_elem,
+        break_node: break_node.map(NodeId),
+        downstream_elems: downstream_elems.unwrap_or_default(),
+        f_min: f_min.unwrap_or(1.0),
+        f_max: f_max.unwrap_or(1.0e9),
+        n_grid: n_grid.unwrap_or(64),
+        params: &params_vec,
+        config: config.map_or_else(ApproxConfig::default, |c| c.inner),
+    };
+    approx_loop_stability_native(netlist, &req)
+}
+
+#[wasm_bindgen(js_name = approxLoopStabilityFromPlan)]
+#[allow(clippy::too_many_arguments)]
+pub fn approx_loop_stability_from_plan(
+    netlist: &ZymNonlinearNetlist,
+    dc_plan: &ZymNonlinearDcPlan,
+    dc_x: &[f64],
+    break_elem: Option<usize>,
+    break_node: Option<u32>,
+    downstream_elems: Option<Vec<usize>>,
+    f_min: Option<f64>,
+    f_max: Option<f64>,
+    n_grid: Option<usize>,
+    params: Option<Vec<f64>>,
+    config: Option<ZymApproxConfig>,
+) -> Result<ZymLoopStabilityApproxResult> {
+    let params_vec = params.unwrap_or_default();
+    let req = LoopStabilityRequest {
+        break_elem,
+        break_node: break_node.map(NodeId),
+        downstream_elems: downstream_elems.unwrap_or_default(),
+        f_min: f_min.unwrap_or(1.0),
+        f_max: f_max.unwrap_or(1.0e9),
+        n_grid: n_grid.unwrap_or(64),
+        params: &params_vec,
+        config: config.map_or_else(ApproxConfig::default, |c| c.inner),
+    };
+    approx_loop_stability_from_plan_native(netlist, dc_plan, dc_x, &req)
+}
+
+#[wasm_bindgen(js_name = approxSwitchedCap)]
+#[allow(clippy::too_many_arguments)]
+pub fn approx_switched_cap(
+    netlist: &ZymNonlinearNetlist,
+    in_source: usize,
+    out_p: u32,
+    out_n: Option<u32>,
+    f_clk: Option<f64>,
+    harmonics: Option<usize>,
+    phi1_switches: Option<Vec<usize>>,
+    phi2_switches: Option<Vec<usize>>,
+    f_sig_grid: Option<Vec<f64>>,
+    temp_k: Option<f64>,
+    compute_ktc_noise: Option<bool>,
+    hb_options: Option<js_sys::Object>,
+    params: Option<Vec<f64>>,
+    config: Option<ZymApproxConfig>,
+) -> Result<ZymSwitchedCapApproxResult> {
+    let clk_hz = f_clk.unwrap_or(1.0e6);
+    let hb_cfg = hb_config(clk_hz, harmonics.unwrap_or(7), &hb_options)?;
+    let params_vec = params.unwrap_or_default();
+    let mut req = SwitchedCapRequest::new(
+        in_source,
+        NodeId(out_p),
+        NodeId(out_n.unwrap_or(0)),
+        clk_hz,
+        &params_vec,
+    );
+    req.phi1_switches = phi1_switches.unwrap_or_default();
+    req.phi2_switches = phi2_switches.unwrap_or_default();
+    if let Some(grid) = f_sig_grid {
+        if !grid.is_empty() {
+            req.f_sig_grid = grid;
+        }
+    }
+    if let Some(tk) = temp_k {
+        req.temp_k = tk;
+    }
+    if let Some(ktc) = compute_ktc_noise {
+        req.compute_ktc_noise = ktc;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    approx_switched_cap_native(netlist, &hb_cfg, &req)
+}
+
+#[wasm_bindgen(js_name = approxSwitchedCapFromPlans)]
+#[allow(clippy::too_many_arguments)]
+pub fn approx_switched_cap_from_plans(
+    netlist: &ZymNonlinearNetlist,
+    pac_plan: &ZymHbPacPlan,
+    in_source: usize,
+    out_p: u32,
+    out_n: Option<u32>,
+    f_clk: Option<f64>,
+    pnoise_plan: Option<ZymHbPnoisePlan>,
+    phi1_switches: Option<Vec<usize>>,
+    phi2_switches: Option<Vec<usize>>,
+    f_sig_grid: Option<Vec<f64>>,
+    temp_k: Option<f64>,
+    compute_ktc_noise: Option<bool>,
+    params: Option<Vec<f64>>,
+    config: Option<ZymApproxConfig>,
+) -> Result<ZymSwitchedCapApproxResult> {
+    let clk_hz = f_clk.unwrap_or(1.0e6);
+    let params_vec = params.unwrap_or_default();
+    let mut req = SwitchedCapRequest::new(
+        in_source,
+        NodeId(out_p),
+        NodeId(out_n.unwrap_or(0)),
+        clk_hz,
+        &params_vec,
+    );
+    req.phi1_switches = phi1_switches.unwrap_or_default();
+    req.phi2_switches = phi2_switches.unwrap_or_default();
+    if let Some(grid) = f_sig_grid {
+        if !grid.is_empty() {
+            req.f_sig_grid = grid;
+        }
+    }
+    if let Some(tk) = temp_k {
+        req.temp_k = tk;
+    }
+    if let Some(ktc) = compute_ktc_noise {
+        req.compute_ktc_noise = ktc;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    approx_switched_cap_from_plans_native(netlist, pac_plan, pnoise_plan.as_ref(), &req)
 }

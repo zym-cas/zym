@@ -7,15 +7,20 @@ use pyo3::types::{PyAny, PyDict};
 use zym_circuit::approx::{
     approx_analog_ic as rs_approx_analog_ic,
     approx_analog_ic_from_plans as rs_approx_analog_ic_from_plans,
+    approx_loop_stability as rs_approx_loop_stability,
+    approx_loop_stability_from_plan as rs_approx_loop_stability_from_plan,
     approx_osc_leeson as rs_approx_osc_leeson,
     approx_osc_leeson_from_plan as rs_approx_osc_leeson_from_plan,
     approx_power_ssa as rs_approx_power_ssa,
     approx_power_ssa_from_plan as rs_approx_power_ssa_from_plan,
     approx_rf_iip3 as rs_approx_rf_iip3, approx_rf_iip3_from_plan as rs_approx_rf_iip3_from_plan,
+    approx_switched_cap as rs_approx_switched_cap,
+    approx_switched_cap_from_plans as rs_approx_switched_cap_from_plans,
     extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc, AnalogIcApproxResult,
-    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, OscLeesonApproxResult,
-    OscLeesonRequest, PelgromParams, PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention,
-    RfIip3ApproxResult, RfIip3Request, SensitivityEntry, SymbolLevel,
+    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, LoopStabilityApproxResult,
+    LoopStabilityRequest, OscLeesonApproxResult, OscLeesonRequest, PelgromParams,
+    PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention, RfIip3ApproxResult, RfIip3Request,
+    SensitivityEntry, SwitchedCapApproxResult, SwitchedCapRequest, SymbolLevel,
 };
 use zym_circuit::{
     AutoStartup, AutonomousHbConfig, AutonomousHbSummary, AutonomousPnoiseConfig,
@@ -23,9 +28,9 @@ use zym_circuit::{
 };
 
 use crate::circuit::{
-    input_f64s, map_error, parse_two_tone_sources_net, parse_two_tone_truncation,
-    shooting_pss_config, two_tone_hb_config, PyAutonomousPnoisePlan, PyNoisePlan,
-    PyNonlinearDcPlan, PyNonlinearNetlist, PyShootingPssPlan, PyTwoToneHbPlan,
+    hb_config, input_f64s, map_error, parse_two_tone_sources_net, parse_two_tone_truncation,
+    shooting_pss_config, two_tone_hb_config, PyAutonomousPnoisePlan, PyHbPacPlan, PyHbPnoisePlan,
+    PyNoisePlan, PyNonlinearDcPlan, PyNonlinearNetlist, PyShootingPssPlan, PyTwoToneHbPlan,
 };
 use crate::context::CtxState;
 use crate::error::value;
@@ -67,6 +72,7 @@ impl PyApproxConfig {
         *,
         max_rel_error=0.05,
         max_err_db=Some(0.5),
+        max_err_deg=Some(3.0),
         sbg_error_fraction=0.5,
         max_reduced_nodes=10,
         max_symbolic_terms=512,
@@ -78,6 +84,7 @@ impl PyApproxConfig {
     fn new(
         max_rel_error: f64,
         max_err_db: Option<f64>,
+        max_err_deg: Option<f64>,
         sbg_error_fraction: f64,
         max_reduced_nodes: usize,
         max_symbolic_terms: usize,
@@ -89,6 +96,7 @@ impl PyApproxConfig {
             inner: ApproxConfig {
                 max_rel_error,
                 max_err_db,
+                max_err_deg,
                 sbg_error_fraction,
                 max_reduced_nodes,
                 max_symbolic_terms,
@@ -117,6 +125,16 @@ impl PyApproxConfig {
     #[setter]
     fn set_max_err_db(&mut self, v: Option<f64>) {
         self.inner.max_err_db = v;
+    }
+
+    #[getter]
+    fn max_err_deg(&self) -> Option<f64> {
+        self.inner.max_err_deg
+    }
+
+    #[setter]
+    fn set_max_err_deg(&mut self, v: Option<f64>) {
+        self.inner.max_err_deg = v;
     }
 
     #[getter]
@@ -338,6 +356,11 @@ impl PyApproxReport {
     }
 
     #[getter]
+    fn err_deg(&self) -> Option<f64> {
+        self.raw.err_deg
+    }
+
+    #[getter]
     fn oracle_value(&self) -> f64 {
         self.raw.oracle_value
     }
@@ -512,6 +535,165 @@ impl PyPowerSsaApproxResult {
     #[getter]
     fn output_ripple(&self) -> PyApproxReport {
         PyApproxReport::from_raw(&self.ctx, self.raw.output_ripple.clone())
+    }
+
+    #[getter]
+    fn inductor_ripples(&self) -> Vec<(String, PyApproxReport)> {
+        self.raw
+            .inductor_ripples
+            .iter()
+            .map(|(name, rep)| {
+                (
+                    name.clone(),
+                    PyApproxReport::from_raw(&self.ctx, rep.clone()),
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn state_count(&self) -> usize {
+        self.raw.state_count
+    }
+}
+
+/// Composite result for Template ④ (Closed-loop Tian stability: loop gain, UGF, PM & GM).
+#[pyclass(
+    name = "LoopStabilityApproxResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyLoopStabilityApproxResult {
+    ctx: Arc<CtxState>,
+    raw: LoopStabilityApproxResult,
+}
+
+#[pymethods]
+impl PyLoopStabilityApproxResult {
+    #[getter]
+    fn loop_gain(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.loop_gain.clone())
+    }
+
+    #[getter]
+    fn dc_loop_gain(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.dc_loop_gain.clone())
+    }
+
+    #[getter]
+    fn ugf_hz(&self) -> Option<PyApproxReport> {
+        self.raw
+            .ugf_hz
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn phase_margin_deg(&self) -> Option<PyApproxReport> {
+        self.raw
+            .phase_margin_deg
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn gain_margin_db(&self) -> Option<PyApproxReport> {
+        self.raw
+            .gain_margin_db
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn dominant_poles(&self) -> Vec<PyApproxReport> {
+        self.raw
+            .dominant_poles
+            .iter()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+
+    #[getter]
+    fn dominant_zeros(&self) -> Vec<PyApproxReport> {
+        self.raw
+            .dominant_zeros
+            .iter()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+
+    #[getter]
+    fn bidirectional_used(&self) -> bool {
+        self.raw.bidirectional_used
+    }
+
+    #[getter]
+    fn reverse_ratio(&self) -> f64 {
+        self.raw.reverse_ratio
+    }
+
+    fn _repr_latex_(&self) -> String {
+        format!("$${}$$", self.raw.loop_gain.latex)
+    }
+}
+
+/// Composite result for Template ⑤ (Switched-capacitor z-domain H(z), R_eq & kT/C noise).
+#[pyclass(
+    name = "SwitchedCapApproxResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PySwitchedCapApproxResult {
+    ctx: Arc<CtxState>,
+    raw: SwitchedCapApproxResult,
+}
+
+#[pymethods]
+impl PySwitchedCapApproxResult {
+    #[getter]
+    fn transfer_z(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.transfer_z.clone())
+    }
+
+    #[getter]
+    fn dc_gain(&self) -> PyApproxReport {
+        PyApproxReport::from_raw(&self.ctx, self.raw.dc_gain.clone())
+    }
+
+    #[getter]
+    fn eq_resistance(&self) -> Option<PyApproxReport> {
+        self.raw
+            .eq_resistance
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn ktc_noise_var(&self) -> Option<PyApproxReport> {
+        self.raw
+            .ktc_noise_var
+            .as_ref()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+    }
+
+    #[getter]
+    fn settling_ratio(&self) -> f64 {
+        self.raw.settling_ratio
+    }
+
+    fn _repr_latex_(&self) -> String {
+        format!("$${}$$", self.raw.transfer_z.latex)
     }
 }
 
@@ -1231,4 +1413,261 @@ pub(crate) fn extract_device_taylor3_at_dc(
         rs_extract_device_taylor3_at_dc(&netlist.net, dev_idx, &dc_buf, &params_vec, ctrl_port_idx)
             .map_err(map_error)?;
     Ok((i0, g1, g2, g3))
+}
+
+/// One-shot Template ④ closed-loop Tian stability approximation (`T(s)`, UGF, PM, GM).
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    *,
+    break_elem=None,
+    break_node=None,
+    downstream_elems=None,
+    f_min=1.0,
+    f_max=1.0e9,
+    n_grid=64,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_loop_stability(
+    netlist: &PyNonlinearNetlist,
+    break_elem: Option<usize>,
+    break_node: Option<u32>,
+    downstream_elems: Option<Vec<usize>>,
+    f_min: f64,
+    f_max: f64,
+    n_grid: usize,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyLoopStabilityApproxResult> {
+    let params_vec = opt_f64_vec(params)?;
+    let req = LoopStabilityRequest {
+        break_elem,
+        break_node: break_node.map(NodeId),
+        downstream_elems: downstream_elems.unwrap_or_default(),
+        f_min,
+        f_max,
+        n_grid,
+        params: &params_vec,
+        config: config.map_or_else(ApproxConfig::default, |c| c.inner.clone()),
+    };
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_loop_stability(&out_arena, &netlist.net, &req).map_err(map_error)?;
+    Ok(PyLoopStabilityApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-state Template ④ fast path reusing `NonlinearDcPlan` and converged `dc_x`.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    dc_plan,
+    dc_x,
+    *,
+    break_elem=None,
+    break_node=None,
+    downstream_elems=None,
+    f_min=1.0,
+    f_max=1.0e9,
+    n_grid=64,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_loop_stability_from_plan(
+    netlist: &PyNonlinearNetlist,
+    dc_plan: &PyNonlinearDcPlan,
+    dc_x: &Bound<'_, PyAny>,
+    break_elem: Option<usize>,
+    break_node: Option<u32>,
+    downstream_elems: Option<Vec<usize>>,
+    f_min: f64,
+    f_max: f64,
+    n_grid: usize,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PyLoopStabilityApproxResult> {
+    let dc_buf = input_f64s(dc_x)?;
+    let params_vec = opt_f64_vec(params)?;
+    let req = LoopStabilityRequest {
+        break_elem,
+        break_node: break_node.map(NodeId),
+        downstream_elems: downstream_elems.unwrap_or_default(),
+        f_min,
+        f_max,
+        n_grid,
+        params: &params_vec,
+        config: config.map_or_else(ApproxConfig::default, |c| c.inner.clone()),
+    };
+    let out_arena = netlist.ctx.read()?;
+    let raw =
+        rs_approx_loop_stability_from_plan(&out_arena, &netlist.net, &dc_plan.plan, &dc_buf, &req)
+            .map_err(map_error)?;
+    Ok(PyLoopStabilityApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Template ⑤ switched-capacitor `H(z)`, `R_eq`, & `kT/C` symbolic approximation.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    in_source,
+    out_p,
+    out_n=0,
+    f_clk=1.0e6,
+    harmonics=7,
+    *,
+    phi1_switches=None,
+    phi2_switches=None,
+    f_sig_grid=None,
+    temp_k=300.15,
+    compute_ktc_noise=true,
+    n_samples=None,
+    linear_solver="auto",
+    max_iters=80,
+    abs_tol_v=1e-9,
+    rel_tol_v=1e-8,
+    abs_tol_i=1e-12,
+    max_step_v=5.0,
+    gmin=1e-12,
+    dc_warm_start=true,
+    enable_continuation=true,
+    gmres_tol=1e-9,
+    gmres_max_iters=64,
+    mode="auto",
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_switched_cap(
+    netlist: &PyNonlinearNetlist,
+    in_source: usize,
+    out_p: u32,
+    out_n: u32,
+    f_clk: f64,
+    harmonics: usize,
+    phi1_switches: Option<Vec<usize>>,
+    phi2_switches: Option<Vec<usize>>,
+    f_sig_grid: Option<&Bound<'_, PyAny>>,
+    temp_k: f64,
+    compute_ktc_noise: bool,
+    n_samples: Option<usize>,
+    linear_solver: &str,
+    max_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    abs_tol_i: f64,
+    max_step_v: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    enable_continuation: bool,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PySwitchedCapApproxResult> {
+    let hb_cfg = hb_config(
+        f_clk,
+        harmonics,
+        n_samples,
+        linear_solver,
+        max_iters,
+        abs_tol_v,
+        rel_tol_v,
+        abs_tol_i,
+        max_step_v,
+        gmin,
+        dc_warm_start,
+        enable_continuation,
+        gmres_tol,
+        gmres_max_iters,
+        mode,
+    )?;
+    let params_vec = opt_f64_vec(params)?;
+    let sig_vec = opt_f64_vec(f_sig_grid)?;
+    let mut req =
+        SwitchedCapRequest::new(in_source, NodeId(out_p), NodeId(out_n), f_clk, &params_vec);
+    req.phi1_switches = phi1_switches.unwrap_or_default();
+    req.phi2_switches = phi2_switches.unwrap_or_default();
+    if !sig_vec.is_empty() {
+        req.f_sig_grid = sig_vec;
+    }
+    req.temp_k = temp_k;
+    req.compute_ktc_noise = compute_ktc_noise;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_approx_switched_cap(&out_arena, &netlist.net, &hb_cfg, &req).map_err(map_error)?;
+    Ok(PySwitchedCapApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-state Template ⑤ fast path reusing compiled `HbPacPlan` and optional `HbPnoisePlan`.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    pac_plan,
+    in_source,
+    out_p,
+    out_n=0,
+    f_clk=1.0e6,
+    *,
+    pnoise_plan=None,
+    phi1_switches=None,
+    phi2_switches=None,
+    f_sig_grid=None,
+    temp_k=300.15,
+    compute_ktc_noise=true,
+    params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approx_switched_cap_from_plans(
+    netlist: &PyNonlinearNetlist,
+    pac_plan: &PyHbPacPlan,
+    in_source: usize,
+    out_p: u32,
+    out_n: u32,
+    f_clk: f64,
+    pnoise_plan: Option<PyRef<'_, PyHbPnoisePlan>>,
+    phi1_switches: Option<Vec<usize>>,
+    phi2_switches: Option<Vec<usize>>,
+    f_sig_grid: Option<&Bound<'_, PyAny>>,
+    temp_k: f64,
+    compute_ktc_noise: bool,
+    params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PyApproxConfig>>,
+) -> PyResult<PySwitchedCapApproxResult> {
+    let params_vec = opt_f64_vec(params)?;
+    let sig_vec = opt_f64_vec(f_sig_grid)?;
+    let mut req =
+        SwitchedCapRequest::new(in_source, NodeId(out_p), NodeId(out_n), f_clk, &params_vec);
+    req.phi1_switches = phi1_switches.unwrap_or_default();
+    req.phi2_switches = phi2_switches.unwrap_or_default();
+    if !sig_vec.is_empty() {
+        req.f_sig_grid = sig_vec;
+    }
+    req.temp_k = temp_k;
+    req.compute_ktc_noise = compute_ktc_noise;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let pn_ref = pnoise_plan.as_ref().map(|p| &p.plan);
+    let raw =
+        rs_approx_switched_cap_from_plans(&out_arena, &netlist.net, &pac_plan.plan, pn_ref, &req)
+            .map_err(map_error)?;
+    Ok(PySwitchedCapApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
 }
