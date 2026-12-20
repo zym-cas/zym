@@ -47,6 +47,20 @@ from ._zym import approx_rf_iip3_from_plan as approx_rf_iip3_from_plan
 from ._zym import approx_switched_cap as approx_switched_cap
 from ._zym import approx_switched_cap_from_plans as approx_switched_cap_from_plans
 from ._zym import extract_device_taylor3_at_dc as extract_device_taylor3_at_dc
+from ._zym import DesignVar as DesignVar
+from ._zym import SpecTarget as SpecTarget
+from ._zym import SizingConfig as SizingConfig
+from ._zym import SymbolicInitStep as SymbolicInitStep
+from ._zym import SizingMetricResult as SizingMetricResult
+from ._zym import SizingResult as SizingResult
+from ._zym import size_analog_ic as size_analog_ic
+from ._zym import size_analog_ic_from_plans as size_analog_ic_from_plans
+from ._zym import size_power_converter as size_power_converter
+from ._zym import size_power_converter_from_plan as size_power_converter_from_plan
+from ._zym import size_osc_leeson as size_osc_leeson
+from ._zym import size_osc_leeson_from_plan as size_osc_leeson_from_plan
+from ._zym import size_rf_iip3 as size_rf_iip3
+from ._zym import size_rf_iip3_from_plan as size_rf_iip3_from_plan
 
 
 _ASSUMPTION_BITS = (

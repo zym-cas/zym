@@ -421,11 +421,12 @@ impl std::fmt::Debug for CoupledDcAcAdjointPlan {
 }
 
 impl CoupledDcAcAdjointPlan {
-    /// Compiles the coupled plan for the given output probes.
-    pub(crate) fn compile(
+    /// Compiles the coupled plan for `probes` using an explicit excitation source index.
+    pub fn compile_with_excitation(
         dc: &NonlinearDcPlan,
         netlist: &NonlinearNetlist,
         probes: &[NodeId],
+        excitation: Option<usize>,
     ) -> Result<Self, CircuitError> {
         if probes.is_empty() {
             return Err(CircuitError::Shape(
@@ -440,7 +441,9 @@ impl CoupledDcAcAdjointPlan {
                     .ok_or_else(|| CircuitError::Shape("probe is not a circuit node".into()))
             })
             .collect::<Result<_, _>>()?;
-        let template = dc.compile_ac_template(AcPlanConfig::new(probes[0], GND))?;
+        let mut ac_cfg = AcPlanConfig::new(probes[0], GND);
+        ac_cfg.excitation = excitation;
+        let template = dc.compile_ac_template(ac_cfg)?;
         let probe_plans: Vec<SparseAcPlan> = probes
             .iter()
             .map(|&probe| template.ac_plan().with_output(probe, GND))

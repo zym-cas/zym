@@ -5,8 +5,9 @@ use std::f64::consts::TAU;
 
 use wasm_bindgen::JsError;
 use zym_circuit::approx::{
-    AnalogIcRequest, LoopStabilityRequest, OscLeesonRequest, PelgromParams, PowerSsaRequest,
-    RfDriveConvention, RfIip3Request, SwitchedCapRequest, SymbolLevel,
+    AnalogIcRequest, AnalogIcSizingRequest, DesignVar, LoopStabilityRequest, OscLeesonRequest,
+    OscSizingRequest, PelgromParams, PowerSizingRequest, PowerSsaRequest, RfDriveConvention,
+    RfIip3Request, RfIip3SizingRequest, SpecTarget, SwitchedCapRequest, SymbolLevel, VarScale,
 };
 use zym_circuit::{
     AutoStartup, AutonomousPnoiseConfig, AutonomousPnoisePlan, DcSolveConfig, EkvMosValues,
@@ -21,10 +22,12 @@ use zym_wasm::{
     approx_loop_stability_from_plan_native, approx_loop_stability_native,
     approx_osc_leeson_from_plan_native, approx_power_ssa_from_plan_native,
     approx_rf_iip3_from_plan_native, approx_switched_cap_from_plans_native,
-    approx_switched_cap_native, extract_device_taylor3_at_dc_native, ZymApproxConfig,
-    ZymAutonomousPnoisePlan, ZymContext, ZymHbPacPlan, ZymHbPnoisePlan, ZymNoisePlan,
-    ZymNonlinearDcPlan, ZymNonlinearNetlist, ZymPelgromParams, ZymShootingPssPlan,
-    ZymTwoToneHbPlan,
+    approx_switched_cap_native, extract_device_taylor3_at_dc_native,
+    size_analog_ic_from_plans_native, size_osc_leeson_from_plan_native,
+    size_power_converter_from_plan_native, size_rf_iip3_from_plan_native, ZymApproxConfig,
+    ZymAutonomousPnoisePlan, ZymContext, ZymCoupledDcAcAdjointPlan, ZymDesignVar, ZymHbPacPlan,
+    ZymHbPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan, ZymNonlinearNetlist, ZymPelgromParams,
+    ZymShootingPssPlan, ZymSizingConfig, ZymSpecTarget, ZymTwoToneHbPlan,
 };
 
 fn ok<T>(r: Result<T, JsError>) -> T {
@@ -578,4 +581,349 @@ fn wasm_a2a_sepic_tian_loop_stability_and_switched_cap_native() {
         ok(ok(res_sc_fast.transfer_z().formula().add(&delta)).to_infix(Some(true), None))
             .contains("delta")
     );
+}
+
+#[test]
+fn wasm_a2b_sizing_all_three_domains_and_camel_case_getters_native() {
+    let mut dv = ok(ZymDesignVar::new(
+        "W_in".into(),
+        10.0e-6,
+        120.0e-6,
+        Some("log".into()),
+        None,
+    ));
+    assert_eq!(dv.name(), "W_in");
+    assert_eq!(dv.scale(), "log");
+    dv.set_lb(20.0e-6);
+    assert!((dv.lb() - 20.0e-6).abs() < 1e-18);
+
+    let sp = ZymSpecTarget::ge("dc_gain_db".into(), 6.0, Some(0.25), None);
+    assert_eq!(sp.metric(), "dc_gain_db");
+    assert_eq!(sp.sense(), "ge");
+
+    let mut scfg = ZymSizingConfig::new();
+    assert!(scfg.use_symbolic_warm_start());
+    scfg.set_max_iters(25);
+    assert_eq!(scfg.max_iters(), 25);
+
+    let ctx = ZymContext::new(None);
+    let pad = ok(ctx.symbol("wasm_size_pad"));
+
+    // 1. Domain 1: EKV common-source sizing
+    let mut wn_ic = ZymNonlinearNetlist::new(&ctx);
+    let (in_ic, out_ic) = {
+        let net = wn_ic.net_mut_native();
+        let vdd = net.node("vdd");
+        let vin = net.node("vin");
+        let gate = net.node("gate");
+        let out = net.node("out");
+        let w_sym = net.param("W_in");
+        let c_sym = net.param("C_l");
+        net.add_vsrc(vdd, GND, 1.8);
+        let in_src = net.add_vsrc(vin, GND, 0.72);
+        net.add_resistor(vin, gate, 100.0);
+        net.add_resistor(vdd, out, 2_000.0);
+        net.add_capacitor(out, GND, ElemValue::Sym(c_sym));
+        let mut m1 = EkvMosValues::with_geometry(20.0e-6, 0.5e-6, 1.8e-4, 0.45);
+        m1.w = ElemValue::Sym(w_sym);
+        m1.polarity = MosPolarity::Nmos;
+        m1.lambda = ElemValue::Numeric(0.05);
+        m1.cox = ElemValue::Numeric(8.5e-3);
+        net.add_ekv_mos_values(out, gate, GND, GND, &m1).unwrap();
+        (in_src, out)
+    };
+    let dc_ic =
+        ZymNonlinearDcPlan::from_raw_native(NonlinearDcPlan::compile(wn_ic.net_native()).unwrap());
+    let ac_ic = ZymCoupledDcAcAdjointPlan::from_raw_native(
+        dc_ic
+            .plan_native()
+            .compile_dc_ac_adjoint_plan_with_excitation(wn_ic.net_native(), &[out_ic], Some(in_ic))
+            .unwrap(),
+    );
+    let mut ncfg = NoiseConfig::new(out_ic, GND);
+    ncfg.input_source = Some(in_ic);
+    let noise_ic =
+        ZymNoisePlan::from_raw_native(NoisePlan::compile(wn_ic.net_native(), ncfg).unwrap());
+    let mut req_ic = AnalogIcSizingRequest::new(
+        out_ic,
+        GND,
+        in_ic,
+        vec![
+            DesignVar::new("W_in", 20.0e-6, 120.0e-6, VarScale::Log),
+            DesignVar::new("C_l", 0.5e-12, 8.0e-12, VarScale::Log),
+        ],
+        vec![
+            SpecTarget::ge("dc_gain_db", 6.0, 0.25),
+            SpecTarget::ge("f_ugf", 25.0e6, 5.0e5),
+        ],
+        &[],
+    );
+    req_ic.f_noise = Some(1.0e5);
+    req_ic.config.max_iters = 25;
+    let res_ic = ok(size_analog_ic_from_plans_native(
+        &wn_ic,
+        &dc_ic,
+        &ac_ic,
+        Some(&noise_ic),
+        &req_ic,
+    ));
+    assert!(res_ic.all_specs_met());
+    assert!(!res_ic.opt_params_native().is_empty());
+    let reports_ic = res_ic.final_reports_native();
+    assert!(!reports_ic.is_empty() && reports_ic.iter().all(|r| r.certified()));
+    assert!(
+        ok(ok(reports_ic[0].formula().add(&pad)).to_infix(Some(true), None))
+            .contains("wasm_size_pad")
+    );
+
+    // 2. Domain 2: Boost CCM sizing
+    let mut wn_pwr = ZymNonlinearNetlist::new(&ctx);
+    let period = 5.0e-6;
+    let (out_pwr, l_pwr) = {
+        let net = wn_pwr.net_mut_native();
+        let t_sym = net.time_symbol_id();
+        let vin_n = net.node("vin");
+        let ctrl = net.node("ctrl");
+        let sw = net.node("sw");
+        let vout = net.node("vout");
+        let d_sym = net.param("D");
+        let l_sym = net.param("L");
+        let c_sym = net.param("C");
+        net.add_vsrc(vin_n, GND, 12.0);
+        let w = net.real_expr(TAU / period).unwrap();
+        let pi = net.real_expr(std::f64::consts::PI).unwrap();
+        let k = net.real_expr(10.0).unwrap();
+        let half = net.real_expr(0.5).unwrap();
+        let span = net.real_expr(5.0).unwrap();
+        let a = net.arena();
+        let t_e = a.intern_sym(RegionKind::Base, t_sym);
+        let d_e = a.intern_sym(RegionKind::Base, d_sym);
+        let c1 = a.intern_fun(
+            RegionKind::Base,
+            zym_core::FunKind::Cos,
+            &[a.mul(RegionKind::Base, &[w, t_e])],
+        );
+        let c2 = a.intern_fun(
+            RegionKind::Base,
+            zym_core::FunKind::Cos,
+            &[a.mul(RegionKind::Base, &[pi, d_e])],
+        );
+        let diff = a.sub(RegionKind::Base, c1, c2);
+        let th = a.intern_fun(
+            RegionKind::Base,
+            zym_core::FunKind::Tanh,
+            &[a.mul(RegionKind::Base, &[k, diff])],
+        );
+        let gate = a.mul(
+            RegionKind::Base,
+            &[
+                span,
+                a.mul(
+                    RegionKind::Base,
+                    &[half, a.add(RegionKind::Base, &[th, zym_core::ExprId::ONE])],
+                ),
+            ],
+        );
+        net.add_vsrc_expr(ctrl, GND, gate, t_sym);
+        let l_idx = net.add_inductor(vin_n, sw, ElemValue::Sym(l_sym));
+        net.add_smooth_switch(
+            sw,
+            GND,
+            ctrl,
+            GND,
+            ElemValue::Numeric(0.05),
+            ElemValue::Numeric(5.0e5),
+            ElemValue::Numeric(2.5),
+            ElemValue::Numeric(0.6),
+        )
+        .unwrap();
+        net.add_diode(
+            sw,
+            vout,
+            ElemValue::Numeric(1e-5),
+            ElemValue::Numeric(0.025),
+        )
+        .unwrap();
+        net.add_capacitor(vout, GND, ElemValue::Sym(c_sym));
+        net.add_resistor(vout, GND, 15.0);
+        (vout, l_idx)
+    };
+    let mut pss_cfg = ShootingPssConfig::new(period)
+        .with_steps_per_period(256)
+        .with_method(TransientMethod::Bdf2)
+        .with_rannacher_steps(2)
+        .with_pre_shoot_cycles(2)
+        .with_linear_solver(ShootingLinearSolver::DirectMonodromy);
+    pss_cfg.abs_tol_v = 1e-11;
+    pss_cfg.rel_tol_v = 1e-11;
+    let pss_plan = ZymShootingPssPlan::from_raw_native(
+        ShootingPssPlan::compile(wn_pwr.net_native(), &pss_cfg).unwrap(),
+    );
+    let mut req_pwr = PowerSizingRequest::new(
+        12.0,
+        out_pwr,
+        1.0 / period,
+        vec![
+            DesignVar::new("D", 0.20, 0.70, VarScale::Logit),
+            DesignVar::new("L", 20.0e-6, 300.0e-6, VarScale::Log),
+            DesignVar::new("C", 20.0e-6, 300.0e-6, VarScale::Log),
+        ],
+        vec![
+            SpecTarget::eq("v_out", 24.0, 0.25),
+            SpecTarget::le("delta_il", 0.80, 0.04),
+        ],
+        &[],
+    );
+    req_pwr.inductor_elem_idx = Some(l_pwr);
+    req_pwr.duty_param_name = Some("D".into());
+    req_pwr.config.max_iters = 25;
+    let res_pwr = ok(size_power_converter_from_plan_native(
+        &wn_pwr, &pss_plan, &req_pwr,
+    ));
+    assert!(res_pwr.all_specs_met());
+    assert!(!res_pwr.symbolic_trace_native().is_empty());
+    assert!(res_pwr
+        .final_reports_native()
+        .iter()
+        .all(|r| r.certified() && r.active_regime() == "power_ccm"));
+
+    // 3. Domain 3A (LC VCO) + 3B (Degenerated LNA)
+    let mut wn_osc = ZymNonlinearNetlist::new(&ctx);
+    let (vt_osc, osc_cfg) = {
+        let l_nom = 2.5e-9_f64;
+        let c_nom = 4.0e-12_f64;
+        let net = wn_osc.net_mut_native();
+        let vt = net.node("vt");
+        let l_sym = net.param("L_tank");
+        let c_sym = net.param("C_tank");
+        let g_sym = net.param("g_neg");
+        net.add_inductor(vt, GND, ElemValue::Sym(l_sym));
+        net.add_capacitor(vt, GND, ElemValue::Sym(c_sym));
+        net.add_resistor(vt, GND, 1.0e3);
+        let alpha3 = net.real_expr(0.5e-3).unwrap();
+        let a = net.arena();
+        let v0 = a.intern_sym(RegionKind::Base, net.port_symbol(0));
+        let g_id = a.intern_sym(RegionKind::Base, g_sym);
+        let i_neg = a.add(
+            RegionKind::Base,
+            &[
+                a.neg(RegionKind::Base, a.mul(RegionKind::Base, &[g_id, v0])),
+                a.mul(
+                    RegionKind::Base,
+                    &[
+                        alpha3,
+                        a.pow(RegionKind::Base, v0, a.int(RegionKind::Base, 3)),
+                    ],
+                ),
+            ],
+        );
+        net.add_nonlinear_current(vt, GND, &[(vt, GND)], i_neg);
+        let f0 = 1.0 / (TAU * (l_nom * c_nom).sqrt());
+        let amp0 = ((4.0_f64 / 3.0) * (1.8e-3 - 1.0e-3) / 0.5e-3).sqrt();
+        let v_unk = net.net().node_unknown(vt).unwrap();
+        let k = 11usize;
+        let mut cfg = AutonomousPnoiseConfig::new(f0, 5).with_phase_unknown(v_unk as u32);
+        let mut x_init = vec![0.0; net.unknowns() * k];
+        x_init[v_unk * k + 1] = amp0;
+        let l_br = usize::from(v_unk == 0);
+        x_init[l_br * k + 2] = amp0 / (TAU * f0 * l_nom);
+        cfg.auto.startup = AutoStartup::Guess { f0_hz: f0, x_init };
+        (vt, cfg)
+    };
+    let osc_plan = ZymAutonomousPnoisePlan::from_raw_native(
+        AutonomousPnoisePlan::compile(wn_osc.net_native(), &osc_cfg).unwrap(),
+    );
+    let req_osc = OscSizingRequest::new(
+        vt_osc,
+        GND,
+        2.0e9,
+        1.0e5,
+        vec![
+            DesignVar::new("L_tank", 1.5e-9, 5.0e-9, VarScale::Log),
+            DesignVar::new("C_tank", 2.0e-12, 8.0e-12, VarScale::Log),
+            DesignVar::new("g_neg", 1.2e-3, 3.0e-3, VarScale::Log),
+        ],
+        vec![
+            SpecTarget::eq("f_osc", 2.0e9, 2.0e6),
+            SpecTarget::le("phase_noise_dbc", -121.0, 0.5),
+        ],
+        &[],
+    );
+    let res_osc = ok(size_osc_leeson_from_plan_native(
+        &wn_osc, &osc_plan, &req_osc,
+    ));
+    assert!(res_osc.all_specs_met());
+    assert!(res_osc.final_reports_native().iter().all(|r| r.certified()));
+
+    let mut wn_rf = ZymNonlinearNetlist::new(&ctx);
+    let v_tone = 5.0e-3_f64;
+    let r_s = 50.0_f64;
+    let r_load = 500.0_f64;
+    let (rf_src, out_rf, probe_rf, hb2_cfg) = {
+        let net = wn_rf.net_mut_native();
+        let vdd = net.node("vdd");
+        let vin = net.node("vin");
+        let gate = net.node("gate");
+        let src_n = net.node("src_n");
+        let out = net.node("out");
+        let r_sym = net.param("R_deg");
+        let v_sym = net.param("V_bias");
+        let w_sym = net.param("W_lna");
+        net.add_vsrc(vdd, GND, 1.8);
+        let rf_src = net.add_vsrc(vin, GND, ElemValue::Sym(v_sym));
+        net.add_resistor(vin, gate, r_s);
+        net.add_resistor(vdd, out, r_load);
+        net.add_resistor(src_n, GND, ElemValue::Sym(r_sym));
+        let mut m1 = EkvMosValues::with_geometry(40.0e-6, 0.5e-6, 2.0e-4, 0.45);
+        m1.w = ElemValue::Sym(w_sym);
+        m1.polarity = MosPolarity::Nmos;
+        m1.lambda = ElemValue::Numeric(0.02);
+        net.add_ekv_mos_values(out, gate, src_n, src_n, &m1)
+            .unwrap();
+        let probe = net.net().node_unknown(out).unwrap();
+        let mut cfg =
+            TwoToneHbConfig::new(100.0e6, 101.0e6, TwoToneTruncation::Diamond { order: 5 })
+                .with_tone_sources(vec![
+                    TwoToneSource::cos(rf_src, 1, 0, v_tone),
+                    TwoToneSource::cos(rf_src, 0, 1, v_tone),
+                ]);
+        cfg.abs_tol_v = 1e-13;
+        cfg.rel_tol_v = 1e-13;
+        (rf_src, out, probe, cfg)
+    };
+    let hb2_plan = ZymTwoToneHbPlan::from_raw_native(
+        TwoToneHbPlan::compile(wn_rf.net_native(), &hb2_cfg).unwrap(),
+    );
+    let dc_rf =
+        ZymNonlinearDcPlan::from_raw_native(NonlinearDcPlan::compile(wn_rf.net_native()).unwrap());
+    let pin_dbm = RfDriveConvention::SeriesMatched { r_s }.peak_v_to_dbm(v_tone);
+    let mut req_rf = RfIip3SizingRequest::new(
+        out_rf,
+        rf_src,
+        probe_rf,
+        r_load,
+        pin_dbm,
+        vec![
+            DesignVar::new("R_deg", 50.0, 180.0, VarScale::Log),
+            DesignVar::new("V_bias", 0.75, 1.05, VarScale::Linear),
+            DesignVar::new("W_lna", 25.0e-6, 80.0e-6, VarScale::Log),
+        ],
+        vec![
+            SpecTarget::ge("gain_db", 3.0, 0.25),
+            SpecTarget::ge("iip3_dbm", 10.0, 0.25),
+        ],
+        &[],
+    );
+    req_rf.drive = RfDriveConvention::SeriesMatched { r_s };
+    let res_rf = ok(size_rf_iip3_from_plan_native(
+        &wn_rf,
+        &hb2_plan,
+        Some(&dc_rf),
+        &req_rf,
+    ));
+    assert!(res_rf.all_specs_met());
+    assert!(res_rf
+        .final_reports_native()
+        .iter()
+        .all(|r| r.certified() && r.active_regime() == "rf_weak_cubic"));
 }

@@ -31,14 +31,17 @@
 //! ```
 
 pub use zym_circuit::approx::{
-    extract_device_taylor3_at_dc, ActiveRegime, AnalogIcRequest, ApproxConfig, DropStage,
-    DroppedTerm, LoopStabilityRequest, OscLeesonRequest, PelgromParams, PowerSsaRequest,
-    RfDriveConvention, RfIip3Request, SensitivityEntry, SwitchedCapRequest, SymbolLevel,
+    extract_device_taylor3_at_dc, invert_ekv_id_for_gm_w, invert_ekv_w_for_gm_id, ActiveRegime,
+    AnalogIcRequest, AnalogIcSizingRequest, ApproxConfig, DesignVar, DropStage, DroppedTerm,
+    LoopStabilityRequest, OscLeesonRequest, OscSizingRequest, PelgromParams, PowerSizingRequest,
+    PowerSsaRequest, RfDriveConvention, RfIip3Request, RfIip3SizingRequest, SensitivityEntry,
+    SizingConfig, SizingMetricResult, SpecSense, SpecTarget, SwitchedCapRequest, SymbolLevel,
+    SymbolicInitStep, VarScale,
 };
 use zym_circuit::{
-    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult, CircuitError, HbConfig,
-    HbPacPlan, HbPnoisePlan, NoisePlan, NonlinearDcPlan, NonlinearNetlist, ShootingPssConfig,
-    ShootingPssPlan, TwoToneHbConfig, TwoToneHbPlan,
+    AutonomousPnoiseConfig, AutonomousPnoisePlan, AutonomousPnoiseResult, CircuitError,
+    CoupledDcAcAdjointPlan, HbConfig, HbPacPlan, HbPnoisePlan, NoisePlan, NonlinearDcPlan,
+    NonlinearNetlist, ShootingPssConfig, ShootingPssPlan, TwoToneHbConfig, TwoToneHbPlan,
 };
 
 use crate::context::Context;
@@ -203,6 +206,48 @@ impl SwitchedCapApproxResult {
             eq_resistance: raw.eq_resistance.map(|r| ApproxReport::from_raw(ctx, r)),
             ktc_noise_var: raw.ktc_noise_var.map(|r| ApproxReport::from_raw(ctx, r)),
             settling_ratio: raw.settling_ratio,
+        }
+    }
+}
+
+/// Full closed-loop sizing result with [`Expr`]-bound `final_reports` on a [`Context`].
+#[derive(Clone, Debug)]
+pub struct SizingResult {
+    pub init_params: Vec<(String, f64)>,
+    pub opt_params: Vec<(String, f64)>,
+    pub symbolic_trace: Vec<SymbolicInitStep>,
+    pub metrics: Vec<SizingMetricResult>,
+    pub final_reports: Vec<ApproxReport>,
+    pub lbfgsb_iters: usize,
+    pub oracle_evals: usize,
+    pub warm_start_ms: f64,
+    pub opt_ms: f64,
+    pub recertify_ms: f64,
+    pub wall_time_ms: f64,
+    pub converged: bool,
+    pub all_specs_met: bool,
+}
+
+impl SizingResult {
+    pub fn from_raw(ctx: &Context, raw: zym_circuit::approx::SizingResult) -> Self {
+        Self {
+            init_params: raw.init_params,
+            opt_params: raw.opt_params,
+            symbolic_trace: raw.symbolic_trace,
+            metrics: raw.metrics,
+            final_reports: raw
+                .final_reports
+                .into_iter()
+                .map(|r| ApproxReport::from_raw(ctx, r))
+                .collect(),
+            lbfgsb_iters: raw.lbfgsb_iters,
+            oracle_evals: raw.oracle_evals,
+            warm_start_ms: raw.warm_start_ms,
+            opt_ms: raw.opt_ms,
+            recertify_ms: raw.recertify_ms,
+            wall_time_ms: raw.wall_time_ms,
+            converged: raw.converged,
+            all_specs_met: raw.all_specs_met,
         }
     }
 }
@@ -417,4 +462,116 @@ pub fn approx_switched_cap_from_plans(
         )
     })?;
     Ok(SwitchedCapApproxResult::from_raw(ctx, raw))
+}
+
+/// Borrowed-plan Domain 1 closed-loop Analog IC sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_analog_ic_from_plans(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    dc_plan: &NonlinearDcPlan,
+    ac_adj_plan: &CoupledDcAcAdjointPlan,
+    noise_plan: Option<&NoisePlan>,
+    req: &AnalogIcSizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_analog_ic_from_plans(
+            netlist,
+            dc_plan,
+            ac_adj_plan,
+            noise_plan,
+            req,
+            out_arena,
+        )
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// One-shot Domain 1 closed-loop Analog IC sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_analog_ic(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    req: &AnalogIcSizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw =
+        ctx.with_arena(|out_arena| zym_circuit::approx::size_analog_ic(netlist, req, out_arena))?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// Borrowed-plan Domain 2 closed-loop power converter sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_power_converter_from_plan(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    pss_plan: &ShootingPssPlan,
+    req: &PowerSizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_power_converter_from_plan(netlist, pss_plan, req, out_arena)
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// One-shot Domain 2 closed-loop power converter sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_power_converter(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    pss_cfg: &ShootingPssConfig,
+    req: &PowerSizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_power_converter(netlist, pss_cfg, req, out_arena)
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// Borrowed-plan Domain 3A closed-loop oscillator phase-noise sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_osc_leeson_from_plan(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    pnoise_plan: &AutonomousPnoisePlan,
+    req: &OscSizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_osc_leeson_from_plan(netlist, pnoise_plan, req, out_arena)
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// One-shot Domain 3A closed-loop oscillator phase-noise sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_osc_leeson(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    pnoise_cfg: &AutonomousPnoiseConfig,
+    req: &OscSizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_osc_leeson(netlist, pnoise_cfg, req, out_arena)
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// Borrowed-plan Domain 3B closed-loop RF gain/IIP3 sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_rf_iip3_from_plan(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    hb2_plan: &TwoToneHbPlan,
+    dc_plan: Option<&NonlinearDcPlan>,
+    req: &RfIip3SizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_rf_iip3_from_plan(netlist, hb2_plan, dc_plan, req, out_arena)
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
+}
+
+/// One-shot Domain 3B closed-loop RF gain/IIP3 sizing returning [`Expr`]-bound results on `ctx`.
+pub fn size_rf_iip3(
+    ctx: &Context,
+    netlist: &NonlinearNetlist,
+    hb2_cfg: &TwoToneHbConfig,
+    req: &RfIip3SizingRequest<'_>,
+) -> Result<SizingResult, CircuitError> {
+    let raw = ctx.with_arena(|out_arena| {
+        zym_circuit::approx::size_rf_iip3(netlist, hb2_cfg, req, out_arena)
+    })?;
+    Ok(SizingResult::from_raw(ctx, raw))
 }

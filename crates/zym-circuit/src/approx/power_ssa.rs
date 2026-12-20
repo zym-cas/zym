@@ -493,20 +493,38 @@ pub fn approx_power_ssa_from_plan(
     }
 
     // Periodic VJP sensitivity if netlist has parameters.
-    if plan.num_params() > 0 {
+    if plan.num_params() > 0 && !req.params.is_empty() {
         if let Some(vout_u) = netlist.net().node_unknown(req.out_p) {
+            let mut plan_params_owned = Vec::new();
+            let plan_params: &[f64] = if plan.param_names() == netlist.param_names()
+                && req.params.len() == plan.num_params()
+            {
+                req.params
+            } else {
+                plan_params_owned.reserve(plan.num_params());
+                for pname in plan.param_names() {
+                    let v = netlist
+                        .param_names()
+                        .iter()
+                        .position(|n| n == pname)
+                        .and_then(|idx| req.params.get(idx).copied())
+                        .unwrap_or(0.0);
+                    plan_params_owned.push(v);
+                }
+                &plan_params_owned
+            };
             let mut cot = vec![0.0f64; m_pts * n_unk];
             if plan.period_mean_cotangent_into(vout_u, &mut cot).is_ok() {
                 let mut grads = vec![0.0f64; plan.num_params()];
                 if plan
-                    .solve_vjp_from_traj_into(req.params, 1, traj, &cot, &mut grads)
+                    .solve_vjp_from_traj_into(plan_params, 1, traj, &cot, &mut grads)
                     .is_ok()
                 {
                     let denom = stage.v_out_mean.abs().max(1e-9);
                     for (p_idx, (pname, &g)) in
                         plan.param_names().iter().zip(grads.iter()).enumerate()
                     {
-                        let ns = (g * req.params[p_idx] / denom).abs();
+                        let ns = (g * plan_params[p_idx] / denom).abs();
                         sensitivity_ranking.push(SensitivityEntry {
                             name: pname.clone(),
                             normalized_sensitivity: ns,
@@ -3949,7 +3967,7 @@ fn solve_steady_state_block_decoupled(
         x.extend(vc);
         x
     } else {
-        let neg_a: Vec<ExprId> = avg
+        let mut mat: Vec<ExprId> = avg
             .a
             .iter()
             .map(|&e| {
@@ -3960,7 +3978,110 @@ fn solve_steady_state_block_decoupled(
                 }
             })
             .collect();
-        solve_symbolic_square(arena, &neg_a, &b_u, nx)?
+        let mut rhs = b_u;
+        if nx >= 4 {
+            // 4th-order coupled-parasitic topologies (e.g., SEPIC/Cuk with shared switch R_on)
+            // can have rank-1 A_LL sub-blocks where Schur elimination produces exact zero pivots
+            // that only simplify via bounded rational normalization.
+            let neg_one = arena.int(RegionKind::Base, -1);
+            for k in 0..nx {
+                let mut best_r = None;
+                let mut best_ops = usize::MAX;
+                for r in k..nx {
+                    let mut cell = mat[r * nx + k];
+                    if cell != ExprId::ZERO
+                        && (arena.meta(cell).feat_mask & zym_core::FeatFlags::HAS_NON_POS_INT_POW)
+                            != 0
+                    {
+                        let norm = normalize_textbook_rational(arena, cell, 64, 6);
+                        if norm != cell {
+                            cell = norm;
+                            mat[r * nx + k] = norm;
+                        }
+                    }
+                    if cell == ExprId::ZERO {
+                        continue;
+                    }
+                    let ops = if cell == ExprId::ONE || cell == neg_one {
+                        0
+                    } else if arena.node(cell).is_leaf() {
+                        1
+                    } else {
+                        2 + arena.children_of(cell).len()
+                    };
+                    if ops < best_ops {
+                        best_ops = ops;
+                        best_r = Some(r);
+                        if ops == 0 {
+                            break;
+                        }
+                    }
+                }
+                let Some(br) = best_r else {
+                    return Err(CircuitError::Singular);
+                };
+                if br != k {
+                    for c in k..nx {
+                        mat.swap(k * nx + c, br * nx + c);
+                    }
+                    rhs.swap(k, br);
+                }
+                let piv = mat[k * nx + k];
+                let piv_is_one = piv == ExprId::ONE;
+                let piv_is_neg_one = piv == neg_one;
+                for r in (k + 1)..nx {
+                    let ar = mat[r * nx + k];
+                    if ar == ExprId::ZERO {
+                        continue;
+                    }
+                    let factor = if piv_is_one {
+                        ar
+                    } else if piv_is_neg_one {
+                        arena.neg(RegionKind::Base, ar)
+                    } else if ar == piv {
+                        ExprId::ONE
+                    } else {
+                        normalize_textbook_rational(
+                            arena,
+                            zym_rules::simplify_fast(arena, sym_div_a(arena, ar, piv)),
+                            48,
+                            5,
+                        )
+                    };
+                    for c in (k + 1)..nx {
+                        let akc = mat[k * nx + c];
+                        if akc != ExprId::ZERO {
+                            let prod = sym_mul_a(arena, factor, akc);
+                            let old = mat[r * nx + c];
+                            let upd = zym_rules::simplify_fast(arena, sym_sub_a(arena, old, prod));
+                            mat[r * nx + c] = normalize_textbook_rational(arena, upd, 48, 5);
+                        }
+                    }
+                    let rkc = rhs[k];
+                    if rkc != ExprId::ZERO {
+                        let prod = sym_mul_a(arena, factor, rkc);
+                        let upd = zym_rules::simplify_fast(arena, sym_sub_a(arena, rhs[r], prod));
+                        rhs[r] = normalize_textbook_rational(arena, upd, 48, 5);
+                    }
+                }
+            }
+            for k in (0..nx).rev() {
+                let piv = mat[k * nx + k];
+                let mut acc = rhs[k];
+                for c in (k + 1)..nx {
+                    let akc = mat[k * nx + c];
+                    let rc = rhs[c];
+                    if akc != ExprId::ZERO && rc != ExprId::ZERO {
+                        acc = sym_sub_a(arena, acc, sym_mul_a(arena, akc, rc));
+                    }
+                }
+                let sol = zym_rules::simplify_fast(arena, sym_div_a(arena, acc, piv));
+                rhs[k] = normalize_textbook_rational(arena, sol, 64, 5);
+            }
+            rhs
+        } else {
+            solve_symbolic_square(arena, &mat, &rhs, nx)?
+        }
     };
 
     let mut vout = sym_add_a(

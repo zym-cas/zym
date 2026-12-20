@@ -15,14 +15,20 @@
 
 pub mod analog_ic;
 pub(crate) mod generalized_sag;
+pub mod lbfgsb;
 pub mod loop_stability;
 pub mod power_ssa;
 pub mod report;
 pub mod rf_osc;
 pub(crate) mod sbg;
+pub mod sizing;
 pub mod switched_cap;
 
 pub use analog_ic::{approx_analog_ic, approx_analog_ic_from_plans, AnalogIcRequest};
+pub use lbfgsb::{
+    minimize_box, minimize_with_workspace, minimize_with_workspace_into, LbfgsbConfig, LbfgsbError,
+    LbfgsbOutcome, LbfgsbWorkspace, VarScale,
+};
 pub use loop_stability::{
     approx_loop_stability, approx_loop_stability_from_plan, LoopStabilityRequest,
 };
@@ -35,6 +41,13 @@ pub use report::{
 pub use rf_osc::{
     approx_osc_leeson, approx_osc_leeson_from_plan, approx_rf_iip3, approx_rf_iip3_from_plan,
     extract_device_taylor3_at_dc, OscLeesonRequest, RfIip3Request,
+};
+pub use sizing::{
+    invert_ekv_id_for_gm_w, invert_ekv_w_for_gm_id, size_analog_ic, size_analog_ic_from_plans,
+    size_osc_leeson, size_osc_leeson_from_plan, size_power_converter,
+    size_power_converter_from_plan, size_rf_iip3, size_rf_iip3_from_plan, AnalogIcSizingRequest,
+    DesignVar, OscSizingRequest, PowerSizingRequest, RfIip3SizingRequest, SizingConfig,
+    SizingMetricResult, SizingResult, SpecSense, SpecTarget, SymbolicInitStep,
 };
 pub use switched_cap::{approx_switched_cap, approx_switched_cap_from_plans, SwitchedCapRequest};
 

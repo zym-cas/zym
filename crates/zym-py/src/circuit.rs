@@ -1660,6 +1660,21 @@ impl PyNonlinearNetlist {
             .map_err(map_error)?;
         Ok(PyCoupledDcAcAdjointPlan { plan })
     }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan with an explicit small-signal excitation source index.
+    #[pyo3(signature = (probes, excitation=None))]
+    fn compile_dc_ac_adjoint_plan_with_excitation(
+        &self,
+        probes: Vec<u32>,
+        excitation: Option<usize>,
+    ) -> PyResult<PyCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.into_iter().map(NodeId).collect();
+        let plan = self
+            .net
+            .compile_dc_ac_adjoint_plan_with_excitation(&probes, excitation)
+            .map_err(map_error)?;
+        Ok(PyCoupledDcAcAdjointPlan { plan })
+    }
     /// Adds an independent voltage source driven by a waveform dict (or a
     /// `zym.Expr` of the time symbol).
     fn add_vsrc_waveform(
@@ -2377,6 +2392,22 @@ impl PyNonlinearDcPlan {
     #[getter]
     fn num_devices(&self) -> usize {
         self.plan.device_count()
+    }
+
+    /// Compiles a coupled DC→AC adjoint plan reusing this compiled DC topology.
+    #[pyo3(signature = (netlist, probes, excitation=None))]
+    fn compile_dc_ac_adjoint_plan_with_excitation(
+        &self,
+        netlist: &PyNonlinearNetlist,
+        probes: Vec<u32>,
+        excitation: Option<usize>,
+    ) -> PyResult<PyCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.into_iter().map(NodeId).collect();
+        let plan = self
+            .plan
+            .compile_dc_ac_adjoint_plan_with_excitation(&netlist.net, &probes, excitation)
+            .map_err(map_error)?;
+        Ok(PyCoupledDcAcAdjointPlan { plan })
     }
 
     #[pyo3(signature = (params=None, mode="auto", gmin=1e-12, init=None))]
@@ -5780,7 +5811,7 @@ impl PyAutonomousPnoisePlan {
 /// Compiles the coupled DC→AC total-derivative adjoint plan.
 #[pyclass(name = "CoupledDcAcAdjointPlan", module = "zym")]
 pub struct PyCoupledDcAcAdjointPlan {
-    plan: CoupledDcAcAdjointPlan,
+    pub(crate) plan: CoupledDcAcAdjointPlan,
 }
 
 fn bode_loss_kind(name: &str) -> PyResult<BodeLossKind> {

@@ -16,11 +16,19 @@ use zym_circuit::approx::{
     approx_rf_iip3 as rs_approx_rf_iip3, approx_rf_iip3_from_plan as rs_approx_rf_iip3_from_plan,
     approx_switched_cap as rs_approx_switched_cap,
     approx_switched_cap_from_plans as rs_approx_switched_cap_from_plans,
-    extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc, AnalogIcApproxResult,
-    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, LoopStabilityApproxResult,
-    LoopStabilityRequest, OscLeesonApproxResult, OscLeesonRequest, PelgromParams,
-    PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention, RfIip3ApproxResult, RfIip3Request,
-    SensitivityEntry, SwitchedCapApproxResult, SwitchedCapRequest, SymbolLevel,
+    extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc,
+    size_analog_ic as rs_size_analog_ic, size_analog_ic_from_plans as rs_size_analog_ic_from_plans,
+    size_osc_leeson as rs_size_osc_leeson,
+    size_osc_leeson_from_plan as rs_size_osc_leeson_from_plan,
+    size_power_converter as rs_size_power_converter,
+    size_power_converter_from_plan as rs_size_power_converter_from_plan,
+    size_rf_iip3 as rs_size_rf_iip3, size_rf_iip3_from_plan as rs_size_rf_iip3_from_plan,
+    AnalogIcApproxResult, AnalogIcRequest, AnalogIcSizingRequest, ApproxConfig, ApproxReport,
+    DesignVar, DroppedTerm, LoopStabilityApproxResult, LoopStabilityRequest, OscLeesonApproxResult,
+    OscLeesonRequest, OscSizingRequest, PelgromParams, PowerSizingRequest, PowerSsaApproxResult,
+    PowerSsaRequest, RfDriveConvention, RfIip3ApproxResult, RfIip3Request, RfIip3SizingRequest,
+    SensitivityEntry, SizingConfig, SizingMetricResult, SizingResult, SpecSense, SpecTarget,
+    SwitchedCapApproxResult, SwitchedCapRequest, SymbolLevel, SymbolicInitStep, VarScale,
 };
 use zym_circuit::{
     AutoStartup, AutonomousHbConfig, AutonomousHbSummary, AutonomousPnoiseConfig,
@@ -29,8 +37,9 @@ use zym_circuit::{
 
 use crate::circuit::{
     hb_config, input_f64s, map_error, parse_two_tone_sources_net, parse_two_tone_truncation,
-    shooting_pss_config, two_tone_hb_config, PyAutonomousPnoisePlan, PyHbPacPlan, PyHbPnoisePlan,
-    PyNoisePlan, PyNonlinearDcPlan, PyNonlinearNetlist, PyShootingPssPlan, PyTwoToneHbPlan,
+    shooting_pss_config, two_tone_hb_config, PyAutonomousPnoisePlan, PyCoupledDcAcAdjointPlan,
+    PyHbPacPlan, PyHbPnoisePlan, PyNoisePlan, PyNonlinearDcPlan, PyNonlinearNetlist,
+    PyShootingPssPlan, PyTwoToneHbPlan,
 };
 use crate::context::CtxState;
 use crate::error::value;
@@ -1667,6 +1676,1198 @@ pub(crate) fn approx_switched_cap_from_plans(
         rs_approx_switched_cap_from_plans(&out_arena, &netlist.net, &pac_plan.plan, pn_ref, &req)
             .map_err(map_error)?;
     Ok(PySwitchedCapApproxResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+// ======================================================================
+// Batch A2b: Symbolic-to-Sizing Reverse Synthesis & O(1) Adjoint Engine
+// ======================================================================
+
+fn parse_var_scale(s: &str) -> PyResult<VarScale> {
+    match s.to_ascii_lowercase().as_str() {
+        "linear" => Ok(VarScale::Linear),
+        "log" => Ok(VarScale::Log),
+        "logit" => Ok(VarScale::Logit),
+        _ => Err(value(format!(
+            "scale must be 'linear', 'log', or 'logit', got {s}"
+        ))),
+    }
+}
+
+fn parse_spec_sense(s: &str) -> PyResult<SpecSense> {
+    match s.to_ascii_lowercase().as_str() {
+        "eq" | "==" => Ok(SpecSense::Eq),
+        "ge" | ">=" => Ok(SpecSense::Ge),
+        "le" | "<=" => Ok(SpecSense::Le),
+        _ => Err(value(format!("sense must be 'eq', 'ge', or 'le', got {s}"))),
+    }
+}
+
+/// Bounded design variable mapped to a named netlist parameter.
+#[pyclass(name = "DesignVar", module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyDesignVar {
+    pub(crate) inner: DesignVar,
+}
+
+#[pymethods]
+impl PyDesignVar {
+    #[new]
+    #[pyo3(signature = (name, lb, ub, scale="log", initial_hint=None))]
+    fn new(
+        name: String,
+        lb: f64,
+        ub: f64,
+        scale: &str,
+        initial_hint: Option<f64>,
+    ) -> PyResult<Self> {
+        let mut inner = DesignVar::new(name, lb, ub, parse_var_scale(scale)?);
+        inner.initial_hint = initial_hint;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    #[getter]
+    fn lb(&self) -> f64 {
+        self.inner.lb
+    }
+
+    #[setter]
+    fn set_lb(&mut self, v: f64) {
+        self.inner.lb = v;
+    }
+
+    #[getter]
+    fn ub(&self) -> f64 {
+        self.inner.ub
+    }
+
+    #[setter]
+    fn set_ub(&mut self, v: f64) {
+        self.inner.ub = v;
+    }
+
+    #[getter]
+    fn scale(&self) -> &'static str {
+        self.inner.scale.name()
+    }
+
+    #[setter]
+    fn set_scale(&mut self, s: &str) -> PyResult<()> {
+        self.inner.scale = parse_var_scale(s)?;
+        Ok(())
+    }
+
+    #[getter]
+    fn initial_hint(&self) -> Option<f64> {
+        self.inner.initial_hint
+    }
+
+    #[setter]
+    fn set_initial_hint(&mut self, v: Option<f64>) {
+        self.inner.initial_hint = v;
+    }
+
+    fn baseline_guess(&self) -> f64 {
+        self.inner.baseline_guess()
+    }
+}
+
+/// Declarative target specification for closed-loop circuit sizing.
+#[pyclass(name = "SpecTarget", module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PySpecTarget {
+    pub(crate) inner: SpecTarget,
+}
+
+#[pymethods]
+impl PySpecTarget {
+    #[new]
+    #[pyo3(signature = (metric, sense, target, tol=1e-6, weight=1.0))]
+    fn new(metric: String, sense: &str, target: f64, tol: f64, weight: f64) -> PyResult<Self> {
+        Ok(Self {
+            inner: SpecTarget {
+                metric,
+                sense: parse_spec_sense(sense)?,
+                target,
+                weight,
+                tol,
+            },
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (metric, target, tol=1e-6, weight=1.0))]
+    fn eq(metric: String, target: f64, tol: f64, weight: f64) -> Self {
+        Self {
+            inner: SpecTarget::eq(metric, target, tol).with_weight(weight),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (metric, target, tol=1e-6, weight=1.0))]
+    fn ge(metric: String, target: f64, tol: f64, weight: f64) -> Self {
+        Self {
+            inner: SpecTarget::ge(metric, target, tol).with_weight(weight),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (metric, target, tol=1e-6, weight=1.0))]
+    fn le(metric: String, target: f64, tol: f64, weight: f64) -> Self {
+        Self {
+            inner: SpecTarget::le(metric, target, tol).with_weight(weight),
+        }
+    }
+
+    #[getter]
+    fn metric(&self) -> &str {
+        &self.inner.metric
+    }
+
+    #[getter]
+    fn sense(&self) -> &'static str {
+        self.inner.sense.name()
+    }
+
+    #[getter]
+    fn target(&self) -> f64 {
+        self.inner.target
+    }
+
+    #[setter]
+    fn set_target(&mut self, v: f64) {
+        self.inner.target = v;
+    }
+
+    #[getter]
+    fn tol(&self) -> f64 {
+        self.inner.tol
+    }
+
+    #[setter]
+    fn set_tol(&mut self, v: f64) {
+        self.inner.tol = v;
+    }
+
+    #[getter]
+    fn weight(&self) -> f64 {
+        self.inner.weight
+    }
+
+    #[setter]
+    fn set_weight(&mut self, v: f64) {
+        self.inner.weight = v;
+    }
+}
+
+/// Configuration for Stage-1 symbolic warm-start + L-BFGS-B + Stage-3 re-certification.
+#[pyclass(name = "SizingConfig", module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PySizingConfig {
+    pub(crate) inner: SizingConfig,
+}
+
+#[pymethods]
+impl PySizingConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        max_iters=60,
+        gtol=1e-6,
+        ftol=1e-10,
+        memory_m=8,
+        penalty_weight=100.0,
+        regime_barrier_weight=10.0,
+        use_symbolic_warm_start=true,
+        recertify_final=true,
+        approx_config=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        max_iters: usize,
+        gtol: f64,
+        ftol: f64,
+        memory_m: usize,
+        penalty_weight: f64,
+        regime_barrier_weight: f64,
+        use_symbolic_warm_start: bool,
+        recertify_final: bool,
+        approx_config: Option<PyRef<'_, PyApproxConfig>>,
+    ) -> Self {
+        Self {
+            inner: SizingConfig {
+                max_iters,
+                gtol,
+                ftol,
+                memory_m,
+                penalty_weight,
+                regime_barrier_weight,
+                use_symbolic_warm_start,
+                recertify_final,
+                approx_config: approx_config.map(|c| c.inner.clone()).unwrap_or_default(),
+            },
+        }
+    }
+
+    #[getter]
+    fn max_iters(&self) -> usize {
+        self.inner.max_iters
+    }
+    #[setter]
+    fn set_max_iters(&mut self, v: usize) {
+        self.inner.max_iters = v;
+    }
+    #[getter]
+    fn gtol(&self) -> f64 {
+        self.inner.gtol
+    }
+    #[setter]
+    fn set_gtol(&mut self, v: f64) {
+        self.inner.gtol = v;
+    }
+    #[getter]
+    fn ftol(&self) -> f64 {
+        self.inner.ftol
+    }
+    #[setter]
+    fn set_ftol(&mut self, v: f64) {
+        self.inner.ftol = v;
+    }
+    #[getter]
+    fn memory_m(&self) -> usize {
+        self.inner.memory_m
+    }
+    #[setter]
+    fn set_memory_m(&mut self, v: usize) {
+        self.inner.memory_m = v;
+    }
+    #[getter]
+    fn penalty_weight(&self) -> f64 {
+        self.inner.penalty_weight
+    }
+    #[setter]
+    fn set_penalty_weight(&mut self, v: f64) {
+        self.inner.penalty_weight = v;
+    }
+    #[getter]
+    fn regime_barrier_weight(&self) -> f64 {
+        self.inner.regime_barrier_weight
+    }
+    #[setter]
+    fn set_regime_barrier_weight(&mut self, v: f64) {
+        self.inner.regime_barrier_weight = v;
+    }
+    #[getter]
+    fn use_symbolic_warm_start(&self) -> bool {
+        self.inner.use_symbolic_warm_start
+    }
+    #[setter]
+    fn set_use_symbolic_warm_start(&mut self, v: bool) {
+        self.inner.use_symbolic_warm_start = v;
+    }
+    #[getter]
+    fn recertify_final(&self) -> bool {
+        self.inner.recertify_final
+    }
+    #[setter]
+    fn set_recertify_final(&mut self, v: bool) {
+        self.inner.recertify_final = v;
+    }
+    #[getter]
+    fn approx_config(&self) -> PyApproxConfig {
+        PyApproxConfig {
+            inner: self.inner.approx_config.clone(),
+        }
+    }
+    #[setter]
+    fn set_approx_config(&mut self, c: &PyApproxConfig) {
+        self.inner.approx_config = c.inner.clone();
+    }
+}
+
+/// Record of one Stage-1 symbolic inversion step producing an initial design-variable value.
+#[pyclass(name = "SymbolicInitStep", frozen, module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PySymbolicInitStep {
+    inner: SymbolicInitStep,
+}
+
+#[pymethods]
+impl PySymbolicInitStep {
+    #[getter]
+    fn metric(&self) -> &str {
+        &self.inner.metric
+    }
+    #[getter]
+    fn formula_latex(&self) -> &str {
+        &self.inner.formula_latex
+    }
+    #[getter]
+    fn solved_var(&self) -> &str {
+        &self.inner.solved_var
+    }
+    #[getter]
+    fn solved_expr_latex(&self) -> &str {
+        &self.inner.solved_expr_latex
+    }
+    #[getter]
+    fn value(&self) -> f64 {
+        self.inner.value
+    }
+    #[getter]
+    fn clamped(&self) -> bool {
+        self.inner.clamped
+    }
+}
+
+/// Before/after quantitative evaluation of one sizing specification metric.
+#[pyclass(
+    name = "SizingMetricResult",
+    frozen,
+    module = "zym",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PySizingMetricResult {
+    inner: SizingMetricResult,
+}
+
+#[pymethods]
+impl PySizingMetricResult {
+    #[getter]
+    fn metric(&self) -> &str {
+        &self.inner.metric
+    }
+    #[getter]
+    fn init_value(&self) -> f64 {
+        self.inner.init_value
+    }
+    #[getter]
+    fn final_value(&self) -> f64 {
+        self.inner.final_value
+    }
+    #[getter]
+    fn target(&self) -> f64 {
+        self.inner.target
+    }
+    #[getter]
+    fn sense(&self) -> &'static str {
+        self.inner.sense.name()
+    }
+    #[getter]
+    fn satisfied(&self) -> bool {
+        self.inner.satisfied
+    }
+}
+
+/// Full closed-loop sizing result returned by `size_*` synthesis routines.
+#[pyclass(name = "SizingResult", frozen, module = "zym", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PySizingResult {
+    ctx: Arc<CtxState>,
+    raw: SizingResult,
+}
+
+#[pymethods]
+impl PySizingResult {
+    #[getter]
+    fn init_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, val) in &self.raw.init_params {
+            d.set_item(name, *val)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn opt_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, val) in &self.raw.opt_params {
+            d.set_item(name, *val)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn symbolic_trace(&self) -> Vec<PySymbolicInitStep> {
+        self.raw
+            .symbolic_trace
+            .iter()
+            .cloned()
+            .map(|inner| PySymbolicInitStep { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn metrics(&self) -> Vec<PySizingMetricResult> {
+        self.raw
+            .metrics
+            .iter()
+            .cloned()
+            .map(|inner| PySizingMetricResult { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn final_reports(&self) -> Vec<PyApproxReport> {
+        self.raw
+            .final_reports
+            .iter()
+            .cloned()
+            .map(|r| PyApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+
+    #[getter]
+    fn lbfgsb_iters(&self) -> usize {
+        self.raw.lbfgsb_iters
+    }
+    #[getter]
+    fn oracle_evals(&self) -> usize {
+        self.raw.oracle_evals
+    }
+    #[getter]
+    fn warm_start_ms(&self) -> f64 {
+        self.raw.warm_start_ms
+    }
+    #[getter]
+    fn opt_ms(&self) -> f64 {
+        self.raw.opt_ms
+    }
+    #[getter]
+    fn recertify_ms(&self) -> f64 {
+        self.raw.recertify_ms
+    }
+    #[getter]
+    fn wall_time_ms(&self) -> f64 {
+        self.raw.wall_time_ms
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.raw.converged
+    }
+    #[getter]
+    fn all_specs_met(&self) -> bool {
+        self.raw.all_specs_met
+    }
+}
+
+fn collect_design_vars(items: Vec<PyRef<'_, PyDesignVar>>) -> Vec<DesignVar> {
+    items.into_iter().map(|d| d.inner.clone()).collect()
+}
+
+fn collect_spec_targets(items: Vec<PyRef<'_, PySpecTarget>>) -> Vec<SpecTarget> {
+    items.into_iter().map(|s| s.inner.clone()).collect()
+}
+
+/// Borrowed-plan Domain 1 closed-loop Analog IC sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    dc_plan,
+    ac_adj_plan,
+    out_p,
+    in_source,
+    design_vars,
+    specs,
+    *,
+    out_n=0,
+    noise_plan=None,
+    base_params=None,
+    f_dc=1.0,
+    f_min=1.0,
+    f_max=1.0e9,
+    f_noise=Some(1.0e4),
+    temp_k=300.15,
+    loop_break_elem=None,
+    loop_break_node=None,
+    loop_downstream_elems=None,
+    vdsat_margin=0.05,
+    power_weight=0.0,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_analog_ic_from_plans(
+    netlist: &PyNonlinearNetlist,
+    dc_plan: &PyNonlinearDcPlan,
+    ac_adj_plan: &PyCoupledDcAcAdjointPlan,
+    out_p: u32,
+    in_source: usize,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    out_n: u32,
+    noise_plan: Option<PyRef<'_, PyNoisePlan>>,
+    base_params: Option<&Bound<'_, PyAny>>,
+    f_dc: f64,
+    f_min: f64,
+    f_max: f64,
+    f_noise: Option<f64>,
+    temp_k: f64,
+    loop_break_elem: Option<usize>,
+    loop_break_node: Option<u32>,
+    loop_downstream_elems: Option<Vec<usize>>,
+    vdsat_margin: f64,
+    power_weight: f64,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let bp = opt_f64_vec(base_params)?;
+    let mut req = AnalogIcSizingRequest::new(
+        NodeId(out_p),
+        NodeId(out_n),
+        in_source,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.f_dc = f_dc;
+    req.f_min = f_min;
+    req.f_max = f_max;
+    req.f_noise = f_noise;
+    req.temp_k = temp_k;
+    req.loop_break_elem = loop_break_elem;
+    req.loop_break_node = loop_break_node.map(NodeId);
+    req.loop_downstream_elems = loop_downstream_elems.unwrap_or_default();
+    req.vdsat_margin = vdsat_margin;
+    req.power_weight = power_weight;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_analog_ic_from_plans(
+        &netlist.net,
+        &dc_plan.plan,
+        &ac_adj_plan.plan,
+        noise_plan.as_ref().map(|p| &p.plan),
+        &req,
+        &out_arena,
+    )
+    .map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Domain 1 closed-loop Analog IC sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    out_p,
+    in_source,
+    design_vars,
+    specs,
+    *,
+    out_n=0,
+    base_params=None,
+    f_dc=1.0,
+    f_min=1.0,
+    f_max=1.0e9,
+    f_noise=Some(1.0e4),
+    temp_k=300.15,
+    loop_break_elem=None,
+    loop_break_node=None,
+    loop_downstream_elems=None,
+    vdsat_margin=0.05,
+    power_weight=0.0,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_analog_ic(
+    netlist: &PyNonlinearNetlist,
+    out_p: u32,
+    in_source: usize,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    out_n: u32,
+    base_params: Option<&Bound<'_, PyAny>>,
+    f_dc: f64,
+    f_min: f64,
+    f_max: f64,
+    f_noise: Option<f64>,
+    temp_k: f64,
+    loop_break_elem: Option<usize>,
+    loop_break_node: Option<u32>,
+    loop_downstream_elems: Option<Vec<usize>>,
+    vdsat_margin: f64,
+    power_weight: f64,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let bp = opt_f64_vec(base_params)?;
+    let mut req = AnalogIcSizingRequest::new(
+        NodeId(out_p),
+        NodeId(out_n),
+        in_source,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.f_dc = f_dc;
+    req.f_min = f_min;
+    req.f_max = f_max;
+    req.f_noise = f_noise;
+    req.temp_k = temp_k;
+    req.loop_break_elem = loop_break_elem;
+    req.loop_break_node = loop_break_node.map(NodeId);
+    req.loop_downstream_elems = loop_downstream_elems.unwrap_or_default();
+    req.vdsat_margin = vdsat_margin;
+    req.power_weight = power_weight;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_analog_ic(&netlist.net, &req, &out_arena).map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-plan Domain 2 closed-loop power converter sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    pss_plan,
+    v_in,
+    out_node,
+    f_sw,
+    design_vars,
+    specs,
+    *,
+    inductor_branch_idx=0,
+    inductor_elem_idx=None,
+    duty_param_name=None,
+    ccm_min_ratio=0.05,
+    ripple_beta=25.0,
+    base_params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_power_converter_from_plan(
+    netlist: &PyNonlinearNetlist,
+    pss_plan: &PyShootingPssPlan,
+    v_in: f64,
+    out_node: u32,
+    f_sw: f64,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    inductor_branch_idx: usize,
+    inductor_elem_idx: Option<usize>,
+    duty_param_name: Option<String>,
+    ccm_min_ratio: f64,
+    ripple_beta: f64,
+    base_params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let bp = opt_f64_vec(base_params)?;
+    let mut req = PowerSizingRequest::new(
+        v_in,
+        NodeId(out_node),
+        f_sw,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.inductor_branch_idx = inductor_branch_idx;
+    req.inductor_elem_idx = inductor_elem_idx;
+    req.duty_param_name = duty_param_name;
+    req.ccm_min_ratio = ccm_min_ratio;
+    req.ripple_beta = ripple_beta;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_power_converter_from_plan(&netlist.net, &pss_plan.plan, &req, &out_arena)
+        .map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Domain 2 closed-loop power converter sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    period,
+    v_in,
+    out_node,
+    design_vars,
+    specs,
+    *,
+    steps_per_period=128,
+    min_edge_steps=4,
+    extra_breakpoints=None,
+    method="bdf2",
+    rannacher_steps=2,
+    pre_shoot_cycles=2,
+    max_shooting_iters=30,
+    abs_tol_v=1e-11,
+    rel_tol_v=1e-11,
+    step_max_newton_iters=20,
+    step_abs_tol_i=1e-10,
+    gmin=1e-12,
+    dc_warm_start=true,
+    linear_solver="direct",
+    gmres_restart=40,
+    gmres_tol=1e-9,
+    gmres_max_iters=120,
+    mode="auto",
+    inductor_branch_idx=0,
+    inductor_elem_idx=None,
+    duty_param_name=None,
+    ccm_min_ratio=0.05,
+    ripple_beta=25.0,
+    base_params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_power_converter(
+    netlist: &PyNonlinearNetlist,
+    period: f64,
+    v_in: f64,
+    out_node: u32,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    steps_per_period: usize,
+    min_edge_steps: usize,
+    extra_breakpoints: Option<Vec<f64>>,
+    method: &str,
+    rannacher_steps: usize,
+    pre_shoot_cycles: usize,
+    max_shooting_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    step_max_newton_iters: usize,
+    step_abs_tol_i: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    linear_solver: &str,
+    gmres_restart: usize,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+    inductor_branch_idx: usize,
+    inductor_elem_idx: Option<usize>,
+    duty_param_name: Option<String>,
+    ccm_min_ratio: f64,
+    ripple_beta: f64,
+    base_params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let pss_cfg = shooting_pss_config(
+        period,
+        steps_per_period,
+        min_edge_steps,
+        extra_breakpoints,
+        method,
+        rannacher_steps,
+        pre_shoot_cycles,
+        max_shooting_iters,
+        abs_tol_v,
+        rel_tol_v,
+        step_max_newton_iters,
+        step_abs_tol_i,
+        gmin,
+        dc_warm_start,
+        linear_solver,
+        gmres_restart,
+        gmres_tol,
+        gmres_max_iters,
+        mode,
+    )?;
+    let bp = opt_f64_vec(base_params)?;
+    let mut req = PowerSizingRequest::new(
+        v_in,
+        NodeId(out_node),
+        1.0 / period.max(1e-30),
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.inductor_branch_idx = inductor_branch_idx;
+    req.inductor_elem_idx = inductor_elem_idx;
+    req.duty_param_name = duty_param_name;
+    req.ccm_min_ratio = ccm_min_ratio;
+    req.ripple_beta = ripple_beta;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw =
+        rs_size_power_converter(&netlist.net, &pss_cfg, &req, &out_arena).map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-plan Domain 3A closed-loop oscillator phase-noise sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    pnoise_plan,
+    tank_p,
+    f_osc_guess,
+    f_offset,
+    design_vars,
+    specs,
+    *,
+    tank_n=0,
+    temp_k=300.15,
+    min_amp_v=0.05,
+    base_params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_osc_leeson_from_plan(
+    netlist: &PyNonlinearNetlist,
+    pnoise_plan: &PyAutonomousPnoisePlan,
+    tank_p: u32,
+    f_osc_guess: f64,
+    f_offset: f64,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    tank_n: u32,
+    temp_k: f64,
+    min_amp_v: f64,
+    base_params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let bp = opt_f64_vec(base_params)?;
+    let mut req = OscSizingRequest::new(
+        NodeId(tank_p),
+        NodeId(tank_n),
+        f_osc_guess,
+        f_offset,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.temp_k = temp_k;
+    req.min_amp_v = min_amp_v;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_osc_leeson_from_plan(&netlist.net, &pnoise_plan.plan, &req, &out_arena)
+        .map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Domain 3A closed-loop oscillator phase-noise sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    f0_hint,
+    harmonics,
+    tank_p,
+    f_offset,
+    design_vars,
+    specs,
+    *,
+    tank_n=0,
+    phase_unknown=None,
+    t_stop=None,
+    n_steps=4096,
+    kick_node=None,
+    kick_v=5e-3,
+    f0_guess=None,
+    x_init=None,
+    max_iters=60,
+    abs_tol_i=1e-12,
+    abs_tol_v=1e-11,
+    rel_tol_v=1e-11,
+    min_amplitude=1e-4,
+    temp_k=300.15,
+    f_floor=1e-3,
+    supply_sources=None,
+    min_amp_v=0.05,
+    base_params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_osc_leeson(
+    netlist: &PyNonlinearNetlist,
+    f0_hint: f64,
+    harmonics: usize,
+    tank_p: u32,
+    f_offset: f64,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    tank_n: u32,
+    phase_unknown: Option<u32>,
+    t_stop: Option<f64>,
+    n_steps: usize,
+    kick_node: Option<u32>,
+    kick_v: f64,
+    f0_guess: Option<f64>,
+    x_init: Option<Vec<f64>>,
+    max_iters: usize,
+    abs_tol_i: f64,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    min_amplitude: f64,
+    temp_k: f64,
+    f_floor: f64,
+    supply_sources: Option<Vec<usize>>,
+    min_amp_v: f64,
+    base_params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let mut auto_cfg = AutonomousHbConfig::new(f0_hint, harmonics)
+        .with_max_iters(max_iters)
+        .with_min_amplitude(min_amplitude);
+    auto_cfg.phase_unknown = phase_unknown;
+    auto_cfg.abs_tol_i = abs_tol_i;
+    auto_cfg.abs_tol_v = abs_tol_v;
+    auto_cfg.rel_tol_v = rel_tol_v;
+    auto_cfg.startup = match (f0_guess, x_init) {
+        (Some(f0_hz), Some(x_init)) => AutoStartup::Guess { f0_hz, x_init },
+        (None, None) => AutoStartup::TransientFft {
+            t_stop,
+            n_steps,
+            kick_node,
+            kick_v,
+        },
+        _ => {
+            return Err(value(
+                "f0_guess and x_init must both be provided for Guess startup",
+            ))
+        }
+    };
+    let mut pnoise_cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg)
+        .with_temp_k(temp_k)
+        .with_f_floor(f_floor);
+    if let Some(sups) = supply_sources {
+        pnoise_cfg = pnoise_cfg.with_supply_sources(sups);
+    }
+    let bp = opt_f64_vec(base_params)?;
+    let mut req = OscSizingRequest::new(
+        NodeId(tank_p),
+        NodeId(tank_n),
+        f0_hint,
+        f_offset,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.temp_k = temp_k;
+    req.min_amp_v = min_amp_v;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_osc_leeson(&netlist.net, &pnoise_cfg, &req, &out_arena).map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// Borrowed-plan Domain 3B closed-loop RF gain & IIP3 sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    hb2_plan,
+    out_p,
+    in_source,
+    out_probe_idx,
+    r_load,
+    pin_dbm,
+    design_vars,
+    specs,
+    *,
+    dc_plan=None,
+    out_n=0,
+    drive="direct_voltage",
+    r_ref=50.0,
+    r_load_param_name=None,
+    base_params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_rf_iip3_from_plan(
+    netlist: &PyNonlinearNetlist,
+    hb2_plan: &PyTwoToneHbPlan,
+    out_p: u32,
+    in_source: usize,
+    out_probe_idx: usize,
+    r_load: f64,
+    pin_dbm: f64,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    dc_plan: Option<PyRef<'_, PyNonlinearDcPlan>>,
+    out_n: u32,
+    drive: &str,
+    r_ref: f64,
+    r_load_param_name: Option<String>,
+    base_params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let bp = opt_f64_vec(base_params)?;
+    let conv = parse_drive_convention(drive, r_ref)?;
+    let mut req = RfIip3SizingRequest::new(
+        NodeId(out_p),
+        in_source,
+        out_probe_idx,
+        r_load,
+        pin_dbm,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.out_n = NodeId(out_n);
+    req.drive = conv;
+    req.r_load_param_name = r_load_param_name;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_rf_iip3_from_plan(
+        &netlist.net,
+        &hb2_plan.plan,
+        dc_plan.as_ref().map(|p| &p.plan),
+        &req,
+        &out_arena,
+    )
+    .map_err(map_error)?;
+    Ok(PySizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+/// One-shot Domain 3B closed-loop RF gain & IIP3 sizing.
+#[pyfunction]
+#[pyo3(signature = (
+    netlist,
+    out_p,
+    in_source,
+    out_probe_idx,
+    r_load,
+    f1,
+    f2,
+    tone_sources,
+    pin_dbm,
+    design_vars,
+    specs,
+    *,
+    truncation="diamond",
+    order=5,
+    h1=None,
+    h2=None,
+    n_samples_1=None,
+    n_samples_2=None,
+    max_iters=60,
+    abs_tol_v=1e-12,
+    rel_tol_v=1e-10,
+    abs_tol_i=1e-12,
+    max_step_v=2.0,
+    gmin=1e-12,
+    dc_warm_start=true,
+    enable_continuation=true,
+    gmres_restart=40,
+    gmres_tol=1e-9,
+    gmres_max_iters=120,
+    mode="auto",
+    out_n=0,
+    drive="direct_voltage",
+    r_ref=50.0,
+    r_load_param_name=None,
+    base_params=None,
+    config=None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_rf_iip3(
+    netlist: &mut PyNonlinearNetlist,
+    out_p: u32,
+    in_source: usize,
+    out_probe_idx: usize,
+    r_load: f64,
+    f1: f64,
+    f2: f64,
+    tone_sources: &Bound<'_, PyAny>,
+    pin_dbm: f64,
+    design_vars: Vec<PyRef<'_, PyDesignVar>>,
+    specs: Vec<PyRef<'_, PySpecTarget>>,
+    truncation: &str,
+    order: usize,
+    h1: Option<usize>,
+    h2: Option<usize>,
+    n_samples_1: Option<usize>,
+    n_samples_2: Option<usize>,
+    max_iters: usize,
+    abs_tol_v: f64,
+    rel_tol_v: f64,
+    abs_tol_i: f64,
+    max_step_v: f64,
+    gmin: f64,
+    dc_warm_start: bool,
+    enable_continuation: bool,
+    gmres_restart: usize,
+    gmres_tol: f64,
+    gmres_max_iters: usize,
+    mode: &str,
+    out_n: u32,
+    drive: &str,
+    r_ref: f64,
+    r_load_param_name: Option<String>,
+    base_params: Option<&Bound<'_, PyAny>>,
+    config: Option<PyRef<'_, PySizingConfig>>,
+) -> PyResult<PySizingResult> {
+    let trunc = parse_two_tone_truncation(truncation, order, h1, h2)?;
+    let sources = parse_two_tone_sources_net(&netlist.ctx, &mut netlist.net, tone_sources)?;
+    let hb2_cfg = two_tone_hb_config(
+        f1,
+        f2,
+        trunc,
+        sources,
+        n_samples_1,
+        n_samples_2,
+        max_iters,
+        abs_tol_v,
+        rel_tol_v,
+        abs_tol_i,
+        max_step_v,
+        gmin,
+        dc_warm_start,
+        enable_continuation,
+        gmres_restart,
+        gmres_tol,
+        gmres_max_iters,
+        mode,
+    )?;
+    let bp = opt_f64_vec(base_params)?;
+    let conv = parse_drive_convention(drive, r_ref)?;
+    let mut req = RfIip3SizingRequest::new(
+        NodeId(out_p),
+        in_source,
+        out_probe_idx,
+        r_load,
+        pin_dbm,
+        collect_design_vars(design_vars),
+        collect_spec_targets(specs),
+        &bp,
+    );
+    req.out_n = NodeId(out_n);
+    req.drive = conv;
+    req.r_load_param_name = r_load_param_name;
+    if let Some(cfg) = config {
+        req.config = cfg.inner.clone();
+    }
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_rf_iip3(&netlist.net, &hb2_cfg, &req, &out_arena).map_err(map_error)?;
+    Ok(PySizingResult {
         ctx: Arc::clone(&netlist.ctx),
         raw,
     })

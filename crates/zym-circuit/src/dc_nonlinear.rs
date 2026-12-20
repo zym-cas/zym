@@ -388,6 +388,16 @@ impl NonlinearNetlist {
         dc.compile_dc_ac_adjoint_plan(self, probes)
     }
 
+    /// Compiles a coupled DC→AC total-derivative adjoint plan with explicit excitation source.
+    pub fn compile_dc_ac_adjoint_plan_with_excitation(
+        &self,
+        probes: &[NodeId],
+        excitation: Option<usize>,
+    ) -> Result<crate::dc_ac_adjoint::CoupledDcAcAdjointPlan, CircuitError> {
+        let dc = NonlinearDcPlan::compile(self)?;
+        dc.compile_dc_ac_adjoint_plan_with_excitation(self, probes, excitation)
+    }
+
     pub fn new() -> Self {
         Self {
             net: Netlist::new(),
@@ -3381,7 +3391,21 @@ impl NonlinearDcPlan {
         netlist: &NonlinearNetlist,
         probes: &[NodeId],
     ) -> Result<crate::dc_ac_adjoint::CoupledDcAcAdjointPlan, CircuitError> {
-        crate::dc_ac_adjoint::CoupledDcAcAdjointPlan::compile(self, netlist, probes)
+        crate::dc_ac_adjoint::CoupledDcAcAdjointPlan::compile_with_excitation(
+            self, netlist, probes, None,
+        )
+    }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan with explicit excitation source.
+    pub fn compile_dc_ac_adjoint_plan_with_excitation(
+        &self,
+        netlist: &NonlinearNetlist,
+        probes: &[NodeId],
+        excitation: Option<usize>,
+    ) -> Result<crate::dc_ac_adjoint::CoupledDcAcAdjointPlan, CircuitError> {
+        crate::dc_ac_adjoint::CoupledDcAcAdjointPlan::compile_with_excitation(
+            self, netlist, probes, excitation,
+        )
     }
 
     pub(crate) fn net(&self) -> &Netlist {

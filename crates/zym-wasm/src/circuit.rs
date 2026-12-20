@@ -1342,6 +1342,21 @@ impl ZymNonlinearNetlist {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(ZymCoupledDcAcAdjointPlan { plan })
     }
+
+    /// Compiles the coupled DC→AC total-derivative adjoint plan with an explicit small-signal excitation source index.
+    #[wasm_bindgen(js_name = compileDcAcAdjointPlanWithExcitation)]
+    pub fn compile_dc_ac_adjoint_plan_with_excitation(
+        &self,
+        probes: &js_sys::Uint32Array,
+        excitation: Option<usize>,
+    ) -> Result<ZymCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.to_vec().into_iter().map(NodeId).collect();
+        let plan = self
+            .net
+            .compile_dc_ac_adjoint_plan_with_excitation(&probes, excitation)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymCoupledDcAcAdjointPlan { plan })
+    }
 }
 
 fn bode_loss(name: &str) -> Result<BodeLossKind> {
@@ -1362,7 +1377,17 @@ fn set_field(obj: &js_sys::Object, name: &str, value: &JsValue) {
 /// A compiled O(1) coupled DC→AC total-derivative adjoint plan.
 #[wasm_bindgen]
 pub struct ZymCoupledDcAcAdjointPlan {
-    plan: CoupledDcAcAdjointPlan,
+    pub(crate) plan: CoupledDcAcAdjointPlan,
+}
+
+impl ZymCoupledDcAcAdjointPlan {
+    pub fn from_raw_native(plan: CoupledDcAcAdjointPlan) -> Self {
+        Self { plan }
+    }
+
+    pub fn plan_native(&self) -> &CoupledDcAcAdjointPlan {
+        &self.plan
+    }
 }
 
 #[wasm_bindgen]
@@ -1710,6 +1735,22 @@ impl ZymNonlinearDcPlan {
     #[wasm_bindgen(getter, js_name = numDevices)]
     pub fn num_devices(&self) -> usize {
         self.plan.device_count()
+    }
+
+    /// Compiles a coupled DC→AC adjoint plan reusing this compiled DC topology.
+    #[wasm_bindgen(js_name = compileDcAcAdjointPlanWithExcitation)]
+    pub fn compile_dc_ac_adjoint_plan_with_excitation(
+        &self,
+        netlist: &ZymNonlinearNetlist,
+        probes: &js_sys::Uint32Array,
+        excitation: Option<usize>,
+    ) -> Result<ZymCoupledDcAcAdjointPlan> {
+        let probes: Vec<NodeId> = probes.to_vec().into_iter().map(NodeId).collect();
+        let plan = self
+            .plan
+            .compile_dc_ac_adjoint_plan_with_excitation(&netlist.net, &probes, excitation)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymCoupledDcAcAdjointPlan { plan })
     }
 
     #[wasm_bindgen(js_name = solveSingle)]

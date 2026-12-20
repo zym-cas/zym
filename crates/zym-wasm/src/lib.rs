@@ -66,14 +66,20 @@ pub use approx::{
     approx_rf_iip3_from_plan_native, approx_rf_iip3_native, approx_switched_cap,
     approx_switched_cap_from_plans, approx_switched_cap_from_plans_native,
     approx_switched_cap_native, extract_device_taylor3_at_dc, extract_device_taylor3_at_dc_native,
-    ZymAnalogIcApproxResult, ZymApproxConfig, ZymApproxReport, ZymDroppedTerm,
-    ZymLoopStabilityApproxResult, ZymOscLeesonApproxResult, ZymPelgromParams,
-    ZymPowerSsaApproxResult, ZymRfIip3ApproxResult, ZymSensitivityEntry,
-    ZymSwitchedCapApproxResult,
+    size_analog_ic, size_analog_ic_from_plans, size_analog_ic_from_plans_native,
+    size_analog_ic_native, size_osc_leeson, size_osc_leeson_from_plan,
+    size_osc_leeson_from_plan_native, size_osc_leeson_native, size_power_converter,
+    size_power_converter_from_plan, size_power_converter_from_plan_native,
+    size_power_converter_native, size_rf_iip3, size_rf_iip3_from_plan,
+    size_rf_iip3_from_plan_native, size_rf_iip3_native, ZymAnalogIcApproxResult, ZymApproxConfig,
+    ZymApproxReport, ZymDesignVar, ZymDroppedTerm, ZymLoopStabilityApproxResult,
+    ZymOscLeesonApproxResult, ZymPelgromParams, ZymPowerSsaApproxResult, ZymRfIip3ApproxResult,
+    ZymSensitivityEntry, ZymSizingConfig, ZymSizingMetricResult, ZymSizingResult, ZymSpecTarget,
+    ZymSwitchedCapApproxResult, ZymSymbolicInitStep,
 };
 pub use circuit::{
-    ZymAutonomousPnoisePlan, ZymHbPacPlan, ZymHbPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan,
-    ZymNonlinearNetlist, ZymShootingPssPlan, ZymTwoToneHbPlan,
+    ZymAutonomousPnoisePlan, ZymCoupledDcAcAdjointPlan, ZymHbPacPlan, ZymHbPnoisePlan,
+    ZymNoisePlan, ZymNonlinearDcPlan, ZymNonlinearNetlist, ZymShootingPssPlan, ZymTwoToneHbPlan,
 };
 pub use compiled::{WgslBindings, WgslDescriptor, ZymCompiledProgram, ZymSweepSession};
 pub use context::{ArenaStats, ZymContext};

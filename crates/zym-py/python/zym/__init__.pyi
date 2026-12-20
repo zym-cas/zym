@@ -867,6 +867,9 @@ class NonlinearNetlist:
     def compile_dc_ac_adjoint_plan(
         self, probes: list[int]
     ) -> CoupledDcAcAdjointPlan: ...
+    def compile_dc_ac_adjoint_plan_with_excitation(
+        self, probes: list[int], excitation: Optional[int] = ...
+    ) -> CoupledDcAcAdjointPlan: ...
     def compile_hb_plan(
         self,
         f0: float,
@@ -1099,6 +1102,9 @@ class SpiceCircuit:
     def compile_dc_ac_adjoint_plan(
         self, probes: list[int]
     ) -> CoupledDcAcAdjointPlan: ...
+    def compile_dc_ac_adjoint_plan_with_excitation(
+        self, probes: list[int], excitation: Optional[int] = ...
+    ) -> CoupledDcAcAdjointPlan: ...
     def compile_hb_plan(
         self,
         f0: Optional[float] = ...,
@@ -1246,6 +1252,9 @@ class NonlinearDcPlan:
     def num_outputs(self) -> int: ...
     @property
     def num_devices(self) -> int: ...
+    def compile_dc_ac_adjoint_plan_with_excitation(
+        self, netlist: NonlinearNetlist, probes: list[int], excitation: Optional[int] = ...
+    ) -> CoupledDcAcAdjointPlan: ...
     def solve_single(
         self,
         params: Any = ...,
@@ -1573,6 +1582,9 @@ class HarmonicBalancePlan:
     def is_matrix_free(self) -> bool: ...
     @property
     def num_devices(self) -> int: ...
+    def compile_dc_ac_adjoint_plan_with_excitation(
+        self, netlist: NonlinearNetlist, probes: list[int], excitation: Optional[int] = ...
+    ) -> CoupledDcAcAdjointPlan: ...
     @property
     def num_charges(self) -> int: ...
     @property
@@ -2694,3 +2706,402 @@ def extract_device_taylor3_at_dc(
     params: Optional[Any] = ...,
     ctrl_port_idx: int = ...,
 ) -> tuple[float, float, float, float]: ...
+
+
+class DesignVar:
+    """Bounded optimization variable mapped to a named netlist parameter."""
+
+    def __init__(
+        self,
+        name: str,
+        lb: float,
+        ub: float,
+        scale: str = ...,
+        initial_hint: Optional[float] = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def lb(self) -> float: ...
+    @lb.setter
+    def lb(self, value: float) -> None: ...
+    @property
+    def ub(self) -> float: ...
+    @ub.setter
+    def ub(self, value: float) -> None: ...
+    @property
+    def scale(self) -> str: ...
+    @scale.setter
+    def scale(self, value: str) -> None: ...
+    @property
+    def initial_hint(self) -> Optional[float]: ...
+    @initial_hint.setter
+    def initial_hint(self, value: Optional[float]) -> None: ...
+    def baseline_guess(self) -> float: ...
+
+
+class SpecTarget:
+    """Declarative target specification for closed-loop circuit sizing."""
+
+    def __init__(
+        self,
+        metric: str,
+        sense: str,
+        target: float,
+        tol: float = ...,
+        weight: float = ...,
+    ) -> None: ...
+    @staticmethod
+    def eq(
+        metric: str, target: float, tol: float = ..., weight: float = ...
+    ) -> SpecTarget: ...
+    @staticmethod
+    def ge(
+        metric: str, target: float, tol: float = ..., weight: float = ...
+    ) -> SpecTarget: ...
+    @staticmethod
+    def le(
+        metric: str, target: float, tol: float = ..., weight: float = ...
+    ) -> SpecTarget: ...
+    @property
+    def metric(self) -> str: ...
+    @property
+    def sense(self) -> str: ...
+    @property
+    def target(self) -> float: ...
+    @target.setter
+    def target(self, value: float) -> None: ...
+    @property
+    def tol(self) -> float: ...
+    @tol.setter
+    def tol(self, value: float) -> None: ...
+    @property
+    def weight(self) -> float: ...
+    @weight.setter
+    def weight(self, value: float) -> None: ...
+
+
+class SizingConfig:
+    """Configuration for Stage-1 symbolic warm-start, L-BFGS-B, and Stage-3 certification."""
+
+    def __init__(
+        self,
+        *,
+        max_iters: int = ...,
+        gtol: float = ...,
+        ftol: float = ...,
+        memory_m: int = ...,
+        penalty_weight: float = ...,
+        regime_barrier_weight: float = ...,
+        use_symbolic_warm_start: bool = ...,
+        recertify_final: bool = ...,
+        approx_config: Optional[ApproxConfig] = ...,
+    ) -> None: ...
+    @property
+    def max_iters(self) -> int: ...
+    @max_iters.setter
+    def max_iters(self, value: int) -> None: ...
+    @property
+    def gtol(self) -> float: ...
+    @gtol.setter
+    def gtol(self, value: float) -> None: ...
+    @property
+    def ftol(self) -> float: ...
+    @ftol.setter
+    def ftol(self, value: float) -> None: ...
+    @property
+    def memory_m(self) -> int: ...
+    @memory_m.setter
+    def memory_m(self, value: int) -> None: ...
+    @property
+    def penalty_weight(self) -> float: ...
+    @penalty_weight.setter
+    def penalty_weight(self, value: float) -> None: ...
+    @property
+    def regime_barrier_weight(self) -> float: ...
+    @regime_barrier_weight.setter
+    def regime_barrier_weight(self, value: float) -> None: ...
+    @property
+    def use_symbolic_warm_start(self) -> bool: ...
+    @use_symbolic_warm_start.setter
+    def use_symbolic_warm_start(self, value: bool) -> None: ...
+    @property
+    def recertify_final(self) -> bool: ...
+    @recertify_final.setter
+    def recertify_final(self, value: bool) -> None: ...
+    @property
+    def approx_config(self) -> ApproxConfig: ...
+    @approx_config.setter
+    def approx_config(self, value: ApproxConfig) -> None: ...
+
+
+class SymbolicInitStep:
+    @property
+    def metric(self) -> str: ...
+    @property
+    def formula_latex(self) -> str: ...
+    @property
+    def solved_var(self) -> str: ...
+    @property
+    def solved_expr_latex(self) -> str: ...
+    @property
+    def value(self) -> float: ...
+    @property
+    def clamped(self) -> bool: ...
+
+
+class SizingMetricResult:
+    @property
+    def metric(self) -> str: ...
+    @property
+    def init_value(self) -> float: ...
+    @property
+    def final_value(self) -> float: ...
+    @property
+    def target(self) -> float: ...
+    @property
+    def sense(self) -> str: ...
+    @property
+    def satisfied(self) -> bool: ...
+
+
+class SizingResult:
+    @property
+    def init_params(self) -> dict[str, float]: ...
+    @property
+    def opt_params(self) -> dict[str, float]: ...
+    @property
+    def symbolic_trace(self) -> list[SymbolicInitStep]: ...
+    @property
+    def metrics(self) -> list[SizingMetricResult]: ...
+    @property
+    def final_reports(self) -> list[ApproxReport]: ...
+    @property
+    def lbfgsb_iters(self) -> int: ...
+    @property
+    def oracle_evals(self) -> int: ...
+    @property
+    def warm_start_ms(self) -> float: ...
+    @property
+    def opt_ms(self) -> float: ...
+    @property
+    def recertify_ms(self) -> float: ...
+    @property
+    def wall_time_ms(self) -> float: ...
+    @property
+    def converged(self) -> bool: ...
+    @property
+    def all_specs_met(self) -> bool: ...
+
+
+def size_analog_ic_from_plans(
+    netlist: NonlinearNetlist,
+    dc_plan: NonlinearDcPlan,
+    ac_adj_plan: CoupledDcAcAdjointPlan,
+    out_p: int,
+    in_source: int,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    out_n: int = ...,
+    noise_plan: Optional[NoisePlan] = ...,
+    base_params: Optional[Any] = ...,
+    f_dc: float = ...,
+    f_min: float = ...,
+    f_max: float = ...,
+    f_noise: Optional[float] = ...,
+    temp_k: float = ...,
+    loop_break_elem: Optional[int] = ...,
+    loop_break_node: Optional[int] = ...,
+    loop_downstream_elems: Optional[list[int]] = ...,
+    vdsat_margin: float = ...,
+    power_weight: float = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_analog_ic(
+    netlist: NonlinearNetlist,
+    out_p: int,
+    in_source: int,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    out_n: int = ...,
+    base_params: Optional[Any] = ...,
+    f_dc: float = ...,
+    f_min: float = ...,
+    f_max: float = ...,
+    f_noise: Optional[float] = ...,
+    temp_k: float = ...,
+    loop_break_elem: Optional[int] = ...,
+    loop_break_node: Optional[int] = ...,
+    loop_downstream_elems: Optional[list[int]] = ...,
+    vdsat_margin: float = ...,
+    power_weight: float = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_power_converter_from_plan(
+    netlist: NonlinearNetlist,
+    pss_plan: ShootingPssPlan,
+    v_in: float,
+    out_node: int,
+    f_sw: float,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    inductor_branch_idx: int = ...,
+    inductor_elem_idx: Optional[int] = ...,
+    duty_param_name: Optional[str] = ...,
+    ccm_min_ratio: float = ...,
+    ripple_beta: float = ...,
+    base_params: Optional[Any] = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_power_converter(
+    netlist: NonlinearNetlist,
+    period: float,
+    v_in: float,
+    out_node: int,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    steps_per_period: int = ...,
+    min_edge_steps: int = ...,
+    extra_breakpoints: Optional[list[float]] = ...,
+    method: str = ...,
+    rannacher_steps: int = ...,
+    pre_shoot_cycles: int = ...,
+    max_shooting_iters: int = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    step_max_newton_iters: int = ...,
+    step_abs_tol_i: float = ...,
+    gmin: float = ...,
+    dc_warm_start: bool = ...,
+    linear_solver: str = ...,
+    gmres_restart: int = ...,
+    gmres_tol: float = ...,
+    gmres_max_iters: int = ...,
+    mode: str = ...,
+    inductor_branch_idx: int = ...,
+    inductor_elem_idx: Optional[int] = ...,
+    duty_param_name: Optional[str] = ...,
+    ccm_min_ratio: float = ...,
+    ripple_beta: float = ...,
+    base_params: Optional[Any] = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_osc_leeson_from_plan(
+    netlist: NonlinearNetlist,
+    pnoise_plan: AutonomousPnoisePlan,
+    tank_p: int,
+    f_osc_guess: float,
+    f_offset: float,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    tank_n: int = ...,
+    temp_k: float = ...,
+    min_amp_v: float = ...,
+    base_params: Optional[Any] = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_osc_leeson(
+    netlist: NonlinearNetlist,
+    f0_hint: float,
+    harmonics: int,
+    tank_p: int,
+    f_offset: float,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    tank_n: int = ...,
+    phase_unknown: Optional[int] = ...,
+    t_stop: Optional[float] = ...,
+    n_steps: int = ...,
+    kick_node: Optional[int] = ...,
+    kick_v: float = ...,
+    f0_guess: Optional[float] = ...,
+    x_init: Optional[list[float]] = ...,
+    max_iters: int = ...,
+    abs_tol_i: float = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    min_amplitude: float = ...,
+    temp_k: float = ...,
+    f_floor: float = ...,
+    supply_sources: Optional[list[int]] = ...,
+    min_amp_v: float = ...,
+    base_params: Optional[Any] = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_rf_iip3_from_plan(
+    netlist: NonlinearNetlist,
+    hb2_plan: TwoToneHbPlan,
+    out_p: int,
+    in_source: int,
+    out_probe_idx: int,
+    r_load: float,
+    pin_dbm: float,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    dc_plan: Optional[NonlinearDcPlan] = ...,
+    out_n: int = ...,
+    drive: str = ...,
+    r_ref: float = ...,
+    r_load_param_name: Optional[str] = ...,
+    base_params: Optional[Any] = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...
+
+
+def size_rf_iip3(
+    netlist: NonlinearNetlist,
+    out_p: int,
+    in_source: int,
+    out_probe_idx: int,
+    r_load: float,
+    f1: float,
+    f2: float,
+    tone_sources: Any,
+    pin_dbm: float,
+    design_vars: list[DesignVar],
+    specs: list[SpecTarget],
+    *,
+    truncation: str = ...,
+    order: int = ...,
+    h1: Optional[int] = ...,
+    h2: Optional[int] = ...,
+    n_samples_1: Optional[int] = ...,
+    n_samples_2: Optional[int] = ...,
+    max_iters: int = ...,
+    abs_tol_v: float = ...,
+    rel_tol_v: float = ...,
+    abs_tol_i: float = ...,
+    max_step_v: float = ...,
+    gmin: float = ...,
+    dc_warm_start: bool = ...,
+    enable_continuation: bool = ...,
+    gmres_restart: int = ...,
+    gmres_tol: float = ...,
+    gmres_max_iters: int = ...,
+    mode: str = ...,
+    out_n: int = ...,
+    drive: str = ...,
+    r_ref: float = ...,
+    r_load_param_name: Optional[str] = ...,
+    base_params: Optional[Any] = ...,
+    config: Optional[SizingConfig] = ...,
+) -> SizingResult: ...

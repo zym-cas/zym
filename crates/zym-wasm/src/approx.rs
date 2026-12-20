@@ -16,11 +16,19 @@ use zym_circuit::approx::{
     approx_rf_iip3 as rs_approx_rf_iip3, approx_rf_iip3_from_plan as rs_approx_rf_iip3_from_plan,
     approx_switched_cap as rs_approx_switched_cap,
     approx_switched_cap_from_plans as rs_approx_switched_cap_from_plans,
-    extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc, AnalogIcApproxResult,
-    AnalogIcRequest, ApproxConfig, ApproxReport, DroppedTerm, LoopStabilityApproxResult,
-    LoopStabilityRequest, OscLeesonApproxResult, OscLeesonRequest, PelgromParams,
-    PowerSsaApproxResult, PowerSsaRequest, RfDriveConvention, RfIip3ApproxResult, RfIip3Request,
-    SensitivityEntry, SwitchedCapApproxResult, SwitchedCapRequest, SymbolLevel,
+    extract_device_taylor3_at_dc as rs_extract_device_taylor3_at_dc,
+    size_analog_ic as rs_size_analog_ic, size_analog_ic_from_plans as rs_size_analog_ic_from_plans,
+    size_osc_leeson as rs_size_osc_leeson,
+    size_osc_leeson_from_plan as rs_size_osc_leeson_from_plan,
+    size_power_converter as rs_size_power_converter,
+    size_power_converter_from_plan as rs_size_power_converter_from_plan,
+    size_rf_iip3 as rs_size_rf_iip3, size_rf_iip3_from_plan as rs_size_rf_iip3_from_plan,
+    AnalogIcApproxResult, AnalogIcRequest, AnalogIcSizingRequest, ApproxConfig, ApproxReport,
+    DesignVar, DroppedTerm, LoopStabilityApproxResult, LoopStabilityRequest, OscLeesonApproxResult,
+    OscLeesonRequest, OscSizingRequest, PelgromParams, PowerSizingRequest, PowerSsaApproxResult,
+    PowerSsaRequest, RfDriveConvention, RfIip3ApproxResult, RfIip3Request, RfIip3SizingRequest,
+    SensitivityEntry, SizingConfig, SizingMetricResult, SizingResult, SpecSense, SpecTarget,
+    SwitchedCapApproxResult, SwitchedCapRequest, SymbolLevel, SymbolicInitStep, VarScale,
 };
 use zym_circuit::{
     AutoStartup, AutonomousHbConfig, AutonomousHbSummary, AutonomousPnoiseConfig,
@@ -30,9 +38,9 @@ use zym_circuit::{
 
 use crate::circuit::{
     f64_array, hb_config, parse_wasm_two_tone_sources, wasm_shooting_pss_config,
-    wasm_two_tone_hb_config, wasm_two_tone_truncation, ZymAutonomousPnoisePlan, ZymHbPacPlan,
-    ZymHbPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan, ZymNonlinearNetlist, ZymShootingPssPlan,
-    ZymTwoToneHbPlan,
+    wasm_two_tone_hb_config, wasm_two_tone_truncation, ZymAutonomousPnoisePlan,
+    ZymCoupledDcAcAdjointPlan, ZymHbPacPlan, ZymHbPnoisePlan, ZymNoisePlan, ZymNonlinearDcPlan,
+    ZymNonlinearNetlist, ZymShootingPssPlan, ZymTwoToneHbPlan,
 };
 use crate::context::CtxState;
 use crate::error::{invalid, Result};
@@ -1477,4 +1485,1081 @@ pub fn approx_switched_cap_from_plans(
         req.config = cfg.inner;
     }
     approx_switched_cap_from_plans_native(netlist, pac_plan, pnoise_plan.as_ref(), &req)
+}
+
+// ======================================================================
+// Batch A2b: Symbolic-to-Sizing Reverse Synthesis (camelCase + circuit-lite)
+// ======================================================================
+
+fn parse_var_scale(s: &str) -> Result<VarScale> {
+    match s.to_ascii_lowercase().as_str() {
+        "linear" => Ok(VarScale::Linear),
+        "log" => Ok(VarScale::Log),
+        "logit" => Ok(VarScale::Logit),
+        other => Err(invalid(format!(
+            "scale must be 'linear', 'log', or 'logit', got {other}"
+        ))),
+    }
+}
+
+fn parse_spec_sense(s: &str) -> Result<SpecSense> {
+    match s.to_ascii_lowercase().as_str() {
+        "eq" | "==" => Ok(SpecSense::Eq),
+        "ge" | ">=" => Ok(SpecSense::Ge),
+        "le" | "<=" => Ok(SpecSense::Le),
+        other => Err(invalid(format!(
+            "sense must be 'eq', 'ge', or 'le', got {other}"
+        ))),
+    }
+}
+
+/// Bounded design variable mapped to a named netlist parameter.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct ZymDesignVar {
+    pub(crate) inner: DesignVar,
+}
+
+#[wasm_bindgen]
+impl ZymDesignVar {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        name: String,
+        lb: f64,
+        ub: f64,
+        scale: Option<String>,
+        initial_hint: Option<f64>,
+    ) -> Result<ZymDesignVar> {
+        let vs = parse_var_scale(scale.as_deref().unwrap_or("log"))?;
+        let mut inner = DesignVar::new(name, lb, ub, vs);
+        inner.initial_hint = initial_hint;
+        Ok(Self { inner })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn name(&self) -> String {
+        self.inner.name.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn lb(&self) -> f64 {
+        self.inner.lb
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_lb(&mut self, v: f64) {
+        self.inner.lb = v;
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn ub(&self) -> f64 {
+        self.inner.ub
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_ub(&mut self, v: f64) {
+        self.inner.ub = v;
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn scale(&self) -> String {
+        self.inner.scale.name().to_string()
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_scale(&mut self, s: &str) -> Result<()> {
+        self.inner.scale = parse_var_scale(s)?;
+        Ok(())
+    }
+
+    #[wasm_bindgen(getter, js_name = initialHint)]
+    pub fn initial_hint(&self) -> Option<f64> {
+        self.inner.initial_hint
+    }
+
+    #[wasm_bindgen(setter, js_name = initialHint)]
+    pub fn set_initial_hint(&mut self, v: Option<f64>) {
+        self.inner.initial_hint = v;
+    }
+
+    #[wasm_bindgen(js_name = baselineGuess)]
+    pub fn baseline_guess(&self) -> f64 {
+        self.inner.baseline_guess()
+    }
+}
+
+/// Declarative target specification for closed-loop circuit sizing.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct ZymSpecTarget {
+    pub(crate) inner: SpecTarget,
+}
+
+#[wasm_bindgen]
+impl ZymSpecTarget {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        metric: String,
+        sense: &str,
+        target: f64,
+        tol: Option<f64>,
+        weight: Option<f64>,
+    ) -> Result<ZymSpecTarget> {
+        Ok(Self {
+            inner: SpecTarget {
+                metric,
+                sense: parse_spec_sense(sense)?,
+                target,
+                weight: weight.unwrap_or(1.0),
+                tol: tol.unwrap_or(1e-6),
+            },
+        })
+    }
+
+    pub fn eq(metric: String, target: f64, tol: Option<f64>, weight: Option<f64>) -> ZymSpecTarget {
+        Self {
+            inner: SpecTarget::eq(metric, target, tol.unwrap_or(1e-6))
+                .with_weight(weight.unwrap_or(1.0)),
+        }
+    }
+
+    pub fn ge(metric: String, target: f64, tol: Option<f64>, weight: Option<f64>) -> ZymSpecTarget {
+        Self {
+            inner: SpecTarget::ge(metric, target, tol.unwrap_or(1e-6))
+                .with_weight(weight.unwrap_or(1.0)),
+        }
+    }
+
+    pub fn le(metric: String, target: f64, tol: Option<f64>, weight: Option<f64>) -> ZymSpecTarget {
+        Self {
+            inner: SpecTarget::le(metric, target, tol.unwrap_or(1e-6))
+                .with_weight(weight.unwrap_or(1.0)),
+        }
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn metric(&self) -> String {
+        self.inner.metric.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn sense(&self) -> String {
+        self.inner.sense.name().to_string()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn target(&self) -> f64 {
+        self.inner.target
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_target(&mut self, v: f64) {
+        self.inner.target = v;
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn tol(&self) -> f64 {
+        self.inner.tol
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_tol(&mut self, v: f64) {
+        self.inner.tol = v;
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn weight(&self) -> f64 {
+        self.inner.weight
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_weight(&mut self, v: f64) {
+        self.inner.weight = v;
+    }
+}
+
+/// Configuration for Stage-1 symbolic warm-start, L-BFGS-B, and Stage-3 re-certification.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct ZymSizingConfig {
+    pub(crate) inner: SizingConfig,
+}
+
+#[wasm_bindgen]
+impl ZymSizingConfig {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> ZymSizingConfig {
+        Self {
+            inner: SizingConfig::default(),
+        }
+    }
+
+    #[wasm_bindgen(getter, js_name = maxIters)]
+    pub fn max_iters(&self) -> usize {
+        self.inner.max_iters
+    }
+    #[wasm_bindgen(setter, js_name = maxIters)]
+    pub fn set_max_iters(&mut self, v: usize) {
+        self.inner.max_iters = v;
+    }
+    #[wasm_bindgen(getter)]
+    pub fn gtol(&self) -> f64 {
+        self.inner.gtol
+    }
+    #[wasm_bindgen(setter)]
+    pub fn set_gtol(&mut self, v: f64) {
+        self.inner.gtol = v;
+    }
+    #[wasm_bindgen(getter)]
+    pub fn ftol(&self) -> f64 {
+        self.inner.ftol
+    }
+    #[wasm_bindgen(setter)]
+    pub fn set_ftol(&mut self, v: f64) {
+        self.inner.ftol = v;
+    }
+    #[wasm_bindgen(getter, js_name = memoryM)]
+    pub fn memory_m(&self) -> usize {
+        self.inner.memory_m
+    }
+    #[wasm_bindgen(setter, js_name = memoryM)]
+    pub fn set_memory_m(&mut self, v: usize) {
+        self.inner.memory_m = v;
+    }
+    #[wasm_bindgen(getter, js_name = penaltyWeight)]
+    pub fn penalty_weight(&self) -> f64 {
+        self.inner.penalty_weight
+    }
+    #[wasm_bindgen(setter, js_name = penaltyWeight)]
+    pub fn set_penalty_weight(&mut self, v: f64) {
+        self.inner.penalty_weight = v;
+    }
+    #[wasm_bindgen(getter, js_name = regimeBarrierWeight)]
+    pub fn regime_barrier_weight(&self) -> f64 {
+        self.inner.regime_barrier_weight
+    }
+    #[wasm_bindgen(setter, js_name = regimeBarrierWeight)]
+    pub fn set_regime_barrier_weight(&mut self, v: f64) {
+        self.inner.regime_barrier_weight = v;
+    }
+    #[wasm_bindgen(getter, js_name = useSymbolicWarmStart)]
+    pub fn use_symbolic_warm_start(&self) -> bool {
+        self.inner.use_symbolic_warm_start
+    }
+    #[wasm_bindgen(setter, js_name = useSymbolicWarmStart)]
+    pub fn set_use_symbolic_warm_start(&mut self, v: bool) {
+        self.inner.use_symbolic_warm_start = v;
+    }
+    #[wasm_bindgen(getter, js_name = recertifyFinal)]
+    pub fn recertify_final(&self) -> bool {
+        self.inner.recertify_final
+    }
+    #[wasm_bindgen(setter, js_name = recertifyFinal)]
+    pub fn set_recertify_final(&mut self, v: bool) {
+        self.inner.recertify_final = v;
+    }
+    #[wasm_bindgen(getter, js_name = approxConfig)]
+    pub fn approx_config(&self) -> ZymApproxConfig {
+        ZymApproxConfig {
+            inner: self.inner.approx_config.clone(),
+        }
+    }
+    #[wasm_bindgen(setter, js_name = approxConfig)]
+    pub fn set_approx_config(&mut self, c: &ZymApproxConfig) {
+        self.inner.approx_config = c.inner.clone();
+    }
+}
+
+impl Default for ZymSizingConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Record of one Stage-1 symbolic inversion step.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct ZymSymbolicInitStep {
+    inner: SymbolicInitStep,
+}
+
+#[wasm_bindgen]
+impl ZymSymbolicInitStep {
+    #[wasm_bindgen(getter)]
+    pub fn metric(&self) -> String {
+        self.inner.metric.clone()
+    }
+    #[wasm_bindgen(getter, js_name = formulaLatex)]
+    pub fn formula_latex(&self) -> String {
+        self.inner.formula_latex.clone()
+    }
+    #[wasm_bindgen(getter, js_name = solvedVar)]
+    pub fn solved_var(&self) -> String {
+        self.inner.solved_var.clone()
+    }
+    #[wasm_bindgen(getter, js_name = solvedExprLatex)]
+    pub fn solved_expr_latex(&self) -> String {
+        self.inner.solved_expr_latex.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn value(&self) -> f64 {
+        self.inner.value
+    }
+    #[wasm_bindgen(getter)]
+    pub fn clamped(&self) -> bool {
+        self.inner.clamped
+    }
+}
+
+/// Before/after evaluation of one sizing specification target.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct ZymSizingMetricResult {
+    inner: SizingMetricResult,
+}
+
+#[wasm_bindgen]
+impl ZymSizingMetricResult {
+    #[wasm_bindgen(getter)]
+    pub fn metric(&self) -> String {
+        self.inner.metric.clone()
+    }
+    #[wasm_bindgen(getter, js_name = initValue)]
+    pub fn init_value(&self) -> f64 {
+        self.inner.init_value
+    }
+    #[wasm_bindgen(getter, js_name = finalValue)]
+    pub fn final_value(&self) -> f64 {
+        self.inner.final_value
+    }
+    #[wasm_bindgen(getter)]
+    pub fn target(&self) -> f64 {
+        self.inner.target
+    }
+    #[wasm_bindgen(getter)]
+    pub fn sense(&self) -> String {
+        self.inner.sense.name().to_string()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn satisfied(&self) -> bool {
+        self.inner.satisfied
+    }
+}
+
+/// Full closed-loop sizing result (non-consuming read-only `camelCase` getters).
+#[wasm_bindgen]
+pub struct ZymSizingResult {
+    ctx: Arc<CtxState>,
+    raw: SizingResult,
+}
+
+impl ZymSizingResult {
+    pub fn init_params_native(&self) -> &[(String, f64)] {
+        &self.raw.init_params
+    }
+    pub fn opt_params_native(&self) -> &[(String, f64)] {
+        &self.raw.opt_params
+    }
+    pub fn symbolic_trace_native(&self) -> &[SymbolicInitStep] {
+        &self.raw.symbolic_trace
+    }
+    pub fn metrics_native(&self) -> &[SizingMetricResult] {
+        &self.raw.metrics
+    }
+    pub fn final_reports_native(&self) -> Vec<ZymApproxReport> {
+        self.raw
+            .final_reports
+            .iter()
+            .cloned()
+            .map(|r| ZymApproxReport::from_raw(&self.ctx, r))
+            .collect()
+    }
+}
+
+#[wasm_bindgen]
+impl ZymSizingResult {
+    #[wasm_bindgen(getter, js_name = initParams)]
+    pub fn init_params(&self) -> Result<js_sys::Object> {
+        let obj = js_sys::Object::new();
+        for (k, v) in &self.raw.init_params {
+            js_sys::Reflect::set(&obj, &JsValue::from_str(k), &JsValue::from_f64(*v))
+                .map_err(|_| invalid("failed to set initParams entry"))?;
+        }
+        Ok(obj)
+    }
+
+    #[wasm_bindgen(getter, js_name = optParams)]
+    pub fn opt_params(&self) -> Result<js_sys::Object> {
+        let obj = js_sys::Object::new();
+        for (k, v) in &self.raw.opt_params {
+            js_sys::Reflect::set(&obj, &JsValue::from_str(k), &JsValue::from_f64(*v))
+                .map_err(|_| invalid("failed to set optParams entry"))?;
+        }
+        Ok(obj)
+    }
+
+    #[wasm_bindgen(getter, js_name = symbolicTrace)]
+    pub fn symbolic_trace(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for s in &self.raw.symbolic_trace {
+            arr.push(&JsValue::from(ZymSymbolicInitStep { inner: s.clone() }));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn metrics(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for m in &self.raw.metrics {
+            arr.push(&JsValue::from(ZymSizingMetricResult { inner: m.clone() }));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = finalReports)]
+    pub fn final_reports(&self) -> js_sys::Array {
+        let arr = js_sys::Array::new();
+        for r in &self.raw.final_reports {
+            arr.push(&JsValue::from(ZymApproxReport::from_raw(
+                &self.ctx,
+                r.clone(),
+            )));
+        }
+        arr
+    }
+
+    #[wasm_bindgen(getter, js_name = lbfgsbIters)]
+    pub fn lbfgsb_iters(&self) -> usize {
+        self.raw.lbfgsb_iters
+    }
+    #[wasm_bindgen(getter, js_name = oracleEvals)]
+    pub fn oracle_evals(&self) -> usize {
+        self.raw.oracle_evals
+    }
+    #[wasm_bindgen(getter, js_name = warmStartMs)]
+    pub fn warm_start_ms(&self) -> f64 {
+        self.raw.warm_start_ms
+    }
+    #[wasm_bindgen(getter, js_name = optMs)]
+    pub fn opt_ms(&self) -> f64 {
+        self.raw.opt_ms
+    }
+    #[wasm_bindgen(getter, js_name = recertifyMs)]
+    pub fn recertify_ms(&self) -> f64 {
+        self.raw.recertify_ms
+    }
+    #[wasm_bindgen(getter, js_name = wallTimeMs)]
+    pub fn wall_time_ms(&self) -> f64 {
+        self.raw.wall_time_ms
+    }
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.raw.converged
+    }
+    #[wasm_bindgen(getter, js_name = allSpecsMet)]
+    pub fn all_specs_met(&self) -> bool {
+        self.raw.all_specs_met
+    }
+}
+
+fn parse_js_design_vars(arr: &js_sys::Array) -> Result<Vec<DesignVar>> {
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for item in arr.iter() {
+        let name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .ok_or_else(|| invalid("designVar item must expose string 'name'"))?;
+        let lb = js_sys::Reflect::get(&item, &JsValue::from_str("lb"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| invalid("designVar item must expose numeric 'lb'"))?;
+        let ub = js_sys::Reflect::get(&item, &JsValue::from_str("ub"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| invalid("designVar item must expose numeric 'ub'"))?;
+        let scale_str = js_sys::Reflect::get(&item, &JsValue::from_str("scale"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_else(|| "log".to_string());
+        let hint = js_sys::Reflect::get(&item, &JsValue::from_str("initialHint"))
+            .ok()
+            .and_then(|v| v.as_f64());
+        let mut dv = DesignVar::new(name, lb, ub, parse_var_scale(&scale_str)?);
+        dv.initial_hint = hint;
+        out.push(dv);
+    }
+    Ok(out)
+}
+
+fn parse_js_spec_targets(arr: &js_sys::Array) -> Result<Vec<SpecTarget>> {
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for item in arr.iter() {
+        let metric = js_sys::Reflect::get(&item, &JsValue::from_str("metric"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .ok_or_else(|| invalid("specTarget item must expose string 'metric'"))?;
+        let sense_str = js_sys::Reflect::get(&item, &JsValue::from_str("sense"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .ok_or_else(|| invalid("specTarget item must expose string 'sense'"))?;
+        let target = js_sys::Reflect::get(&item, &JsValue::from_str("target"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| invalid("specTarget item must expose numeric 'target'"))?;
+        let tol = js_sys::Reflect::get(&item, &JsValue::from_str("tol"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1e-6);
+        let weight = js_sys::Reflect::get(&item, &JsValue::from_str("weight"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        out.push(SpecTarget {
+            metric,
+            sense: parse_spec_sense(&sense_str)?,
+            target,
+            weight,
+            tol,
+        });
+    }
+    Ok(out)
+}
+
+pub fn size_analog_ic_from_plans_native(
+    netlist: &ZymNonlinearNetlist,
+    dc_plan: &ZymNonlinearDcPlan,
+    ac_adj_plan: &ZymCoupledDcAcAdjointPlan,
+    noise_plan: Option<&ZymNoisePlan>,
+    req: &AnalogIcSizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_analog_ic_from_plans(
+        &netlist.net,
+        &dc_plan.plan,
+        &ac_adj_plan.plan,
+        noise_plan.map(|p| &p.plan),
+        req,
+        &out_arena,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_analog_ic_native(
+    netlist: &ZymNonlinearNetlist,
+    req: &AnalogIcSizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw =
+        rs_size_analog_ic(&netlist.net, req, &out_arena).map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_power_converter_from_plan_native(
+    netlist: &ZymNonlinearNetlist,
+    pss_plan: &ZymShootingPssPlan,
+    req: &PowerSizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_power_converter_from_plan(&netlist.net, &pss_plan.plan, req, &out_arena)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_power_converter_native(
+    netlist: &ZymNonlinearNetlist,
+    pss_cfg: &ShootingPssConfig,
+    req: &PowerSizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_power_converter(&netlist.net, pss_cfg, req, &out_arena)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_osc_leeson_from_plan_native(
+    netlist: &ZymNonlinearNetlist,
+    pnoise_plan: &ZymAutonomousPnoisePlan,
+    req: &OscSizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_osc_leeson_from_plan(&netlist.net, &pnoise_plan.plan, req, &out_arena)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_osc_leeson_native(
+    netlist: &ZymNonlinearNetlist,
+    pnoise_cfg: &AutonomousPnoiseConfig,
+    req: &OscSizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_osc_leeson(&netlist.net, pnoise_cfg, req, &out_arena)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_rf_iip3_from_plan_native(
+    netlist: &ZymNonlinearNetlist,
+    hb2_plan: &ZymTwoToneHbPlan,
+    dc_plan: Option<&ZymNonlinearDcPlan>,
+    req: &RfIip3SizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_rf_iip3_from_plan(
+        &netlist.net,
+        &hb2_plan.plan,
+        dc_plan.map(|p| &p.plan),
+        req,
+        &out_arena,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+pub fn size_rf_iip3_native(
+    netlist: &ZymNonlinearNetlist,
+    hb2_cfg: &TwoToneHbConfig,
+    req: &RfIip3SizingRequest<'_>,
+) -> Result<ZymSizingResult> {
+    let out_arena = netlist.ctx.read()?;
+    let raw = rs_size_rf_iip3(&netlist.net, hb2_cfg, req, &out_arena)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(ZymSizingResult {
+        ctx: Arc::clone(&netlist.ctx),
+        raw,
+    })
+}
+
+#[wasm_bindgen(js_name = sizeAnalogIcFromPlans)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_analog_ic_from_plans(
+    netlist: &ZymNonlinearNetlist,
+    dc_plan: &ZymNonlinearDcPlan,
+    ac_adj_plan: &ZymCoupledDcAcAdjointPlan,
+    out_p: u32,
+    in_source: usize,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    out_n: Option<u32>,
+    noise_plan: Option<ZymNoisePlan>,
+    base_params: Option<Vec<f64>>,
+    f_dc: Option<f64>,
+    f_min: Option<f64>,
+    f_max: Option<f64>,
+    f_noise: Option<f64>,
+    temp_k: Option<f64>,
+    loop_break_elem: Option<usize>,
+    loop_break_node: Option<u32>,
+    loop_downstream_elems: Option<Vec<usize>>,
+    vdsat_margin: Option<f64>,
+    power_weight: Option<f64>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let bp = base_params.unwrap_or_default();
+    let mut req = AnalogIcSizingRequest::new(
+        NodeId(out_p),
+        NodeId(out_n.unwrap_or(0)),
+        in_source,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(v) = f_dc {
+        req.f_dc = v;
+    }
+    if let Some(v) = f_min {
+        req.f_min = v;
+    }
+    if let Some(v) = f_max {
+        req.f_max = v;
+    }
+    if f_noise.is_some() {
+        req.f_noise = f_noise;
+    }
+    if let Some(v) = temp_k {
+        req.temp_k = v;
+    }
+    req.loop_break_elem = loop_break_elem;
+    req.loop_break_node = loop_break_node.map(NodeId);
+    req.loop_downstream_elems = loop_downstream_elems.unwrap_or_default();
+    if let Some(v) = vdsat_margin {
+        req.vdsat_margin = v;
+    }
+    if let Some(v) = power_weight {
+        req.power_weight = v;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_analog_ic_from_plans_native(netlist, dc_plan, ac_adj_plan, noise_plan.as_ref(), &req)
+}
+
+#[wasm_bindgen(js_name = sizeAnalogIc)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_analog_ic(
+    netlist: &ZymNonlinearNetlist,
+    out_p: u32,
+    in_source: usize,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    out_n: Option<u32>,
+    base_params: Option<Vec<f64>>,
+    f_dc: Option<f64>,
+    f_min: Option<f64>,
+    f_max: Option<f64>,
+    f_noise: Option<f64>,
+    temp_k: Option<f64>,
+    loop_break_elem: Option<usize>,
+    loop_break_node: Option<u32>,
+    loop_downstream_elems: Option<Vec<usize>>,
+    vdsat_margin: Option<f64>,
+    power_weight: Option<f64>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let bp = base_params.unwrap_or_default();
+    let mut req = AnalogIcSizingRequest::new(
+        NodeId(out_p),
+        NodeId(out_n.unwrap_or(0)),
+        in_source,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(v) = f_dc {
+        req.f_dc = v;
+    }
+    if let Some(v) = f_min {
+        req.f_min = v;
+    }
+    if let Some(v) = f_max {
+        req.f_max = v;
+    }
+    if f_noise.is_some() {
+        req.f_noise = f_noise;
+    }
+    if let Some(v) = temp_k {
+        req.temp_k = v;
+    }
+    req.loop_break_elem = loop_break_elem;
+    req.loop_break_node = loop_break_node.map(NodeId);
+    req.loop_downstream_elems = loop_downstream_elems.unwrap_or_default();
+    if let Some(v) = vdsat_margin {
+        req.vdsat_margin = v;
+    }
+    if let Some(v) = power_weight {
+        req.power_weight = v;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_analog_ic_native(netlist, &req)
+}
+
+#[wasm_bindgen(js_name = sizePowerConverterFromPlan)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_power_converter_from_plan(
+    netlist: &ZymNonlinearNetlist,
+    pss_plan: &ZymShootingPssPlan,
+    v_in: f64,
+    out_node: u32,
+    f_sw: f64,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    inductor_branch_idx: Option<usize>,
+    inductor_elem_idx: Option<usize>,
+    duty_param_name: Option<String>,
+    ccm_min_ratio: Option<f64>,
+    ripple_beta: Option<f64>,
+    base_params: Option<Vec<f64>>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let bp = base_params.unwrap_or_default();
+    let mut req = PowerSizingRequest::new(
+        v_in,
+        NodeId(out_node),
+        f_sw,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(v) = inductor_branch_idx {
+        req.inductor_branch_idx = v;
+    }
+    req.inductor_elem_idx = inductor_elem_idx;
+    req.duty_param_name = duty_param_name;
+    if let Some(v) = ccm_min_ratio {
+        req.ccm_min_ratio = v;
+    }
+    if let Some(v) = ripple_beta {
+        req.ripple_beta = v;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_power_converter_from_plan_native(netlist, pss_plan, &req)
+}
+
+#[wasm_bindgen(js_name = sizePowerConverter)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_power_converter(
+    netlist: &ZymNonlinearNetlist,
+    period: f64,
+    v_in: f64,
+    out_node: u32,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    inductor_branch_idx: Option<usize>,
+    inductor_elem_idx: Option<usize>,
+    duty_param_name: Option<String>,
+    ccm_min_ratio: Option<f64>,
+    ripple_beta: Option<f64>,
+    base_params: Option<Vec<f64>>,
+    pss_options: Option<js_sys::Object>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let pss_cfg = wasm_shooting_pss_config(period, &pss_options)?;
+    let bp = base_params.unwrap_or_default();
+    let mut req = PowerSizingRequest::new(
+        v_in,
+        NodeId(out_node),
+        1.0 / period.max(1e-30),
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(v) = inductor_branch_idx {
+        req.inductor_branch_idx = v;
+    }
+    req.inductor_elem_idx = inductor_elem_idx;
+    req.duty_param_name = duty_param_name;
+    if let Some(v) = ccm_min_ratio {
+        req.ccm_min_ratio = v;
+    }
+    if let Some(v) = ripple_beta {
+        req.ripple_beta = v;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_power_converter_native(netlist, &pss_cfg, &req)
+}
+
+#[wasm_bindgen(js_name = sizeOscLeesonFromPlan)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_osc_leeson_from_plan(
+    netlist: &ZymNonlinearNetlist,
+    pnoise_plan: &ZymAutonomousPnoisePlan,
+    tank_p: u32,
+    f_osc_guess: f64,
+    f_offset: f64,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    tank_n: Option<u32>,
+    temp_k: Option<f64>,
+    min_amp_v: Option<f64>,
+    base_params: Option<Vec<f64>>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let bp = base_params.unwrap_or_default();
+    let mut req = OscSizingRequest::new(
+        NodeId(tank_p),
+        NodeId(tank_n.unwrap_or(0)),
+        f_osc_guess,
+        f_offset,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(v) = temp_k {
+        req.temp_k = v;
+    }
+    if let Some(v) = min_amp_v {
+        req.min_amp_v = v;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_osc_leeson_from_plan_native(netlist, pnoise_plan, &req)
+}
+
+#[wasm_bindgen(js_name = sizeOscLeeson)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_osc_leeson(
+    netlist: &ZymNonlinearNetlist,
+    f0_hint: f64,
+    harmonics: usize,
+    tank_p: u32,
+    f_offset: f64,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    tank_n: Option<u32>,
+    phase_unknown: Option<u32>,
+    f0_guess: Option<f64>,
+    x_init: Option<Vec<f64>>,
+    temp_k: Option<f64>,
+    f_floor: Option<f64>,
+    min_amp_v: Option<f64>,
+    base_params: Option<Vec<f64>>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let mut auto_cfg = AutonomousHbConfig::new(f0_hint, harmonics);
+    auto_cfg.phase_unknown = phase_unknown;
+    auto_cfg.startup = match (f0_guess, x_init) {
+        (Some(f0_hz), Some(x_init)) => AutoStartup::Guess { f0_hz, x_init },
+        (None, None) => AutoStartup::TransientFft {
+            t_stop: None,
+            n_steps: 4096,
+            kick_node: None,
+            kick_v: 5.0e-3,
+        },
+        _ => {
+            return Err(invalid(
+                "f0Guess and xInit must both be provided for Guess startup",
+            ))
+        }
+    };
+    let mut pnoise_cfg = AutonomousPnoiseConfig::from_auto_config(auto_cfg);
+    if let Some(t) = temp_k {
+        pnoise_cfg = pnoise_cfg.with_temp_k(t);
+    }
+    if let Some(fl) = f_floor {
+        pnoise_cfg = pnoise_cfg.with_f_floor(fl);
+    }
+    let bp = base_params.unwrap_or_default();
+    let mut req = OscSizingRequest::new(
+        NodeId(tank_p),
+        NodeId(tank_n.unwrap_or(0)),
+        f0_hint,
+        f_offset,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(v) = temp_k {
+        req.temp_k = v;
+    }
+    if let Some(v) = min_amp_v {
+        req.min_amp_v = v;
+    }
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_osc_leeson_native(netlist, &pnoise_cfg, &req)
+}
+
+#[wasm_bindgen(js_name = sizeRfIip3FromPlan)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_rf_iip3_from_plan(
+    netlist: &ZymNonlinearNetlist,
+    hb2_plan: &ZymTwoToneHbPlan,
+    out_p: u32,
+    in_source: usize,
+    out_probe_idx: usize,
+    r_load: f64,
+    pin_dbm: f64,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    dc_plan: Option<ZymNonlinearDcPlan>,
+    out_n: Option<u32>,
+    drive: Option<String>,
+    r_ref: Option<f64>,
+    r_load_param_name: Option<String>,
+    base_params: Option<Vec<f64>>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let bp = base_params.unwrap_or_default();
+    let conv = parse_drive_convention(drive.as_deref(), r_ref)?;
+    let mut req = RfIip3SizingRequest::new(
+        NodeId(out_p),
+        in_source,
+        out_probe_idx,
+        r_load,
+        pin_dbm,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(on) = out_n {
+        req.out_n = NodeId(on);
+    }
+    req.drive = conv;
+    req.r_load_param_name = r_load_param_name;
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_rf_iip3_from_plan_native(netlist, hb2_plan, dc_plan.as_ref(), &req)
+}
+
+#[wasm_bindgen(js_name = sizeRfIip3)]
+#[allow(clippy::too_many_arguments)]
+pub fn size_rf_iip3(
+    netlist: &mut ZymNonlinearNetlist,
+    out_p: u32,
+    in_source: usize,
+    out_probe_idx: usize,
+    r_load: f64,
+    f1: f64,
+    f2: f64,
+    tone_sources: &js_sys::Array,
+    pin_dbm: f64,
+    design_vars: &js_sys::Array,
+    specs: &js_sys::Array,
+    truncation: Option<String>,
+    order: Option<usize>,
+    h1: Option<usize>,
+    h2: Option<usize>,
+    out_n: Option<u32>,
+    drive: Option<String>,
+    r_ref: Option<f64>,
+    r_load_param_name: Option<String>,
+    base_params: Option<Vec<f64>>,
+    hb_options: Option<js_sys::Object>,
+    config: Option<ZymSizingConfig>,
+) -> Result<ZymSizingResult> {
+    let trunc = wasm_two_tone_truncation(truncation.as_deref(), order, h1, h2)?;
+    let sources = parse_wasm_two_tone_sources(&netlist.ctx, &mut netlist.net, tone_sources)?;
+    let hb2_cfg = wasm_two_tone_hb_config(f1, f2, trunc, sources, &hb_options)?;
+    let bp = base_params.unwrap_or_default();
+    let conv = parse_drive_convention(drive.as_deref(), r_ref)?;
+    let mut req = RfIip3SizingRequest::new(
+        NodeId(out_p),
+        in_source,
+        out_probe_idx,
+        r_load,
+        pin_dbm,
+        parse_js_design_vars(design_vars)?,
+        parse_js_spec_targets(specs)?,
+        &bp,
+    );
+    if let Some(on) = out_n {
+        req.out_n = NodeId(on);
+    }
+    req.drive = conv;
+    req.r_load_param_name = r_load_param_name;
+    if let Some(cfg) = config {
+        req.config = cfg.inner;
+    }
+    size_rf_iip3_native(netlist, &hb2_cfg, &req)
 }

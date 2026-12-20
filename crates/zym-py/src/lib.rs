@@ -641,6 +641,12 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<approx::PyRfIip3ApproxResult>()?;
     m.add_class::<approx::PyLoopStabilityApproxResult>()?;
     m.add_class::<approx::PySwitchedCapApproxResult>()?;
+    m.add_class::<approx::PyDesignVar>()?;
+    m.add_class::<approx::PySpecTarget>()?;
+    m.add_class::<approx::PySizingConfig>()?;
+    m.add_class::<approx::PySymbolicInitStep>()?;
+    m.add_class::<approx::PySizingMetricResult>()?;
+    m.add_class::<approx::PySizingResult>()?;
     m.add_class::<dae::PyParamBinding>()?;
     m.add_class::<dae::PyKernelTemplateDef>()?;
     m.add_class::<dae::PyDaeBuilder>()?;
@@ -714,6 +720,14 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(approx::approx_switched_cap, m)?)?;
     m.add_function(wrap_pyfunction!(approx::approx_switched_cap_from_plans, m)?)?;
     m.add_function(wrap_pyfunction!(approx::extract_device_taylor3_at_dc, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_analog_ic, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_analog_ic_from_plans, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_power_converter, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_power_converter_from_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_osc_leeson, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_osc_leeson_from_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_rf_iip3, m)?)?;
+    m.add_function(wrap_pyfunction!(approx::size_rf_iip3_from_plan, m)?)?;
     m.add("CANCEL_MAX_OPS", zym_rules::CANCEL_MAX_OPS)?;
     m.add("CANCEL_MAX_TERMS", zym_rules::CANCEL_MAX_TERMS)?;
 

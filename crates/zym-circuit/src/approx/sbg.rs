@@ -1893,10 +1893,55 @@ pub(crate) fn solve_symbolic_transpose(
         }
     }
 
-    // Build compact unknown mapping skipping the grounded-Vsrc driven node (if any).
+    // Identify nodes that actually participate in at least one KCL row (not solely as
+    // dangling VCCS control terminals or disconnected post-SBG nodes).
+    let mut node_has_row = vec![false; n_orig_nodes + 1];
+    for (idx, el) in graph.elements.iter().enumerate() {
+        if driven_node_info.map_or(false, |(si, _, _)| si == idx) {
+            continue;
+        }
+        let is_src = source_name.map_or(false, |nm| el.name == nm);
+        match el.kind {
+            SmallSignalKind::Resistor { p, n }
+            | SmallSignalKind::Conductance { p, n }
+            | SmallSignalKind::Capacitor { p, n }
+            | SmallSignalKind::Inductor { p, n }
+            | SmallSignalKind::Vsrc { p, n } => {
+                if (p as usize) <= n_orig_nodes {
+                    node_has_row[p as usize] = true;
+                }
+                if (n as usize) <= n_orig_nodes {
+                    node_has_row[n as usize] = true;
+                }
+            }
+            SmallSignalKind::Vccs { out_p, out_n, .. } => {
+                if (out_p as usize) <= n_orig_nodes {
+                    node_has_row[out_p as usize] = true;
+                }
+                if (out_n as usize) <= n_orig_nodes {
+                    node_has_row[out_n as usize] = true;
+                }
+            }
+            SmallSignalKind::Isrc { p, n } if is_src => {
+                if (p as usize) <= n_orig_nodes {
+                    node_has_row[p as usize] = true;
+                }
+                if (n as usize) <= n_orig_nodes {
+                    node_has_row[n as usize] = true;
+                }
+            }
+            SmallSignalKind::Isrc { .. } => {}
+        }
+    }
+
+    // Build compact unknown mapping skipping the grounded-Vsrc driven node (if any)
+    // and any node with no KCL row stamps.
     let mut node_compact = vec![usize::MAX; n_orig_nodes + 1];
     let mut n_node_unk = 0usize;
     for nd in 1..=n_orig_nodes {
+        if !node_has_row[nd] {
+            continue;
+        }
         if let Some((_, driven_nd, _)) = driven_node_info {
             if nd as u32 == driven_nd {
                 continue;
@@ -2049,8 +2094,10 @@ pub(crate) fn solve_symbolic_transpose(
                             b_in_dc[r] = sym_add(work_arena, b_in_dc[r], rhs_t);
                         } else {
                             let c = node_compact[co as usize];
-                            add_entry(&mut y, r, c, term);
-                            add_entry(&mut y_dc, r, c, term);
+                            if c != usize::MAX {
+                                add_entry(&mut y, r, c, term);
+                                add_entry(&mut y_dc, r, c, term);
+                            }
                         }
                     }
                 }
